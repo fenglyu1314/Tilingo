@@ -1,12 +1,25 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
-  server: {
-    port: 1420,
-    strictPort: true,
-  },
+  server: { port: 1420, strictPort: true },
   envPrefix: ['VITE_', 'TAURI_'],
+  build: {
+    rollupOptions: {
+      input: {
+        main: resolve(root, 'index.html'),
+        preview: resolve(root, 'preview.html'),
+        tileEditor: resolve(root, 'tile-editor.html'),
+        panelLayers: resolve(root, 'panel-layers.html'),
+        panelTiles: resolve(root, 'panel-tiles.html'),
+        panelPalette: resolve(root, 'panel-palette.html'),
+      },
+    },
+  },
 });

@@ -1,6 +1,6 @@
-import { TILE_SIZE, type Document, type ViewTransform } from '../types';
+import type { ViewTransform } from '../types';
 import type { Atlas } from './atlas';
-import type { PreviewRenderer } from './renderer';
+import type { PreviewRenderer, PreviewScene } from './renderer';
 
 /** WebGL2 不可用时的兼容回退 */
 export class Canvas2DRenderer implements PreviewRenderer {
@@ -38,34 +38,35 @@ export class Canvas2DRenderer implements PreviewRenderer {
       return;
     }
     for (const slot of atlas.takeDirtySlots()) {
-      const rect = atlas.slotRect(slot);
-      const tilePixels = new Uint8ClampedArray(TILE_SIZE * TILE_SIZE * 4);
+      const tilePixels = new Uint8ClampedArray(slot.width * slot.height * 4);
       const stride = atlas.width * 4;
-      for (let y = 0; y < TILE_SIZE; y++) {
-        const start = (rect.y + y) * stride + rect.x * 4;
-        tilePixels.set(atlas.data.subarray(start, start + TILE_SIZE * 4), y * TILE_SIZE * 4);
+      for (let y = 0; y < slot.height; y++) {
+        const start = (slot.y + y) * stride + slot.x * 4;
+        tilePixels.set(atlas.data.subarray(start, start + slot.width * 4), y * slot.width * 4);
       }
-      this.atlasCtx.putImageData(new ImageData(tilePixels, TILE_SIZE, TILE_SIZE), rect.x, rect.y);
+      this.atlasCtx.putImageData(new ImageData(tilePixels, slot.width, slot.height), slot.x, slot.y);
     }
   }
 
-  render(doc: Document, atlas: Atlas, view: ViewTransform): void {
-    atlas.sync(doc);
+  render(scene: PreviewScene, view: ViewTransform): void {
+    const { atlas } = scene;
     this.uploadAtlas(atlas);
     const dpr = this.canvas.width / this.cssWidth;
-    const cell = TILE_SIZE * view.scale;
+    const cell = scene.cellSize * view.scale;
+    const unit = cell / 32;
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.ctx.imageSmoothingEnabled = false;
     this.ctx.clearRect(0, 0, this.cssWidth, this.cssHeight);
-    for (let y = 0; y < doc.gridHeight; y++) {
-      for (let x = 0; x < doc.gridWidth; x++) {
-        const slot = atlas.slotOf(doc.grid[y * doc.gridWidth + x]?.tileId ?? null);
-        if (slot === undefined) continue;
-        const rect = atlas.slotRect(slot);
+    for (let y = 0; y < scene.gridHeight; y++) {
+      for (let x = 0; x < scene.gridWidth; x++) {
+        const slot = atlas.slotOf(scene.cells[y * scene.gridWidth + x] ?? null);
+        if (!slot) continue;
         const sx = x * cell + view.offsetX;
         const sy = y * cell + view.offsetY;
-        if (sx + cell < 0 || sy + cell < 0 || sx > this.cssWidth || sy > this.cssHeight) continue;
-        this.ctx.drawImage(this.atlasCanvas, rect.x, rect.y, TILE_SIZE, TILE_SIZE, sx, sy, cell, cell);
+        const sw = slot.width * unit;
+        const sh = slot.height * unit;
+        if (sx + sw < 0 || sy + sh < 0 || sx > this.cssWidth || sy > this.cssHeight) continue;
+        this.ctx.drawImage(this.atlasCanvas, slot.x, slot.y, slot.width, slot.height, sx, sy, sw, sh);
       }
     }
   }

@@ -1,6 +1,6 @@
-import { TILE_SIZE, type Document, type ViewTransform } from '../types';
+import type { ViewTransform } from '../types';
 import type { Atlas } from './atlas';
-import type { PreviewRenderer } from './renderer';
+import type { PreviewRenderer, PreviewScene } from './renderer';
 
 const VERTEX_SHADER = `#version 300 es
 in vec2 a_pos;
@@ -55,7 +55,6 @@ export class WebGLRenderer implements PreviewRenderer {
     const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL2 不可用');
     this.gl = gl;
-
     const vertex = compile(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
     const fragment = compile(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
     const program = gl.createProgram();
@@ -118,35 +117,34 @@ export class WebGLRenderer implements PreviewRenderer {
       return;
     }
     for (const slot of atlas.takeDirtySlots()) {
-      const rect = atlas.slotRect(slot);
-      const tilePixels = new Uint8ClampedArray(TILE_SIZE * TILE_SIZE * 4);
+      const tilePixels = new Uint8ClampedArray(slot.width * slot.height * 4);
       const stride = atlas.width * 4;
-      for (let y = 0; y < TILE_SIZE; y++) {
-        const start = (rect.y + y) * stride + rect.x * 4;
-        tilePixels.set(atlas.data.subarray(start, start + TILE_SIZE * 4), y * TILE_SIZE * 4);
+      for (let y = 0; y < slot.height; y++) {
+        const start = (slot.y + y) * stride + slot.x * 4;
+        tilePixels.set(atlas.data.subarray(start, start + slot.width * 4), y * slot.width * 4);
       }
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, rect.x, rect.y, TILE_SIZE, TILE_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, tilePixels);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, slot.x, slot.y, slot.width, slot.height, gl.RGBA, gl.UNSIGNED_BYTE, tilePixels);
     }
   }
 
-  render(doc: Document, atlas: Atlas, view: ViewTransform): void {
-    atlas.sync(doc);
+  render(scene: PreviewScene, view: ViewTransform): void {
+    const { atlas } = scene;
     const gl = this.gl;
-    const cell = TILE_SIZE * view.scale;
+    const cell = scene.cellSize * view.scale;
+    const unit = cell / 32;
     const vertices: number[] = [];
-    for (let y = 0; y < doc.gridHeight; y++) {
-      for (let x = 0; x < doc.gridWidth; x++) {
-        const slot = atlas.slotOf(doc.grid[y * doc.gridWidth + x]?.tileId ?? null);
-        if (slot === undefined) continue;
-        const rect = atlas.slotRect(slot);
+    for (let y = 0; y < scene.gridHeight; y++) {
+      for (let x = 0; x < scene.gridWidth; x++) {
+        const slot = atlas.slotOf(scene.cells[y * scene.gridWidth + x] ?? null);
+        if (!slot) continue;
         const x0 = x * cell + view.offsetX;
         const y0 = y * cell + view.offsetY;
-        const x1 = x0 + cell;
-        const y1 = y0 + cell;
-        const u0 = rect.x / atlas.width;
-        const v0 = rect.y / atlas.height;
-        const u1 = (rect.x + TILE_SIZE) / atlas.width;
-        const v1 = (rect.y + TILE_SIZE) / atlas.height;
+        const x1 = x0 + slot.width * unit;
+        const y1 = y0 + slot.height * unit;
+        const u0 = slot.x / atlas.width;
+        const v0 = slot.y / atlas.height;
+        const u1 = (slot.x + slot.width) / atlas.width;
+        const v1 = (slot.y + slot.height) / atlas.height;
         vertices.push(
           x0, y0, u0, v0, x1, y0, u1, v0, x1, y1, u1, v1,
           x0, y0, u0, v0, x1, y1, u1, v1, x0, y1, u0, v1,

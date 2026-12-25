@@ -1,102 +1,107 @@
-import { compositeTile } from '../model/document';
-import { TILE_SIZE, type Document, type TileId } from '../types';
+import type { Id } from '../types';
 
-/** Tile 图集：按稳定槽位存放各 Tile 的合成结果，仅标记变动槽位供局部上传 */
+export interface TileAsset {
+  id: Id;
+  name: string;
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray;
+}
+
+export interface AtlasSlot {
+  id: Id;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** 支持不同宽高 Tile 的图集：按行装箱，按需扩容，仅标记变动项供局部上传 */
 export class Atlas {
-  private cols = 8;
-  private rows = 8;
-  private pixels = new Uint8ClampedArray(8 * TILE_SIZE * 8 * TILE_SIZE * 4);
-  private tileToSlot = new Map<TileId, number>();
-  private slotToTile = new Map<number, TileId>();
-  private dirtySlots = new Set<number>();
+  private slots = new Map<Id, AtlasSlot>();
+  private order: Id[] = [];
+  private atlasWidth = 512;
+  private atlasHeight = 512;
+  private pixels = new Uint8ClampedArray(512 * 512 * 4);
+  private dirty = new Set<Id>();
 
-  get width(): number {
-    return this.cols * TILE_SIZE;
+  get width(): number { return this.atlasWidth; }
+  get height(): number { return this.atlasHeight; }
+  get data(): Uint8ClampedArray { return this.pixels; }
+
+  slotOf(id: Id | null): AtlasSlot | undefined {
+    return id ? this.slots.get(id) : undefined;
   }
 
-  get height(): number {
-    return this.rows * TILE_SIZE;
-  }
-
-  get data(): Uint8ClampedArray {
-    return this.pixels;
-  }
-
-  takeDirtySlots(): number[] {
-    const slots = [...this.dirtySlots];
-    this.dirtySlots.clear();
-    return slots;
-  }
-
-  slotRect(slot: number): { x: number; y: number; size: number } {
-    return {
-      x: (slot % this.cols) * TILE_SIZE,
-      y: Math.floor(slot / this.cols) * TILE_SIZE,
-      size: TILE_SIZE,
-    };
-  }
-
-  slotOf(tileId: TileId | null): number | undefined {
-    return tileId ? this.tileToSlot.get(tileId) : undefined;
-  }
-
-  markDirty(tileId: TileId): void {
-    const slot = this.tileToSlot.get(tileId);
-    if (slot !== undefined) this.dirtySlots.add(slot);
-  }
-
-  private ensureCapacity(needed: number): void {
-    const capacity = this.cols * this.rows;
-    if (needed <= capacity) return;
-    let newCols = this.cols;
-    let newRows = this.rows;
-    while (newCols * newRows < needed) {
-      if (newCols === newRows) newCols *= 2;
-      else newRows *= 2;
+  takeDirtySlots(): AtlasSlot[] {
+    const result: AtlasSlot[] = [];
+    for (const id of this.dirty) {
+      const slot = this.slots.get(id);
+      if (slot) result.push(slot);
     }
-    const resized = new Uint8ClampedArray(newCols * TILE_SIZE * newRows * TILE_SIZE * 4);
-    const oldRowBytes = this.cols * TILE_SIZE * 4;
-    for (let y = 0; y < this.rows * TILE_SIZE; y++) {
-      const srcStart = y * oldRowBytes;
-      resized.set(this.pixels.subarray(srcStart, srcStart + oldRowBytes), y * newCols * TILE_SIZE * 4);
+    this.dirty.clear();
+    return result;
+  }
+
+  markDirty(id: Id): void {
+    if (this.slots.has(id)) this.dirty.add(id);
+  }
+
+  private ensureCapacity(neededWidth: number, neededHeight: number): void {
+    if (neededWidth <= this.atlasWidth && neededHeight <= this.atlasHeight) return;
+    let w = this.atlasWidth;
+    let h = this.atlasHeight;
+    while (w < neededWidth || h < neededHeight) {
+      w *= 2;
+      h *= 2;
     }
-    this.cols = newCols;
-    this.rows = newRows;
+    const resized = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < this.atlasHeight; y++) {
+      const start = y * this.atlasWidth * 4;
+      resized.set(this.pixels.subarray(start, start + this.atlasWidth * 4), y * w * 4);
+    }
+    this.atlasWidth = w;
+    this.atlasHeight = h;
     this.pixels = resized;
-    for (const slot of this.dirtySlots) this.dirtySlots.delete(slot);
-    for (let i = 0; i < capacity; i++) this.dirtySlots.add(i);
+    for (const slot of this.slots.values()) this.dirty.add(slot.id);
   }
 
-  /** 同步文档中的 Tile；只重烘焙新增或标记脏的槽位 */
-  sync(doc: Document): void {
-    const tiles = doc.tileLayer.tiles;
-    this.ensureCapacity(tiles.length);
-    const activeIds = new Set(tiles.map((t) => t.id));
-
-    for (const [slot, tileId] of this.slotToTile) {
-      if (!activeIds.has(tileId)) {
-        this.slotToTile.delete(slot);
-        this.tileToSlot.delete(tileId);
+  sync(tiles: TileAsset[]): void {
+    const active = new Set(tiles.map((t) => t.id));
+    for (const id of this.order) {
+      if (!active.has(id)) {
+        this.slots.delete(id);
+        this.dirty.delete(id);
       }
     }
+    this.order = tiles.map((t) => t.id);
 
+    let cursorX = 0;
+    let cursorY = 0;
+    let rowHeight = 0;
     for (const tile of tiles) {
-      let slot = this.tileToSlot.get(tile.id);
-      if (slot === undefined) {
-        const used = new Set(this.slotToTile.keys());
-        slot = 0;
-        while (used.has(slot)) slot++;
-        this.tileToSlot.set(tile.id, slot);
-        this.slotToTile.set(slot, tile.id);
-        this.dirtySlots.add(slot);
+      const existing = this.slots.get(tile.id);
+      let slot: AtlasSlot;
+      if (existing && existing.width === tile.width && existing.height === tile.height) {
+        slot = existing;
+      } else {
+        if (cursorX + tile.width > this.atlasWidth) {
+          cursorX = 0;
+          cursorY += rowHeight;
+          rowHeight = 0;
+        }
+        this.ensureCapacity(cursorX + tile.width, cursorY + tile.height);
+        slot = { id: tile.id, x: cursorX, y: cursorY, width: tile.width, height: tile.height };
+        this.slots.set(tile.id, slot);
+        cursorX += tile.width;
+        rowHeight = Math.max(rowHeight, tile.height);
+        this.dirty.add(tile.id);
       }
-      if (this.dirtySlots.has(slot)) {
-        const composed = compositeTile(tile);
-        const rect = this.slotRect(slot);
-        const rowBytes = this.cols * TILE_SIZE * 4;
-        for (let y = 0; y < TILE_SIZE; y++) {
-          const dstStart = (rect.y + y) * rowBytes + rect.x * 4;
-          this.pixels.set(composed.subarray(y * TILE_SIZE * 4, (y + 1) * TILE_SIZE * 4), dstStart);
+      if (this.dirty.has(tile.id)) {
+        const stride = this.atlasWidth * 4;
+        for (let y = 0; y < tile.height; y++) {
+          const dst = (slot.y + y) * stride + slot.x * 4;
+          this.pixels.set(tile.rgba.subarray(y * tile.width * 4, (y + 1) * tile.width * 4), dst);
         }
       }
     }
