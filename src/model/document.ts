@@ -1,4 +1,6 @@
-import type { BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, TileInstance, TileLayer } from '../types';
+import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, TileInstance, TileLayer, TransformSampling } from '../types';
+
+export const MAX_RESOLUTION_SCALE = 8;
 
 export function newId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -12,12 +14,27 @@ export function createPixelLayer(width: number, height: number, name = '图层 1
     id: newId(),
     name,
     type: 'pixel',
+    role: 'pixel',
+    resolutionScale: 1,
     visible: true,
     opacity: 1,
     width,
     height,
     rgba: new Uint8ClampedArray(width * height * 4),
   };
+}
+
+/** 参考图图层：画布 W×H 的整数倍分辨率像素层（D-019 / D-020） */
+export function createReferenceLayer(doc: CanvasDocument, scale = 2, name = '参考图图层'): PixelLayer {
+  const s = Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(scale)));
+  const layer = createPixelLayer(doc.width * s, doc.height * s, name);
+  layer.role = 'reference';
+  layer.resolutionScale = s;
+  return layer;
+}
+
+export function isReferenceLayer(layer: CanvasLayer | undefined): boolean {
+  return layer?.type === 'pixel' && layer.role === 'reference';
 }
 
 export function createTileLayer(name = 'Tile 图层'): TileLayer {
@@ -132,11 +149,11 @@ export function compositeCanvas(canvas: CanvasBase<PixelLayer>): Uint8ClampedArr
   return out;
 }
 
-/** 合成文档画布：TileLayer 内先递归合成 Tile 子画布，再按实例位置贴入并裁切到 W×H */
+/** 合成文档画布：TileLayer 内先递归合成 Tile 子画布，再按实例位置贴入并裁切到 W×H；参考图图层排除导出（D-023） */
 export function compositeCanvasDocument(doc: CanvasDocument): Uint8ClampedArray {
   const out = new Uint8ClampedArray(doc.width * doc.height * 4);
   for (const layer of doc.layers) {
-    if (!layer.visible) continue;
+    if (!layer.visible || isReferenceLayer(layer)) continue;
     if (layer.type === 'pixel') {
       blendLayer(out, doc.width, doc.height, layer.rgba, layer.width, layer.height, layer.opacity);
     } else {
@@ -290,4 +307,141 @@ export function hitTile(doc: CanvasDocument, wx: number, wy: number): TileInstan
 
 export function isTileReferenced(doc: CanvasDocument, tileId: Id): boolean {
   return allTiles(doc).some((t) => t.id === tileId);
+}
+
+/** 单像素双线性采样（预乘 alpha，避免透明边缘出现暗边） */
+function samplePixel(src: Uint8ClampedArray, width: number, height: number, sx: number, sy: number): RGBA {
+  const x0 = Math.floor(sx);
+  const y0 = Math.floor(sy);
+  const fx = sx - x0;
+  const fy = sy - y0;
+  let pr = 0; let pg = 0; let pb = 0; let pa = 0;
+  for (let oy = 0; oy < 2; oy++) {
+    for (let ox = 0; ox < 2; ox++) {
+      const x = x0 + ox;
+      const y = y0 + oy;
+      if (x < 0 || y < 0 || x >= width || y >= height) continue;
+      const w = (ox ? fx : 1 - fx) * (oy ? fy : 1 - fy);
+      if (w <= 0) continue;
+      const i = (y * width + x) * 4;
+      const a = src[i + 3] / 255;
+      pr += src[i] * a * w;
+      pg += src[i + 1] * a * w;
+      pb += src[i + 2] * a * w;
+      pa += a * w;
+    }
+  }
+  if (pa <= 0) return [0, 0, 0, 0];
+  return [Math.round(pr / pa), Math.round(pg / pa), Math.round(pb / pa), Math.round(Math.min(1, pa) * 255)];
+}
+
+function sampleAt(src: Uint8ClampedArray, width: number, height: number, sx: number, sy: number, sampling: TransformSampling): RGBA {
+  if (sampling === 'nearest') {
+    const x = Math.round(sx);
+    const y = Math.round(sy);
+    if (x < 0 || y < 0 || x >= width || y >= height) return [0, 0, 0, 0];
+    const i = (y * width + x) * 4;
+    return [src[i], src[i + 1], src[i + 2], src[i + 3]];
+  }
+  if (sx < -1 || sy < -1 || sx > width || sy > height) return [0, 0, 0, 0];
+  return samplePixel(src, width, height, sx, sy);
+}
+
+/** 跨分辨率缩放（D-021）：保持画布视觉尺寸时按倍率比重采样源像素 */
+export function resampleRgba(
+  src: Uint8ClampedArray, srcWidth: number, srcHeight: number,
+  dstWidth: number, dstHeight: number, smooth = false,
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(dstWidth * dstHeight * 4);
+  const sxScale = srcWidth / dstWidth;
+  const syScale = srcHeight / dstHeight;
+  const sampling: TransformSampling = smooth ? 'smooth' : 'nearest';
+  for (let y = 0; y < dstHeight; y++) {
+    const sy = (y + 0.5) * syScale - 0.5;
+    for (let x = 0; x < dstWidth; x++) {
+      const sx = (x + 0.5) * sxScale - 0.5;
+      const c = sampleAt(src, srcWidth, srcHeight, sx, sy, sampling);
+      const i = (y * dstWidth + x) * 4;
+      out[i] = c[0]; out[i + 1] = c[1]; out[i + 2] = c[2]; out[i + 3] = c[3];
+    }
+  }
+  return out;
+}
+
+/**
+ * 将源像素经仿射矩阵一次性栅格化到目标图层缓冲（D-019 / D-022）。
+ * 矩阵把源归一化坐标 [0,1]² 映射到画布世界像素坐标；目标缓冲坐标按 dstScale 换算回世界坐标。
+ */
+export function rasterizeAffine(
+  dst: Uint8ClampedArray, dstWidth: number, dstHeight: number, dstScale: number,
+  src: Uint8ClampedArray, srcWidth: number, srcHeight: number,
+  matrix: AffineMatrix, sampling: TransformSampling, replace: boolean,
+): void {
+  const { a, b, c, d, e, f } = matrix;
+  const det = a * d - b * c;
+  if (Math.abs(det) < 1e-9) return;
+  if (replace) dst.fill(0);
+  for (let y = 0; y < dstHeight; y++) {
+    const wy = (y + 0.5) / dstScale;
+    for (let x = 0; x < dstWidth; x++) {
+      const wx = (x + 0.5) / dstScale;
+      const dx = wx - e;
+      const dy = wy - f;
+      const u = (d * dx - c * dy) / det;
+      const v = (-b * dx + a * dy) / det;
+      const sx = u * srcWidth - 0.5;
+      const sy = v * srcHeight - 0.5;
+      if (sx < -1 || sy < -1 || sx > srcWidth || sy > srcHeight) continue;
+      const cSrc = sampleAt(src, srcWidth, srcHeight, sx, sy, sampling);
+      if (cSrc[3] === 0) continue;
+      const di = (y * dstWidth + x) * 4;
+      if (replace) {
+        dst[di] = cSrc[0]; dst[di + 1] = cSrc[1]; dst[di + 2] = cSrc[2]; dst[di + 3] = cSrc[3];
+      } else {
+        const sa = cSrc[3] / 255;
+        const da = dst[di + 3] / 255;
+        const outA = sa + da * (1 - sa);
+        if (outA <= 0) continue;
+        for (let ch = 0; ch < 3; ch++) {
+          dst[di + ch] = Math.round((cSrc[ch] * sa + dst[di + ch] * da * (1 - sa)) / outA);
+        }
+        dst[di + 3] = Math.round(outA * 255);
+      }
+    }
+  }
+}
+
+/** 选择/移动工具平移像素层内容，按图层缓冲像素坐标裁切（D-019） */
+export function translateLayer(layer: PixelLayer, dx: number, dy: number): void {
+  const ix = Math.round(dx);
+  const iy = Math.round(dy);
+  if (ix === 0 || iy === 0) return;
+  const w = layer.width;
+  const h = layer.height;
+  const out = new Uint8ClampedArray(layer.rgba.length);
+  for (let y = 0; y < h; y++) {
+    const sy = y - iy;
+    if (sy < 0 || sy >= h) continue;
+    for (let x = 0; x < w; x++) {
+      const sx = x - ix;
+      if (sx < 0 || sx >= w) continue;
+      const si = (sy * w + sx) * 4;
+      const di = (y * w + x) * 4;
+      out[di] = layer.rgba[si];
+      out[di + 1] = layer.rgba[si + 1];
+      out[di + 2] = layer.rgba[si + 2];
+      out[di + 3] = layer.rgba[si + 3];
+    }
+  }
+  layer.rgba = out;
+}
+
+/** 从仿射矩阵取得四个角点（画布世界坐标，顺序：左上、右上、右下、左下） */
+export function affineCorners(m: AffineMatrix): { x: number; y: number }[] {
+  return [
+    { x: m.e, y: m.f },
+    { x: m.a + m.e, y: m.b + m.f },
+    { x: m.a + m.c + m.e, y: m.b + m.d + m.f },
+    { x: m.c + m.e, y: m.d + m.f },
+  ];
 }

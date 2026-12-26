@@ -204,10 +204,22 @@ CanvasBase（width, height, gridSize, PixelLayer[] 图层栈）
 - 右键 Tile 实例 →「进入独立编辑模式」打开独立编辑窗口，可查看并编辑越界部分。
 - 选择/移动工具（V，PS 风格）：点选 Tile 实例并整体平移；按住 Ctrl 临时切换到该工具，松开恢复原工具（D-011）。
 - 预览功能独立于画布，从当前画布读取 Tile 数据，自行配置格阵与渲染；预览窗口与独立编辑窗口均为 Tauri `WebviewWindow`，通过 `emit_to` / `Channel` 同步 Tile 级增量。
-- 右侧停靠列固定右对齐且宽度可拖拽调整；图层、Tile 集、调色板可脱离为 Tauri 原生独立窗口，主窗口保持权威状态并经 `panel://sync` 推送快照、经 `panel://action` 接收操作，支持重新停靠（D-012）。
+- 右侧停靠列固定右对齐且宽度可拖拽调整；图层、Tile 集、调色板可脱离为 Tauri 原生独立窗口，主窗口保持权威状态并经 `panel://sync` 推送快照、经 `panel://action` 接收操作，支持重新停靠（D-012；交互修订见 D-025）。
+- PS 式模块化面板（D-025）：停靠面板拖动底边调整高度，最后一个展开的面板填满停靠列剩余高度（调整上方面板时由其吸收差值，至少保留最小高度）；拖动标题栏在停靠列内显示插入线并重排，拖出停靠列松手即在光标处生成浮动窗口。浮动窗口无系统边框（`decorations(false)`），自绘标题栏拖动经 Rust 命令按 `AppHandle::cursor_position()`（桌面物理坐标，`tauri-2.13.1/src/app.rs`）定位窗口，并换算为主窗口客户区坐标经 `panel://drag` 通知主窗口；主窗口停靠列高亮插入位置，松手即吸附停靠。无边框窗口的 Windows 边缘缩放由 `tauri-runtime-wry-2.14.0/src/lib.rs` 的 `undecorated_resizing` 提供；浮动窗口关闭（`panel://closed`）后经「窗口」菜单重新显示。混合 DPI 多显示器下的拖动表现 `[待验证]`。
+- 布局持久化（D-026）：主窗口把 `{ version: 1, dockWidth, dockOrder, collapsed, heights, floating[] }` 防抖写入 `app_config_dir()/layout.json`（`tauri-2.13.1/src/path/desktop.rs` 的 `app_config_dir` = `config_dir/${identifier}`）。浮动窗口的 `Moved` / `Resized` 事件由 Rust 换算为逻辑坐标，经 `panel://geometry` 通知主窗口记录；恢复时若保存的位置不在任何显示器上，则不设置位置，交给系统默认摆放。读取失败或校验不过时使用默认布局；「窗口 → 复位布局」关闭浮动窗口并恢复默认。
 - Windows 多窗口约束（D-013）：创建窗口的 Rust 命令必须为 `async`（wry#583 同步命令死锁，依据 https://docs.rs/tauri/latest/tauri/window/struct.WindowBuilder.html ）；面板使用独立静态 HTML 入口（不依赖查询字符串），因 `WebviewUrl::App` 参数为 `PathBuf`（依据 https://docs.rs/tauri/2/tauri/enum.WebviewUrl.html ）。
 - 应用退出语义（D-014）：主窗口关闭即关闭整个应用，`main` 窗口 `WindowEvent::Destroyed` 时遍历关闭所有子窗口并 `app.exit(0)`；依据 https://github.com/orgs/tauri-apps/discussions/8503 。
 - 铅笔语义（D-015）：画笔即 PS 铅笔，不做混合模式与画笔不透明度；支持 1–64px 笔刷大小（硬边模板）；颜色透明度由前景色 RGBA 的 alpha 表示，每笔直接覆盖目标像素 RGBA（含 alpha），不做 alpha 混合；图层之间仍按 source-over 合成。
 - 笔刷形状（D-016）：默认圆形 / 方形 / 线三种，语义参考 Aseprite 官方文档（https://aseprite.com/docs/brushes/ ）：圆形为硬边圆，方形为 size×size 方块，线为长度 size、厚度 1px 的线形模板（默认 0° 水平线）；角度与自定义笔刷预留扩展。
 - 像素笔刷 mask（D-017）：所有笔刷（含圆形）由像素 mask 定义，落笔与悬停预览共用同一 mask；悬停逐格显示将写入的像素，为自定义笔刷预留统一接口。
 - 新建画布背景色（D-018）：新建画布与新建 Tile 本质相同，均支持设置背景颜色（RGBA，填充至首个像素图层），默认背景色分别为 `#FFFFFF` 与 `#8090A8`，避免与编辑器底色接近并确保新 Tile 在画布上清晰可辨。
+
+### 8.3 参考图图层与自由变换（D-019 ~ D-024）
+
+- **数据模型**：参考图图层不是新图层类别，而是 `PixelLayer` 扩展 `role: 'pixel' | 'reference'` 与整数倍率 `resolutionScale: 1..8`（普通层为 1，参考层为 2–8，默认 2）。参考层缓冲尺寸为 `doc.width × resolutionScale` 与 `doc.height × resolutionScale`，因此 1 个画布像素精确对应 N×N 个参考层像素（D-019 / D-020）。
+- **导入与粘贴**：支持文件导入（多选）、剪贴板图片粘贴与从其他绘画层拷贝后粘贴；使用 WebView 原生 API，不新增依赖与 capability 权限（D-024）。所有导入/粘贴完成后自动进入自由变换态，按 Enter 一次性栅格化到目标分辨率，Esc 取消。
+- **跨分辨率换算**：按画布视觉尺寸保持不变换算，1× → N× 放大 N 倍，N× → 1× 下采样 1/N（D-021）。
+- **自由变换**：PS 语义，Ctrl+T 进入，8 手柄缩放、框外旋转、框内平移、Shift 约束比例/15° 旋转，Enter 提交烘焙重采样、Esc 取消；普通像素层与参考层一致，提交后不保留变换矩阵（D-022）。本期实现仿射变换，透视扭曲与变形（Warp）未包含。
+- **渲染与导出**：主画布绘制参考层时按 `1/N` 缩绘并启用平滑采样，普通像素层仍禁用平滑（`NEAREST`）。PNG 导出按 W×H 裁切并跳过 `role === 'reference'` 的图层（D-023）。
+- **工具门控**：参考层激活时画笔、橡皮、拾色器禁用（面板置灰、快捷键不生效），仅选择/移动与自由变换可修改内容；抓手与视图缩放作为导航保留（D-019）。
+- **序列化**：`tilingo-canvas` 升至 `version: 3`，新增 `role` 与 `resolutionScale` 字段；读取 `version: 2` 时按默认值补全。

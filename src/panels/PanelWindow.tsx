@@ -1,13 +1,22 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '../ipc/commands';
 import { base64ToBytes } from '../ipc/events';
-import { emitPanelAction, PANEL_TITLES, type PanelAction, type PanelId, type PanelSyncPayload } from '../ipc/panels';
+import {
+  closePanelWindow,
+  emitPanelAction,
+  PANEL_TITLES,
+  panelDragBegin,
+  panelDragMove,
+  type PanelAction,
+  type PanelId,
+  type PanelSyncPayload,
+} from '../ipc/panels';
 import type { RGBA } from '../types';
 import { Icon } from '../ui/icons';
 import { PalettePanel } from '../ui/Panels';
 
-function Thumb({ rgba, width, height }: { rgba: string; width: number; height: number }) {
+function Thumb({ rgba, width, height, smooth = false }: { rgba: string; width: number; height: number; smooth?: boolean }) {
   return (
     <canvas
       ref={(node) => {
@@ -16,7 +25,7 @@ function Thumb({ rgba, width, height }: { rgba: string; width: number; height: n
       }}
       width={width}
       height={height}
-      className="thumb-canvas"
+      className={`thumb-canvas ${smooth ? 'thumb-smooth' : ''}`}
       style={{ width: 24, height: 24 }}
     />
   );
@@ -40,15 +49,46 @@ export function PanelWindow() {
   const setFg = (color: RGBA) => send({ panel: 'palette', action: 'set-foreground', color });
   const setBg = (color: RGBA) => send({ panel: 'palette', action: 'set-background', color });
 
+  // 自绘标题栏拖动（D-025）：Rust 按光标移动窗口并通知主窗口判定吸附；松手即提交
+  const dragRef = useRef<{ offset: Promise<[number, number]>; inFlight: boolean; pending: boolean } | null>(null);
+  const pumpMove = () => {
+    const drag = dragRef.current;
+    if (!drag || drag.inFlight) { if (drag) drag.pending = true; return; }
+    drag.inFlight = true;
+    drag.pending = false;
+    void drag.offset
+      .then((offset) => (dragRef.current === drag ? panelDragMove(panel, offset, false) : undefined))
+      .catch(() => undefined)
+      .finally(() => {
+        drag.inFlight = false;
+        if (drag.pending && dragRef.current === drag) pumpMove();
+      });
+  };
+  const endDrag = () => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag) void drag.offset.then((offset) => panelDragMove(panel, offset, true)).catch(() => undefined);
+  };
+
   return (
-    <div className="standalone-window">
-      <div className="standalone-toolbar">
-        <strong>{PANEL_TITLES[panel]}</strong>
-        <span className="option-right">
-          <button type="button" className="small-btn" onClick={() => send({ panel, action: 'dock' })}>停靠回主窗口</button>
-        </span>
+    <div className="standalone-window floating-panel">
+      <div
+        className="float-titlebar"
+        title="拖动标题栏移动；拖到主窗口右侧停靠列松手即停靠"
+        onPointerDown={(e) => {
+          if (!isTauri() || e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragRef.current = { offset: panelDragBegin(panel), inFlight: false, pending: false };
+        }}
+        onPointerMove={() => pumpMove()}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        <span className="dock-grip" aria-hidden="true" />
+        <strong className="dock-tab">{PANEL_TITLES[panel]}</strong>
+        <button type="button" className="float-close" title="关闭（可在主窗口「窗口」菜单重新显示）" onClick={() => void closePanelWindow(panel)}>×</button>
       </div>
-      <div className="panel-window-body">
+      <div className={`panel-window-body ${state?.disabled ? 'disabled' : ''}`} inert={!!state?.disabled}>
         {panel === 'layers' && (
           <>
             <div className="layer-controls">
@@ -74,9 +114,9 @@ export function PanelWindow() {
                     <Icon name={l.visible ? 'eye' : 'eyeOff'} size={14} />
                   </button>
                   {l.type === 'pixel' && l.rgbaBase64 && l.width && l.height
-                    ? <Thumb rgba={l.rgbaBase64} width={l.width} height={l.height} />
+                    ? <Thumb rgba={l.rgbaBase64} width={l.width} height={l.height} smooth={l.role === 'reference'} />
                     : <div className="tile-layer-icon">▦</div>}
-                  <span className="layer-title">{l.name}{l.type === 'tile' ? ` (${l.tileCount ?? 0})` : ''}</span>
+                  <span className="layer-title">{l.name}{l.type === 'tile' ? ` (${l.tileCount ?? 0})` : l.role === 'reference' ? ` (${l.resolutionScale ?? 1}×)` : ''}</span>
                   <span className="layer-row-actions">
                     <button type="button" className="icon-btn" title="上移" onClick={(e) => { e.stopPropagation(); send({ panel: 'layers', action: 'move-layer', id: l.id, delta: 1 }); }}><Icon name="up" size={12} /></button>
                     <button type="button" className="icon-btn" title="下移" onClick={(e) => { e.stopPropagation(); send({ panel: 'layers', action: 'move-layer', id: l.id, delta: -1 }); }}><Icon name="down" size={12} /></button>
@@ -86,8 +126,10 @@ export function PanelWindow() {
               ))}
             </div>
             <div className="panel-footer two-actions">
-              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-pixel-layer' })}><Icon name="plus" size={12} /> 像素图层</button>
-              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-tile-layer' })}><Icon name="plus" size={12} /> Tile 图层</button>
+              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-pixel-layer' })}><Icon name="plus" size={12} /> 像素</button>
+              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-tile-layer' })}><Icon name="plus" size={12} /> Tile</button>
+              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-reference-layer' })}><Icon name="plus" size={12} /> 参考图</button>
+              <button type="button" onClick={() => send({ panel: 'layers', action: 'import-reference' })}>导入</button>
             </div>
           </>
         )}
@@ -127,7 +169,11 @@ export function PanelWindow() {
           </>
         )}
         {panel === 'palette' && (
-          <PalettePanel foreground={state?.foreground ?? [240, 220, 130, 255]} onSetForeground={setFg} onSetBackground={setBg} />
+          <PalettePanel
+            foreground={state?.foreground ?? [240, 220, 130, 255]}
+            onSetForeground={setFg} onSetBackground={setBg}
+            onCanvasPick={() => send({ panel: 'palette', action: 'activate-canvas-picker' })}
+          />
         )}
       </div>
     </div>

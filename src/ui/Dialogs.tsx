@@ -1,13 +1,6 @@
 import { useState } from 'react';
 import type { RGBA } from '../types';
-
-function rgbToHex(c: RGBA): string {
-  return `#${[c[0], c[1], c[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-}
-
-function hexToRgba(hex: string, alpha: number): RGBA {
-  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16), alpha];
-}
+import { ColorButton, rgbaToHex } from './ColorPicker';
 
 export interface DialogField {
   label: string;
@@ -28,7 +21,7 @@ export function ModalDialog(props: {
   error?: string;
 }) {
   return (
-    <div className="modal-backdrop" onClick={props.onCancel}>
+    <div className="modal-backdrop">
       <div className="modal-box" onClick={(e) => e.stopPropagation()}>
         <div className="modal-title">{props.title}</div>
         <div className="modal-fields">
@@ -36,17 +29,8 @@ export function ModalDialog(props: {
             <div key={f.label} className="modal-field modal-color-field">
               <span>{f.label}</span>
               <div className="modal-color-controls">
-                <input
-                  type="color"
-                  value={rgbToHex(f.color)}
-                  onChange={(e) => f.onColorChange?.(hexToRgba(e.target.value, f.color![3]))}
-                />
-                <input
-                  type="range" min={0} max={1} step={0.05} value={f.color[3] / 255}
-                  onChange={(e) => f.onColorChange?.([f.color![0], f.color![1], f.color![2], Math.round(Number(e.target.value) * 255)])}
-                  title="背景色 Alpha"
-                />
-                <span className="mono">{Math.round((f.color[3] / 255) * 100)}%</span>
+                <ColorButton value={f.color} onChange={f.onColorChange} title={f.label} />
+                <span className="mono">{rgbaToHex(f.color)}</span>
               </div>
             </div>
           ) : (

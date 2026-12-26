@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[tauri::command]
 fn save_document(path: String, content: String) -> Result<(), String> {
@@ -22,6 +23,742 @@ fn load_document(path: String) -> Result<String, String> {
 fn document_saved(app: AppHandle, path: String) -> Result<(), String> {
     app.emit("document://saved", path)
         .map_err(|e| format!("发送事件失败: {e}"))
+}
+
+// 全屏吸管（冻结屏幕）：进入时一次性抓取整个虚拟桌面到内存位图，全屏置顶遮罩接管输入，
+// 放大镜从该位图取样（不再每帧读屏），退出时销毁遮罩并释放位图。
+// 依据：GetDC(NULL) 全屏 DC、BitBlt/StretchBlt 抓屏与放大、GetPixel 返回 COLORREF(0x00BBGGRR)、
+// UpdateLayeredWindow 提交置顶放大镜内容、GetCursorPos 返回屏幕物理坐标。
+#[cfg(target_os = "windows")]
+mod screen_picker {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    type HANDLE = *mut c_void;
+    type HDC = HANDLE;
+    type HWND = HANDLE;
+    type HGDIOBJ = HANDLE;
+    type HINSTANCE = HANDLE;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct POINT { x: i32, y: i32 }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SIZE { cx: i32, cy: i32 }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MSG {
+        hwnd: HWND,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: POINT,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PAINTSTRUCT {
+        hdc: HDC,
+        f_erase: i32,
+        rc_paint: RECT,
+        f_restore: i32,
+        f_inc_update: i32,
+        reserved: [u8; 32],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WNDCLASSW {
+        style: u32,
+        lpfn_wnd_proc: usize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: HINSTANCE,
+        h_icon: HGDIOBJ,
+        h_cursor: HGDIOBJ,
+        hbr_background: HGDIOBJ,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BITMAPINFO {
+        bmi_header: BITMAPINFOHEADER,
+        bmi_colors: [u32; 1],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MONITORINFO {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
+    /// 已按下、等待抬起才生效的操作
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pending {
+        None,
+        Pick(Option<[u8; 4]>),
+        Cancel,
+    }
+
+    /// 放大预览布局（物理像素，按系统 DPI 缩放）
+    #[derive(Clone, Copy, Default)]
+    struct Layout {
+        zoom: i32,
+        mag: i32,
+        border: i32,
+        pad: i32,
+        swatch: i32,
+        hint_h: i32,
+        info_top: i32,
+        win_w: i32,
+        win_h: i32,
+        gap: i32,
+        text_x: i32,
+        row_rgb: i32,
+        row_xy: i32,
+        hex_font: i32,
+        mono_font: i32,
+        hint_font: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hWnd: HWND) -> HDC;
+        fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
+        fn SetCapture(hWnd: HWND) -> HWND;
+        fn ReleaseCapture() -> i32;
+        fn GetCursorPos(lpPoint: *mut POINT) -> i32;
+        fn GetAsyncKeyState(vKey: i32) -> i16;
+        fn GetSystemMetrics(nIndex: i32) -> i32;
+        fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+        fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HGDIOBJ;
+        fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> u16;
+        fn CreateWindowExW(dwExStyle: u32, lpClassName: *const u16, lpWindowName: *const u16,
+            dwStyle: u32, x: i32, y: i32, nWidth: i32, nHeight: i32,
+            hwndParent: HWND, hMenu: isize, hInstance: HINSTANCE, lpParam: *mut c_void) -> HWND;
+        fn DestroyWindow(hWnd: HWND) -> i32;
+        fn DefWindowProcW(hWnd: HWND, msg: u32, wParam: usize, lParam: isize) -> isize;
+        fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+        fn DispatchMessageW(lpMsg: *const MSG) -> isize;
+        fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *mut c_void) -> usize;
+        fn KillTimer(hWnd: HWND, nIDEvent: usize) -> i32;
+        fn UpdateLayeredWindow(hWnd: HWND, hdcDst: HDC, pptDst: *const POINT, psize: *const SIZE,
+            hdcSrc: HDC, pptSrc: *const POINT, crKey: u32, pblend: *const c_void, dwFlags: u32) -> i32;
+        fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+        fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, x: i32, y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
+        fn SetForegroundWindow(hWnd: HWND) -> i32;
+        fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HGDIOBJ) -> i32;
+        fn MonitorFromPoint(pt: POINT, dwFlags: u32) -> HANDLE;
+        fn GetMonitorInfoW(hMonitor: HANDLE, lpmi: *mut MONITORINFO) -> i32;
+        fn GetDpiForSystem() -> u32;
+        fn GetStockObject(i: i32) -> HGDIOBJ;
+        fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+        fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
+        fn PostQuitMessage(nExitCode: i32);
+        fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        fn DeleteDC(hdc: HDC) -> i32;
+        fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
+        fn DeleteObject(h: HGDIOBJ) -> i32;
+        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+        fn SetTextColor(hdc: HDC, color: u32) -> u32;
+        fn TextOutW(hdc: HDC, x: i32, y: i32, lpString: *const u16, cString: i32) -> i32;
+        fn CreatePen(style: i32, width: i32, color: u32) -> HGDIOBJ;
+        fn CreateSolidBrush(color: u32) -> HGDIOBJ;
+        fn Rectangle(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetPixel(hdc: HDC, x: i32, y: i32) -> u32;
+        fn CreateDIBSection(hdc: HDC, pbmi: *const BITMAPINFO, usage: u32, ppvBits: *mut *mut c_void,
+            hSection: HANDLE, offset: u32) -> HGDIOBJ;
+        fn BitBlt(hdcDest: HDC, xDest: i32, yDest: i32, wDest: i32, hDest: i32,
+            hdcSrc: HDC, xSrc: i32, ySrc: i32, rop: u32) -> i32;
+        fn StretchBlt(hdcDest: HDC, xDest: i32, yDest: i32, wDest: i32, hDest: i32,
+            hdcSrc: HDC, xSrc: i32, ySrc: i32, wSrc: i32, hSrc: i32, rop: u32) -> i32;
+        fn PatBlt(hdc: HDC, x: i32, y: i32, w: i32, h: i32, dwRop: u32) -> i32;
+        fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
+        fn SetTextAlign(hdc: HDC, align: u32) -> u32;
+        fn GdiFlush() -> i32;
+        fn CreateFontW(cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
+            bItalic: u32, bUnderline: u32, bStrikeOut: u32, iCharSet: u32, iOutPrecision: u32,
+            iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32, pszFaceName: *const u16) -> HGDIOBJ;
+    }
+
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_ESCAPE_KEY: i32 = 0x1B;
+    const CLR_INVALID: u32 = 0xFFFF_FFFF;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const ULW_OPAQUE: u32 = 0x0000_0004;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const COLORONCOLOR: i32 = 3;
+    const TA_LEFT: u32 = 0;
+    const TA_CENTER: u32 = 6;
+    const CLEARTYPE_QUALITY: u32 = 5;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const SW_SHOW: i32 = 5;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BLACKNESS: u32 = 0x0000_0042;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const WM_SYSCHAR: u32 = 0x0106;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_RBUTTONDBLCLK: u32 = 0x0206;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_XBUTTONDOWN: u32 = 0x020B;
+    const WM_XBUTTONUP: u32 = 0x020C;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_TIMER: u32 = 0x0113;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const IDC_CROSS: usize = 32515;
+    const NULL_BRUSH: i32 = 5;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+    /// 放大区边长（源像素数）必须为奇数，保证正中心恰好是光标所在的单个像素
+    const SRC_PIXELS: i32 = 17;
+    // 配色（COLORREF 为 0x00BBGGRR）
+    const C_PANEL: u32 = 0x0027_1F1C;     // #1C1F27
+    const C_FRAME: u32 = 0x0072_625A;     // #5A6272
+    const C_SEPARATOR: u32 = 0x003D_3430; // #30343D
+    const C_OFFSCREEN: u32 = 0x0016_1210; // #101216
+    const C_TEXT: u32 = 0x00EC_E6E3;      // #E3E6EC
+    const C_MUTED: u32 = 0x00AC_988E;     // #8E98AC
+
+    thread_local! {
+        static SENDER: Cell<Option<mpsc::Sender<Option<[u8; 4]>>>> = const { Cell::new(None) };
+        static SNAPSHOT_DC: Cell<HDC> = const { Cell::new(std::ptr::null_mut()) };
+        static MAG_DC: Cell<HDC> = const { Cell::new(std::ptr::null_mut()) };
+        static MAG_BITS: Cell<*mut u32> = const { Cell::new(std::ptr::null_mut()) };
+        static LAYOUT: Cell<Layout> = const { Cell::new(Layout {
+            zoom: 0, mag: 0, border: 0, pad: 0, swatch: 0, hint_h: 0, info_top: 0, win_w: 0, win_h: 0,
+            gap: 0, text_x: 0, row_rgb: 0, row_xy: 0, hex_font: 0, mono_font: 0, hint_font: 0,
+        }) };
+        static FONTS: Cell<[HGDIOBJ; 3]> = const { Cell::new([std::ptr::null_mut(); 3]) };
+        static LAST_PT: Cell<(i32, i32)> = const { Cell::new((i32::MIN, i32::MIN)) };
+        static OVERLAY: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+        static MAGNIFIER: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+        static V_LEFT: Cell<i32> = const { Cell::new(0) };
+        static V_TOP: Cell<i32> = const { Cell::new(0) };
+        static V_W: Cell<i32> = const { Cell::new(0) };
+        static V_H: Cell<i32> = const { Cell::new(0) };
+        static TIMER_START: Cell<Option<Instant>> = const { Cell::new(None) };
+        static MAG_SHOWN: Cell<bool> = const { Cell::new(false) };
+        static PENDING: Cell<Pending> = const { Cell::new(Pending::None) };
+        static ESC_DOWN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn finish(result: Option<[u8; 4]>) {
+        if let Some(tx) = SENDER.with(|s| s.take()) {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn colorref_to_rgba(color: u32) -> Option<[u8; 4]> {
+        if color == CLR_INVALID { None } else {
+            Some([(color & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, ((color >> 16) & 0xFF) as u8, 255])
+        }
+    }
+
+    /// 结束吸色：先发送结果，再销毁放大镜与全屏遮罩（遮罩 WM_DESTROY 会退出消息循环）
+    unsafe fn close(result: Option<[u8; 4]>) {
+        finish(result);
+        let mag = MAGNIFIER.with(|c| c.get());
+        if !mag.is_null() {
+            MAGNIFIER.with(|c| c.set(std::ptr::null_mut()));
+            DestroyWindow(mag);
+        }
+        let overlay = OVERLAY.with(|c| c.get());
+        if !overlay.is_null() {
+            OVERLAY.with(|c| c.set(std::ptr::null_mut()));
+            DestroyWindow(overlay);
+        }
+    }
+
+    /// 按系统 DPI 计算放大预览布局；放大区宽度与下方信息区宽度一致
+    fn make_layout(dpi: u32) -> Layout {
+        let s = dpi.max(96) as f32 / 96.0;
+        let px = |v: f32| (v * s).round() as i32;
+        let zoom = px(12.0).max(8);
+        let mag = SRC_PIXELS * zoom;
+        let border = px(1.0).max(1);
+        let pad = px(10.0);
+        let swatch = px(48.0);
+        let hint_h = px(22.0);
+        let info_top = border + mag + 1;
+        let win_w = mag + border * 2;
+        let win_h = info_top + pad + swatch + pad + 1 + hint_h + border;
+        Layout {
+            zoom, mag, border, pad, swatch, hint_h, info_top, win_w, win_h,
+            gap: px(16.0),
+            text_x: border + pad + swatch + pad,
+            row_rgb: px(22.0),
+            row_xy: px(36.0),
+            hex_font: px(18.0),
+            mono_font: px(13.0),
+            hint_font: px(12.0),
+        }
+    }
+
+    unsafe fn fill(dc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
+        let brush = CreateSolidBrush(color);
+        let rc = RECT { left, top, right, bottom };
+        FillRect(dc, &rc, brush);
+        DeleteObject(brush);
+    }
+
+    /// 只描边不填充（选入 NULL_BRUSH，避免 Rectangle 用默认白刷填满）
+    unsafe fn frame(dc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
+        let pen = CreatePen(0, 1, color);
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, left, top, right, bottom);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+    }
+
+    unsafe fn text(dc: HDC, x: i32, y: i32, font: HGDIOBJ, color: u32, s: &str) {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let old = SelectObject(dc, font);
+        SetTextColor(dc, color);
+        TextOutW(dc, x, y, wide.as_ptr(), wide.len() as i32);
+        SelectObject(dc, old);
+    }
+
+    /// 像素网格：直接改写 DIB，按底色明暗自适应加深/提亮，任意背景下都清晰且保留像素色相
+    unsafe fn blend_grid(bits: *mut u32, l: &Layout) {
+        if bits.is_null() { return; }
+        let stride = l.win_w as usize;
+        let idx = |x: i32, y: i32| (l.win_h - 1 - y) as usize * stride + x as usize; // DIB 自下而上
+        let adjust = |p: u32| -> u32 {
+            let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+            let lum = (r * 299 + g * 587 + b * 114) / 1000;
+            let f = |c: u32| if lum > 110 { c * 62 / 100 } else { c * 62 / 100 + 72 };
+            (f(r) << 16) | (f(g) << 8) | f(b)
+        };
+        let (x0, y0) = (l.border, l.border);
+        for i in 1..SRC_PIXELS {
+            let x = x0 + i * l.zoom;
+            for y in y0..y0 + l.mag {
+                let k = idx(x, y);
+                *bits.add(k) = adjust(*bits.add(k));
+            }
+        }
+        for i in 1..SRC_PIXELS {
+            let y = y0 + i * l.zoom;
+            for x in x0..x0 + l.mag {
+                if (x - x0) % l.zoom == 0 { continue; } // 交点已在竖线处理
+                let k = idx(x, y);
+                *bits.add(k) = adjust(*bits.add(k));
+            }
+        }
+    }
+
+    /// 从冻结位图绘制放大预览：奇数像素网格 + 中心像素高亮 + 色块 / HEX / RGB / 坐标 + 操作提示
+    unsafe fn render_magnifier(pt: POINT) {
+        let mag = MAGNIFIER.with(|c| c.get());
+        let snap = SNAPSHOT_DC.with(|c| c.get());
+        let dc = MAG_DC.with(|c| c.get());
+        if mag.is_null() || snap.is_null() || dc.is_null() { return; }
+        let l = LAYOUT.with(|c| c.get());
+        let [hex_font, mono_font, hint_font] = FONTS.with(|c| c.get());
+        let (v_left, v_top) = (V_LEFT.with(|c| c.get()), V_TOP.with(|c| c.get()));
+        let (v_w, v_h) = (V_W.with(|c| c.get()), V_H.with(|c| c.get()));
+        let (sx, sy) = (pt.x - v_left, pt.y - v_top);
+        let half = SRC_PIXELS / 2;
+
+        // 背景与外框
+        fill(dc, 0, 0, l.win_w, l.win_h, C_PANEL);
+        let (mx, my) = (l.border, l.border);
+        fill(dc, mx, my, mx + l.mag, my + l.mag, C_OFFSCREEN);
+
+        // 放大区：只拷贝与虚拟桌面相交的部分，越界处保持深色，中心像素始终对齐光标
+        let (left, top) = (sx - half, sy - half);
+        let (ix0, iy0) = (left.max(0), top.max(0));
+        let (ix1, iy1) = ((left + SRC_PIXELS).min(v_w), (top + SRC_PIXELS).min(v_h));
+        if ix1 > ix0 && iy1 > iy0 {
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchBlt(dc, mx + (ix0 - left) * l.zoom, my + (iy0 - top) * l.zoom,
+                (ix1 - ix0) * l.zoom, (iy1 - iy0) * l.zoom, snap, ix0, iy0, ix1 - ix0, iy1 - iy0, SRCCOPY);
+        }
+        GdiFlush();
+        blend_grid(MAG_BITS.with(|c| c.get()), &l);
+
+        // 中心像素：2px 白框 + 1px 黑框，任意底色下都醒目
+        let cx = mx + half * l.zoom;
+        let cy = my + half * l.zoom;
+        frame(dc, cx - 2, cy - 2, cx + l.zoom + 3, cy + l.zoom + 3, 0x0000_0000);
+        frame(dc, cx - 1, cy - 1, cx + l.zoom + 2, cy + l.zoom + 2, 0x00FF_FFFF);
+        frame(dc, cx, cy, cx + l.zoom + 1, cy + l.zoom + 1, 0x00FF_FFFF);
+
+        frame(dc, 0, 0, l.win_w, l.win_h, C_FRAME);
+        fill(dc, l.border, l.info_top - 1, l.win_w - l.border, l.info_top, C_SEPARATOR);
+
+        // 信息区：色块 + HEX / RGB / 坐标
+        let center = if sx >= 0 && sy >= 0 && sx < v_w && sy < v_h {
+            colorref_to_rgba(GetPixel(snap, sx, sy))
+        } else { None };
+        let (sw_x, sw_y) = (l.border + l.pad, l.info_top + l.pad);
+        match center {
+            Some([r, g, b, _]) => fill(dc, sw_x, sw_y, sw_x + l.swatch, sw_y + l.swatch,
+                ((b as u32) << 16) | ((g as u32) << 8) | r as u32),
+            None => fill(dc, sw_x, sw_y, sw_x + l.swatch, sw_y + l.swatch, C_OFFSCREEN),
+        }
+        frame(dc, sw_x, sw_y, sw_x + l.swatch, sw_y + l.swatch, C_FRAME);
+
+        SetBkMode(dc, 1); // TRANSPARENT
+        SetTextAlign(dc, TA_LEFT);
+        let (hex, rgb) = match center {
+            Some([r, g, b, _]) => (format!("#{r:02X}{g:02X}{b:02X}"), format!("RGB {r:>3} {g:>3} {b:>3}")),
+            None => ("屏幕外".to_string(), "RGB   -   -   -".to_string()),
+        };
+        text(dc, l.text_x, sw_y - 1, hex_font, C_TEXT, &hex);
+        text(dc, l.text_x, sw_y + l.row_rgb, mono_font, C_TEXT, &rgb);
+        text(dc, l.text_x, sw_y + l.row_xy, mono_font, C_MUTED, &format!("X {:<5} Y {}", pt.x, pt.y));
+
+        // 操作提示
+        let hint_top = sw_y + l.swatch + l.pad;
+        fill(dc, l.border, hint_top, l.win_w - l.border, hint_top + 1, C_SEPARATOR);
+        SetTextAlign(dc, TA_CENTER);
+        text(dc, l.win_w / 2, hint_top + 1 + (l.hint_h - l.hint_font) / 2 - 1, hint_font, C_MUTED,
+            "左键取色 · 右键 / Esc 取消");
+        SetTextAlign(dc, TA_LEFT);
+
+        // 定位：默认在光标左上方；超出所在显示器时翻转到另一侧
+        let mut mi = MONITORINFO { cb_size: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let rc = if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 { mi.rc_monitor } else {
+            RECT { left: v_left, top: v_top, right: v_left + v_w, bottom: v_top + v_h }
+        };
+        let mut x = pt.x - l.gap - l.win_w;
+        let mut y = pt.y - l.gap - l.win_h;
+        if x < rc.left { x = pt.x + l.gap; }
+        if y < rc.top { y = pt.y + l.gap; }
+        x = x.min(rc.right - l.win_w).max(rc.left);
+        y = y.min(rc.bottom - l.win_h).max(rc.top);
+
+        let dst = POINT { x, y };
+        let size = SIZE { cx: l.win_w, cy: l.win_h };
+        let src = POINT { x: 0, y: 0 };
+        UpdateLayeredWindow(mag, std::ptr::null_mut(), &dst, &size, dc, &src, 0, std::ptr::null(), ULW_OPAQUE);
+        if !MAG_SHOWN.with(|s| s.get()) {
+            ShowWindow(mag, SW_SHOW);
+            SetWindowPos(mag, (-1isize) as HWND, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            MAG_SHOWN.with(|s| s.set(true));
+        }
+    }
+
+    /// 光标移动时才重绘，静止时不占用 CPU
+    unsafe fn refresh() {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt) == 0 { return; }
+        if LAST_PT.with(|c| c.get()) == (pt.x, pt.y) { return; }
+        LAST_PT.with(|c| c.set((pt.x, pt.y)));
+        render_magnifier(pt);
+    }
+
+    extern "system" fn magnifier_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize {
+        match msg {
+            WM_DESTROY => 0,
+            _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+        }
+    }
+
+    extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize {
+        match msg {
+            WM_PAINT => unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let snap = SNAPSHOT_DC.with(|c| c.get());
+                    let w = V_W.with(|c| c.get());
+                    let h = V_H.with(|c| c.get());
+                    if BitBlt(hdc, 0, 0, w, h, snap, 0, 0, SRCCOPY) == 0 {
+                        PatBlt(hdc, 0, 0, w, h, BLACKNESS);
+                    }
+                    EndPaint(hwnd, &ps);
+                }
+                0
+            },
+            WM_ERASEBKGND => 1,
+            // 按下只记录意图并捕获鼠标；抬起时才结束，保证整个点击（含抬起）都被遮罩吞掉，
+            // 不会把 WM_xBUTTONUP 漏给下方软件（右键菜单通常在抬起时弹出）
+            WM_LBUTTONDOWN => unsafe {
+                // 忽略进入瞬间的残留点击
+                if TIMER_START.with(|t| t.get().unwrap_or_else(Instant::now).elapsed()) < Duration::from_millis(80) {
+                    return 0;
+                }
+                let x = (l_param as i16) as i32;
+                let y = ((l_param >> 16) as i16) as i32;
+                let snap = SNAPSHOT_DC.with(|c| c.get());
+                let color = if snap.is_null() { None } else { colorref_to_rgba(GetPixel(snap, x, y)) };
+                SetCapture(hwnd);
+                PENDING.set(Pending::Pick(color));
+                0
+            },
+            WM_LBUTTONUP => unsafe {
+                if let Pending::Pick(color) = PENDING.get() {
+                    ReleaseCapture();
+                    close(color);
+                }
+                0
+            },
+            WM_RBUTTONDOWN => unsafe {
+                SetCapture(hwnd);
+                PENDING.set(Pending::Cancel);
+                0
+            },
+            WM_RBUTTONUP => unsafe {
+                if PENDING.get() == Pending::Cancel {
+                    ReleaseCapture();
+                    close(None);
+                }
+                0
+            },
+            // 吞掉其余鼠标按键与滚轮，不传给任何窗口
+            WM_CONTEXTMENU | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK => 0,
+            // Esc 同样等松开后再退出，避免 WM_KEYUP 落到其他窗口
+            WM_KEYDOWN if w_param == VK_ESCAPE => {
+                ESC_DOWN.set(true);
+                0
+            },
+            WM_KEYUP if w_param == VK_ESCAPE => unsafe {
+                if ESC_DOWN.get() { close(None); }
+                0
+            },
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => 0,
+            WM_MOUSEMOVE => unsafe {
+                refresh();
+                0
+            },
+            WM_TIMER => unsafe {
+                // 无时间限制；兜底轮询 Esc（遮罩未获得键盘焦点时也能取消），同样在松开时退出
+                let elapsed = TIMER_START.with(|t| t.get().unwrap_or_else(Instant::now).elapsed());
+                let esc_pressed = (GetAsyncKeyState(VK_ESCAPE_KEY) as u16 & 0x8000) != 0;
+                if elapsed > Duration::from_millis(80) && esc_pressed {
+                    ESC_DOWN.set(true);
+                } else if ESC_DOWN.get() && !esc_pressed {
+                    KillTimer(hwnd, w_param);
+                    close(None);
+                    return 0;
+                }
+                refresh();
+                0
+            },
+            WM_DESTROY => unsafe {
+                PostQuitMessage(0);
+                0
+            },
+            _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+        }
+    }
+
+    fn dib_info(width: i32, height: i32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmi_header: BITMAPINFOHEADER {
+                bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                bi_width: width,
+                bi_height: height,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0, // BI_RGB
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        }
+    }
+
+    pub fn wait_and_pick() -> Result<Option<[u8; 4]>, String> {
+        unsafe {
+            let v_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let v_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let v_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let v_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if v_w <= 0 || v_h <= 0 { return Err("获取虚拟桌面尺寸失败".into()); }
+            let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() { return Err("获取屏幕 DC 失败".into()); }
+            let snap_dc = CreateCompatibleDC(screen);
+            let snap_info = dib_info(v_w, v_h);
+            let snap_bitmap = CreateDIBSection(snap_dc, &snap_info, DIB_RGB_COLORS, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+            if snap_dc.is_null() || snap_bitmap.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+                if !snap_dc.is_null() { DeleteDC(snap_dc); }
+                if !snap_bitmap.is_null() { DeleteObject(snap_bitmap); }
+                return Err("创建冻结屏幕位图失败".into());
+            }
+            let snap_old = SelectObject(snap_dc, snap_bitmap);
+            // 一次性冻结整个虚拟桌面；之后放大镜只从该位图取样
+            if BitBlt(snap_dc, 0, 0, v_w, v_h, screen, v_left, v_top, SRCCOPY) == 0 {
+                PatBlt(snap_dc, 0, 0, v_w, v_h, BLACKNESS);
+            }
+            ReleaseDC(std::ptr::null_mut(), screen);
+
+            let layout = make_layout(GetDpiForSystem());
+            let mag_dc = CreateCompatibleDC(snap_dc);
+            let mag_info = dib_info(layout.win_w, layout.win_h);
+            let mut mag_bits: *mut c_void = std::ptr::null_mut();
+            let mag_bitmap = CreateDIBSection(mag_dc, &mag_info, DIB_RGB_COLORS, &mut mag_bits, std::ptr::null_mut(), 0);
+            if mag_dc.is_null() || mag_bitmap.is_null() {
+                SelectObject(snap_dc, snap_old);
+                DeleteObject(snap_bitmap);
+                DeleteDC(snap_dc);
+                if !mag_dc.is_null() { DeleteDC(mag_dc); }
+                if !mag_bitmap.is_null() { DeleteObject(mag_bitmap); }
+                return Err("创建放大镜画布失败".into());
+            }
+            let mag_old = SelectObject(mag_dc, mag_bitmap);
+            PatBlt(mag_dc, 0, 0, layout.win_w, layout.win_h, BLACKNESS);
+
+            let font = |h: i32, weight: i32, face: &str| {
+                let name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+                CreateFontW(-h, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, name.as_ptr())
+            };
+            let fonts = [
+                font(layout.hex_font, 700, "Consolas"),
+                font(layout.mono_font, 400, "Consolas"),
+                font(layout.hint_font, 400, "Microsoft YaHei UI"),
+            ];
+
+            V_LEFT.set(v_left); V_TOP.set(v_top); V_W.set(v_w); V_H.set(v_h);
+            SNAPSHOT_DC.set(snap_dc); MAG_DC.set(mag_dc); MAG_BITS.set(mag_bits as *mut u32);
+            LAYOUT.set(layout); FONTS.set(fonts); LAST_PT.set((i32::MIN, i32::MIN));
+            TIMER_START.set(Some(Instant::now())); MAG_SHOWN.set(false);
+            PENDING.set(Pending::None); ESC_DOWN.set(false);
+            let (tx, rx) = mpsc::channel();
+            SENDER.set(Some(tx));
+
+            let overlay_class: Vec<u16> = "TilingoEyedropperFreezeV1\0".encode_utf16().collect();
+            let mag_class: Vec<u16> = "TilingoEyedropperMagV1\0".encode_utf16().collect();
+            let instance = GetModuleHandleW(std::ptr::null());
+            let cross = LoadCursorW(std::ptr::null_mut(), IDC_CROSS as *const u16);
+            let null_brush = GetStockObject(NULL_BRUSH);
+            let ov_class = WNDCLASSW {
+                style: 0, lpfn_wnd_proc: overlay_proc as *const () as usize,
+                cb_cls_extra: 0, cb_wnd_extra: 0, h_instance: instance,
+                h_icon: std::ptr::null_mut(), h_cursor: cross, hbr_background: null_brush,
+                lpsz_menu_name: std::ptr::null(), lpsz_class_name: overlay_class.as_ptr(),
+            };
+            let mg_class = WNDCLASSW {
+                style: 0, lpfn_wnd_proc: magnifier_proc as *const () as usize,
+                cb_cls_extra: 0, cb_wnd_extra: 0, h_instance: instance,
+                h_icon: std::ptr::null_mut(), h_cursor: cross, hbr_background: null_brush,
+                lpsz_menu_name: std::ptr::null(), lpsz_class_name: mag_class.as_ptr(),
+            };
+            RegisterClassW(&ov_class);
+            RegisterClassW(&mg_class);
+
+            let overlay = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW, overlay_class.as_ptr(), overlay_class.as_ptr(),
+                WS_POPUP | WS_VISIBLE, v_left, v_top, v_w, v_h,
+                std::ptr::null_mut(), 0, instance, std::ptr::null_mut(),
+            );
+            let release_fonts = || for f in fonts { if !f.is_null() { DeleteObject(f); } };
+            if overlay.is_null() {
+                SelectObject(snap_dc, snap_old); DeleteObject(snap_bitmap); DeleteDC(snap_dc);
+                SelectObject(mag_dc, mag_old); DeleteObject(mag_bitmap); DeleteDC(mag_dc);
+                release_fonts();
+                SENDER.set(None); SNAPSHOT_DC.set(std::ptr::null_mut()); MAG_DC.set(std::ptr::null_mut());
+                MAG_BITS.set(std::ptr::null_mut()); FONTS.set([std::ptr::null_mut(); 3]);
+                return Err("创建全屏冻结遮罩失败".into());
+            }
+            OVERLAY.set(overlay);
+            // WS_EX_TRANSPARENT：放大预览不拦截鼠标，点击始终落到冻结遮罩上
+            let magnifier = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                mag_class.as_ptr(), mag_class.as_ptr(), WS_POPUP,
+                0, 0, layout.win_w, layout.win_h, std::ptr::null_mut(), 0, instance, std::ptr::null_mut(),
+            );
+            MAGNIFIER.set(magnifier);
+            SetForegroundWindow(overlay);
+            refresh();
+            SetTimer(overlay, 1, 16, std::ptr::null_mut());
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+
+            OVERLAY.set(std::ptr::null_mut());
+            MAGNIFIER.set(std::ptr::null_mut());
+            SNAPSHOT_DC.set(std::ptr::null_mut());
+            MAG_DC.set(std::ptr::null_mut());
+            MAG_BITS.set(std::ptr::null_mut());
+            FONTS.set([std::ptr::null_mut(); 3]);
+            release_fonts();
+            SelectObject(snap_dc, snap_old);
+            DeleteObject(snap_bitmap);
+            DeleteDC(snap_dc);
+            SelectObject(mag_dc, mag_old);
+            DeleteObject(mag_bitmap);
+            DeleteDC(mag_dc);
+            rx.recv().map_err(|e| format!("取色结果丢失: {e}"))
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_screen_color() -> Result<Option<[u8; 4]>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(screen_picker::wait_and_pick)
+            .await
+            .map_err(|e| format!("取色线程失败: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
 }
 
 // Windows 上在同步命令内创建窗口会死锁（wry#583），因此三个创建窗口命令必须为 async。
@@ -55,8 +792,21 @@ async fn open_tile_editor_window(app: AppHandle, tile_name: String) -> Result<()
     Ok(())
 }
 
+// 浮动面板：无系统边框、自绘标题栏（D-025）。grab_x / grab_y 为光标在面板内的逻辑像素偏移，
+// 给定时窗口按当前光标（桌面物理坐标）定位，使拖出位置与松手位置一致。
 #[tauri::command]
-async fn open_panel_window(app: AppHandle, panel: String, title: String) -> Result<(), String> {
+async fn open_panel_window(
+    app: AppHandle,
+    panel: String,
+    title: String,
+    width: Option<f64>,
+    height: Option<f64>,
+    grab_x: Option<f64>,
+    grab_y: Option<f64>,
+    // 恢复布局时使用的窗口左上角（桌面物理坐标，D-026）；不在任何显示器上时忽略
+    x: Option<i32>,
+    y: Option<i32>,
+) -> Result<(), String> {
     // WebviewUrl::App 接收路径部分（PathBuf），查询字符串会被转义，故使用独立静态入口。
     let html = match panel.as_str() {
         "layers" => "panel-layers.html",
@@ -69,12 +819,146 @@ async fn open_panel_window(app: AppHandle, panel: String, title: String) -> Resu
         window.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    WebviewWindowBuilder::new(&app, label, WebviewUrl::App(html.into()))
+    let window = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(html.into()))
         .title(title)
-        .inner_size(300.0, 520.0)
+        .decorations(false)
+        .inner_size(width.unwrap_or(300.0), height.unwrap_or(520.0))
+        .min_inner_size(200.0, 120.0)
+        .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
+    if let (Some(gx), Some(gy)) = (grab_x, grab_y) {
+        let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+        let scale = app
+            .monitor_from_point(cursor.x, cursor.y)
+            .ok()
+            .flatten()
+            .map(|m| m.scale_factor())
+            .unwrap_or(1.0);
+        window
+            .set_position(PhysicalPosition::new(
+                (cursor.x - gx * scale).round() as i32,
+                (cursor.y - gy * scale).round() as i32,
+            ))
+            .map_err(|e| e.to_string())?;
+    } else if let (Some(px), Some(py)) = (x, y) {
+        let on_screen = app
+            .monitor_from_point(px as f64 + 40.0, py as f64 + 14.0)
+            .ok()
+            .flatten()
+            .is_some();
+        if on_screen {
+            window
+                .set_position(PhysicalPosition::new(px, py))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
+    emit_panel_geometry(&app, &panel);
     Ok(())
+}
+
+const LAYOUT_FILE: &str = "layout.json";
+
+/// 读取面板布局（D-026）。文件不存在时返回 None，由前端使用默认布局。
+#[tauri::command]
+fn load_layout(app: AppHandle) -> Result<Option<String>, String> {
+    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(LAYOUT_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取布局失败: {e}")),
+    }
+}
+
+/// 写入面板布局：先校验为合法 JSON，再写临时文件后替换，避免写到一半损坏原文件。
+#[tauri::command]
+fn save_layout(app: AppHandle, content: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| format!("布局不是合法 JSON: {e}"))?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let tmp = dir.join("layout.json.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("写入布局失败: {e}"))?;
+    fs::rename(&tmp, dir.join(LAYOUT_FILE)).map_err(|e| format!("替换布局文件失败: {e}"))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelGeometryPayload {
+    panel: String,
+    /// 窗口左上角，桌面物理坐标
+    x: i32,
+    y: i32,
+    /// 客户区尺寸，逻辑像素
+    width: f64,
+    height: f64,
+}
+
+fn emit_panel_geometry<R: tauri::Runtime>(app: &AppHandle<R>, panel: &str) {
+    let Some(window) = app.get_webview_window(&format!("panel-{panel}")) else {
+        return;
+    };
+    let (Ok(pos), Ok(size), Ok(scale)) = (window.outer_position(), window.inner_size(), window.scale_factor()) else {
+        return;
+    };
+    let _ = app.emit_to(
+        "main",
+        "panel://geometry",
+        PanelGeometryPayload {
+            panel: panel.to_string(),
+            x: pos.x,
+            y: pos.y,
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+        },
+    );
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelDragPayload {
+    panel: String,
+    phase: &'static str,
+    client_x: f64,
+    client_y: f64,
+}
+
+/// 开始拖动浮动面板：返回光标相对窗口左上角的物理像素偏移。
+#[tauri::command]
+fn panel_drag_begin(app: AppHandle, panel: String) -> Result<(f64, f64), String> {
+    let window = app
+        .get_webview_window(&format!("panel-{panel}"))
+        .ok_or_else(|| format!("面板窗口不存在: {panel}"))?;
+    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    Ok((cursor.x - pos.x as f64, cursor.y - pos.y as f64))
+}
+
+/// 拖动浮动面板：按光标移动窗口，并把光标换算为主窗口客户区逻辑坐标经 `panel://drag` 通知主窗口。
+#[tauri::command]
+fn panel_drag_move(app: AppHandle, panel: String, offset_x: f64, offset_y: f64, drop: bool) -> Result<(), String> {
+    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+    if !drop {
+        if let Some(window) = app.get_webview_window(&format!("panel-{panel}")) {
+            window
+                .set_position(PhysicalPosition::new(
+                    (cursor.x - offset_x).round() as i32,
+                    (cursor.y - offset_y).round() as i32,
+                ))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let main = app.get_webview_window("main").ok_or("主窗口不存在")?;
+    let inner = main.inner_position().map_err(|e| e.to_string())?;
+    let scale = main.scale_factor().map_err(|e| e.to_string())?;
+    let payload = PanelDragPayload {
+        panel,
+        phase: if drop { "drop" } else { "move" },
+        client_x: (cursor.x - inner.x as f64) / scale,
+        client_y: (cursor.y - inner.y as f64) / scale,
+    };
+    app.emit_to("main", "panel://drag", payload).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -90,6 +974,17 @@ fn close_panel_window(app: AppHandle, panel: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
+            // 浮动面板窗口销毁时通知主窗口，由主窗口判定是已停靠还是被关闭（D-025）
+            if let Some(panel) = window.label().strip_prefix("panel-") {
+                match event {
+                    WindowEvent::Destroyed => {
+                        let _ = window.app_handle().emit_to("main", "panel://closed", panel.to_string());
+                    }
+                    // 浮动窗口移动或缩放后上报几何信息，供主窗口持久化布局（D-026）
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => emit_panel_geometry(window.app_handle(), panel),
+                    _ => {}
+                }
+            }
             // 主窗口关闭即退出整个应用，所属子窗口一并关闭（Tauri 默认最后一个窗口关闭才退出）
             if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
                 let app = window.app_handle();
@@ -105,10 +1000,15 @@ pub fn run() {
             save_document,
             load_document,
             document_saved,
+            pick_screen_color,
             open_preview_window,
             open_tile_editor_window,
             open_panel_window,
-            close_panel_window
+            close_panel_window,
+            panel_drag_begin,
+            panel_drag_move,
+            load_layout,
+            save_layout
         ])
         .run(tauri::generate_context!())
         .expect("Tilingo 应用启动失败");

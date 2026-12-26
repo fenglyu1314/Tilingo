@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { brushMask, compositeCanvas, findLayerById, hitTile, readPixel } from '../model/document';
-import type { BrushShape, CanvasDocument, CanvasLayer, EditorTool, Id, PixelLayer, RGBA, TileInstance, ViewTransform } from '../types';
+import { createPortal } from 'react-dom';
+import { affineCorners, brushMask, compositeCanvas, findLayerById, hitTile, isReferenceLayer, readPixel } from '../model/document';
+import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, Id, PixelLayer, RGBA, TileInstance, TransformSession, ViewTransform } from '../types';
+import { rgbaToCss, rgbaToHex, sameRgba } from '../ui/ColorPicker';
 import { Ruler } from '../ui/Ruler';
 import { fitView, screenToWorld, zoomAt } from './view';
 
@@ -20,12 +22,17 @@ export interface EditorPanelProps {
   brushSize: number;
   brushShape: BrushShape;
   tempSelect: boolean;
+  canPaint: boolean;
+  transform: TransformSession | null;
   viewCommand?: ViewCommand;
   onSelectLayer: (id: Id) => void;
   onSelectTile: (id: Id | null) => void;
   onMoveTileStart: () => void;
   onMoveTile: (tileId: Id, x: number, y: number) => void;
   onMoveTileEnd: () => void;
+  onMoveLayerStart: () => void;
+  onMoveLayerPixels: (layerId: Id, dx: number, dy: number) => void;
+  onMoveLayerEnd: () => void;
   onOpenTileContextMenu: (tileId: Id, clientX: number, clientY: number) => void;
   onStrokeStart: () => void;
   onStrokeMove: (target: StrokeTarget, x: number, y: number) => void;
@@ -34,12 +41,20 @@ export interface EditorPanelProps {
   onStatus: (text: string) => void;
   onViewChange: (view: ViewTransform) => void;
   onHoverInfo: (info: HoverInfo) => void;
+  onTransformMatrixChange: (matrix: AffineMatrix) => void;
+  onTransformCommit: () => void;
+  onTransformCancel: () => void;
 }
 
 type DragState =
   | { kind: 'pan'; startX: number; startY: number; originX: number; originY: number }
   | { kind: 'move'; tileId: Id; offsetX: number; offsetY: number }
-  | { kind: 'stroke'; target: StrokeTarget; lastX: number; lastY: number };
+  | { kind: 'move-layer'; layerId: Id; scale: number; startWx: number; startWy: number; appliedDx: number; appliedDy: number }
+  | { kind: 'stroke'; target: StrokeTarget; lastX: number; lastY: number }
+  | { kind: 'transform'; handle: number | 'move'; startWx: number; startWy: number; startMatrix: AffineMatrix }
+  | { kind: 'transform-rotate'; centerX: number; centerY: number; startAngle: number; startMatrix: AffineMatrix };
+
+type Point = { x: number; y: number };
 
 function isInput(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -64,8 +79,114 @@ function tileCanvas(off: HTMLCanvasElement, pixels: Uint8ClampedArray, width: nu
   return off;
 }
 
+const HANDLE_HIT_PX = 12;
+
+function transformHandles(m: AffineMatrix): Point[] {
+  const [p0, p1, p2, p3] = affineCorners(m);
+  const mid = (a: Point, b: Point): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  return [p0, p1, p2, p3, mid(p0, p1), mid(p1, p2), mid(p2, p3), mid(p3, p0)];
+}
+
+function transformCenter(m: AffineMatrix): Point {
+  return { x: m.e + (m.a + m.c) / 2, y: m.f + (m.b + m.d) / 2 };
+}
+
+function hitTransform(m: AffineMatrix, wx: number, wy: number, scale: number): number | 'move' | 'rotate' | null {
+  const threshold = HANDLE_HIT_PX / scale;
+  const handles = transformHandles(m);
+  for (let i = 0; i < handles.length; i++) {
+    if (Math.hypot(handles[i].x - wx, handles[i].y - wy) <= threshold) return i;
+  }
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) > 1e-9) {
+    const dx = wx - m.e;
+    const dy = wy - m.f;
+    const u = (m.d * dx - m.c * dy) / det;
+    const v = (-m.b * dx + m.a * dy) / det;
+    if (u >= 0 && u <= 1 && v >= 0 && v <= 1) return 'move';
+  }
+  const corners = affineCorners(m);
+  const minX = Math.min(...corners.map((p) => p.x));
+  const maxX = Math.max(...corners.map((p) => p.x));
+  const minY = Math.min(...corners.map((p) => p.y));
+  const maxY = Math.max(...corners.map((p) => p.y));
+  const pad = 22 / scale;
+  if (wx >= minX - pad && wx <= maxX + pad && wy >= minY - pad && wy <= maxY + pad) return 'rotate';
+  return null;
+}
+
+function applyTransformDrag(
+  start: AffineMatrix, handle: number | 'move',
+  wx: number, wy: number, startWx: number, startWy: number, shift: boolean,
+): AffineMatrix {
+  let { a: ux, b: uy, c: vx, d: vy, e, f } = start;
+  if (handle === 'move') {
+    return { ...start, e: e + (wx - startWx), f: f + (wy - startWy) };
+  }
+  if (handle < 4) {
+    const su = handle === 1 || handle === 2 ? 1 : 0;
+    const sv = handle === 2 || handle === 3 ? 1 : 0;
+    const fixedX = e + (1 - su) * ux + (1 - sv) * vx;
+    const fixedY = f + (1 - su) * uy + (1 - sv) * vy;
+    const sU = su ? -1 : 1;
+    const sV = sv ? -1 : 1;
+    const du = sU * ux; const dv = sU * uy;
+    const eu = sV * vx; const ev = sV * vy;
+    const dx = fixedX - wx;
+    const dy = fixedY - wy;
+    let nDu: number; let nDv: number; let nEu: number; let nEv: number;
+    if (shift) {
+      const len2u = du * du + dv * dv;
+      const len2v = eu * eu + ev * ev;
+      const ku = len2u > 1e-9 ? (dx * du + dy * dv) / len2u : 1;
+      const kv = len2v > 1e-9 ? (dx * eu + dy * ev) / len2v : 1;
+      nDu = du * ku; nDv = dv * ku; nEu = eu * kv; nEv = ev * kv;
+    } else {
+      const oldLen = Math.hypot(du + eu, dv + ev);
+      const ratio = Math.max(0.02, oldLen > 1e-9 ? Math.hypot(dx, dy) / oldLen : 1);
+      nDu = du * ratio; nDv = dv * ratio; nEu = eu * ratio; nEv = ev * ratio;
+    }
+    ux = sU * nDu; uy = sU * nDv; vx = sV * nEu; vy = sV * nEv;
+    // 固定对角顶点，避免拖动控制点时整个变换框跟着平移
+    e = fixedX - (1 - su) * ux - (1 - sv) * vx;
+    f = fixedY - (1 - su) * uy - (1 - sv) * vy;
+    return { a: ux, b: uy, c: vx, d: vy, e, f };
+  }
+  const isU = handle === 5 || handle === 7;
+  const su = handle === 5 ? 1 : handle === 7 ? 0 : 0.5;
+  const sv = handle === 6 ? 1 : handle === 4 ? 0 : 0.5;
+  if (isU) {
+    const fx = e + (1 - su) * ux + sv * vx;
+    const fy = f + (1 - su) * uy + sv * vy;
+    const nUx = su ? wx - fx : fx - wx;
+    const nUy = su ? wy - fy : fy - wy;
+    e = fx - (1 - su) * nUx - sv * vx;
+    f = fy - (1 - su) * nUy - sv * vy;
+    ux = nUx; uy = nUy;
+  } else {
+    const fx = e + su * ux + (1 - sv) * vx;
+    const fy = f + su * uy + (1 - sv) * vy;
+    const nVx = sv ? wx - fx : fx - wx;
+    const nVy = sv ? wy - fy : fy - wy;
+    e = fx - su * ux - (1 - sv) * nVx;
+    f = fy - su * uy - (1 - sv) * nVy;
+    vx = nVx; vy = nVy;
+  }
+  return { a: ux, b: uy, c: vx, d: vy, e, f };
+}
+
+function rotateMatrix(start: AffineMatrix, centerX: number, centerY: number, deltaRad: number): AffineMatrix {
+  const cos = Math.cos(deltaRad);
+  const sin = Math.sin(deltaRad);
+  const rot = (x: number, y: number) => ({ x: x * cos - y * sin, y: x * sin + y * cos });
+  const u = rot(start.a, start.b);
+  const v = rot(start.c, start.d);
+  const p = rot(start.e - centerX, start.f - centerY);
+  return { a: u.x, b: u.y, c: v.x, d: v.y, e: centerX + p.x, f: centerY + p.y };
+}
+
 export function EditorPanel(props: EditorPanelProps) {
-  const { doc, tool, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, tempSelect } = props;
+  const { doc, tool, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, tempSelect, canPaint, transform } = props;
   const effectiveTool: EditorTool = tempSelect || tool === 'select' ? 'select' : tool;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -77,6 +198,8 @@ export function EditorPanel(props: EditorPanelProps) {
   const [size, setSize] = useState({ width: 800, height: 600 });
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [hover, setHover] = useState<{ wx: number; wy: number; tile: TileInstance | null } | null>(null);
+  const [pickerPreview, setPickerPreview] = useState<{ color: RGBA; clientX: number; clientY: number } | null>(null);
+  useEffect(() => { setPickerPreview(null); }, [tool, canPaint, transform]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -180,9 +303,13 @@ export function EditorPanel(props: EditorPanelProps) {
     ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
     for (const layer of doc.layers) {
       if (!layer.visible) continue;
+      if (transform?.replace && !transform.targetTile && transform.targetLayerId === layer.id) continue;
       ctx.globalAlpha = layer.opacity;
       if (layer.type === 'pixel') {
-        ctx.drawImage(tileCanvas(off, layer.rgba, layer.width, layer.height), ox, oy, cw, ch);
+        const n = layer.resolutionScale || 1;
+        ctx.imageSmoothingEnabled = isReferenceLayer(layer);
+        ctx.drawImage(tileCanvas(off, layer.rgba, layer.width, layer.height), ox, oy, (layer.width / n) * s, (layer.height / n) * s);
+        ctx.imageSmoothingEnabled = false;
       } else {
         for (const tile of layer.tiles) {
           const pixels = compositeCanvas(tile);
@@ -200,6 +327,53 @@ export function EditorPanel(props: EditorPanelProps) {
     ctx.strokeStyle = '#8e98ac';
     ctx.lineWidth = 1;
     ctx.strokeRect(ox + 0.5, oy + 0.5, cw - 1, ch - 1);
+
+    // 自由变换实时预览与 PS 风格 8 手柄定界框
+    if (transform) {
+      const t = transform;
+      const m = t.matrix;
+      const srcCanvas = tileCanvas(document.createElement('canvas'), t.source.rgba, t.source.width, t.source.height);
+      ctx.save();
+      // 变换过程中不按画布裁切，仅 Enter 提交时由目标缓冲裁切
+      ctx.globalAlpha = 0.9;
+      ctx.imageSmoothingEnabled = t.sampling === 'smooth';
+      ctx.setTransform(
+        (dpr * s * m.a) / t.source.width, (dpr * s * m.b) / t.source.width,
+        (dpr * s * m.c) / t.source.height, (dpr * s * m.d) / t.source.height,
+        dpr * (ox + m.e * s), dpr * (oy + m.f * s),
+      );
+      ctx.drawImage(srcCanvas, 0, 0);
+      ctx.restore();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const toScreen = (p: Point): Point => ({ x: ox + p.x * s, y: oy + p.y * s });
+      const corners = affineCorners(m).map(toScreen);
+      const handles = transformHandles(m).map(toScreen);
+      const center = toScreen(transformCenter(m));
+      ctx.save();
+      ctx.strokeStyle = '#46a8ff';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(corners[0].x, corners[0].y);
+      for (let i = 1; i < 4; i++) ctx.lineTo(corners[i].x, corners[i].y);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const h of handles) {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#1c70c4';
+        ctx.lineWidth = 1;
+        ctx.fillRect(h.x - 4.5, h.y - 4.5, 9, 9);
+        ctx.strokeRect(h.x - 4.5, h.y - 4.5, 9, 9);
+      }
+      ctx.strokeStyle = '#46a8ff';
+      ctx.beginPath();
+      ctx.moveTo(center.x - 5, center.y); ctx.lineTo(center.x + 5, center.y);
+      ctx.moveTo(center.x, center.y - 5); ctx.lineTo(center.x, center.y + 5);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Tile 实例高亮与像素网格（仅主画布裁切范围内可见）
     const activeTile = activeTileOf(doc, activeTileId);
@@ -227,7 +401,8 @@ export function EditorPanel(props: EditorPanelProps) {
 
     // 悬停像素框（世界坐标，与画布边界一致）
     const activeLayer = doc.layers.find((l) => l.id === activeLayerId);
-    if (hover && activeLayer?.visible && effectiveTool !== 'hand' && effectiveTool !== 'select'
+    if (hover && activeLayer?.visible && canPaint && !transform
+      && effectiveTool !== 'hand' && effectiveTool !== 'select'
       && hover.wx >= 0 && hover.wy >= 0 && hover.wx < doc.width && hover.wy < doc.height) {
       const tile = activeLayer.type === 'tile' && hover.tile && activeLayer.tiles.some((t) => t.id === hover.tile!.id)
         ? hover.tile
@@ -249,7 +424,7 @@ export function EditorPanel(props: EditorPanelProps) {
         }
       }
     }
-  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape]);
+  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -259,13 +434,27 @@ export function EditorPanel(props: EditorPanelProps) {
   /** 绘制目标由当前唯一激活图层决定：像素层全画布可画，Tile 层仅其 Tile 实例内部可画 */
   function strokeTargetAt(hit: TileInstance | undefined): StrokeTarget | null {
     const active: CanvasLayer | undefined = doc.layers.find((l) => l.id === activeLayerId);
-    if (!active || !active.visible) return null;
-    if (active.type === 'pixel') return { kind: 'canvas', layerId: active.id };
+    if (!active || !active.visible || !canPaint) return null;
+    if (active.type === 'pixel') return isReferenceLayer(active) ? null : { kind: 'canvas', layerId: active.id };
     if (!hit || !active.tiles.some((t) => t.id === hit.id)) return null;
     const layerId = hit.id === activeTileId
       ? (activeTileLayerId ?? hit.layers[hit.layers.length - 1]?.id)
       : hit.layers[hit.layers.length - 1]?.id;
     return layerId ? { kind: 'tile', tileId: hit.id, layerId } : null;
+  }
+
+  /** 读取当前激活图层在画布世界坐标处的真实 RGBA（含 alpha），供吸管点击与悬停预览共用 */
+  function pickCanvasColor(wx: number, wy: number, hit: TileInstance | undefined): RGBA | null {
+    if (wx < 0 || wy < 0 || wx >= doc.width || wy >= doc.height) return null;
+    const target = strokeTargetAt(hit);
+    if (!target) return null;
+    const tileForTarget = target.kind === 'tile' ? activeTileOf(doc, target.tileId) : undefined;
+    const px = tileForTarget ? Math.floor(wx - tileForTarget.x) : Math.floor(wx);
+    const py = tileForTarget ? Math.floor(wy - tileForTarget.y) : Math.floor(wy);
+    const layer = target.kind === 'tile'
+      ? findLayerById(tileForTarget?.layers ?? [], target.layerId)
+      : doc.layers.find((l): l is PixelLayer => l.id === target.layerId);
+    return layer ? readPixel(layer, px, py) : null;
   }
 
   function handleContextMenu(e: React.MouseEvent<HTMLCanvasElement>) {
@@ -291,7 +480,34 @@ export function EditorPanel(props: EditorPanelProps) {
     }
     if (e.button !== 0) return;
 
+    if (transform) {
+      const part = hitTransform(transform.matrix, wx, wy, view.scale);
+      if (part !== null) {
+        if (part === 'rotate') {
+          const c = transformCenter(transform.matrix);
+          dragRef.current = {
+            kind: 'transform-rotate', centerX: c.x, centerY: c.y,
+            startAngle: Math.atan2(wy - c.y, wx - c.x), startMatrix: transform.matrix,
+          };
+        } else {
+          dragRef.current = { kind: 'transform', handle: part, startWx: wx, startWy: wy, startMatrix: transform.matrix };
+        }
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+      }
+      return;
+    }
+
     if (effectiveTool === 'select') {
+      const active = doc.layers.find((l) => l.id === activeLayerId);
+      if (active?.type === 'pixel' && active.role === 'reference') {
+        p.onMoveLayerStart();
+        dragRef.current = {
+          kind: 'move-layer', layerId: active.id, scale: active.resolutionScale,
+          startWx: wx, startWy: wy, appliedDx: 0, appliedDy: 0,
+        };
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+        return;
+      }
       if (hit) {
         p.onSelectTile(hit.id);
         p.onMoveTileStart();
@@ -303,21 +519,20 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
 
+    if (!canPaint) return;
+
     // 裁切范围内绘制；目标由当前唯一激活图层决定
     if (wx < 0 || wy < 0 || wx >= doc.width || wy >= doc.height) return;
+    if (tool === 'picker') {
+      const picked = pickCanvasColor(wx, wy, hit);
+      if (picked && picked[3] > 0) p.onPickColor([picked[0], picked[1], picked[2], picked[3]]);
+      return;
+    }
     const target = strokeTargetAt(hit);
     if (!target) return;
     const tileForTarget = target.kind === 'tile' ? activeTileOf(doc, target.tileId) : undefined;
     const px = tileForTarget ? Math.floor(wx - tileForTarget.x) : Math.floor(wx);
     const py = tileForTarget ? Math.floor(wy - tileForTarget.y) : Math.floor(wy);
-    if (tool === 'picker') {
-      const layer = target.kind === 'tile'
-        ? findLayerById(tileForTarget?.layers ?? [], target.layerId)
-        : doc.layers.find((l): l is PixelLayer => l.id === target.layerId);
-      const picked = layer ? readPixel(layer, px, py) : null;
-      if (picked && picked[3] > 0) p.onPickColor([picked[0], picked[1], picked[2], 255]);
-      return;
-    }
     p.onStrokeStart();
     dragRef.current = { kind: 'stroke', target, lastX: px, lastY: py };
     p.onStrokeMove(target, px, py);
@@ -327,7 +542,19 @@ export function EditorPanel(props: EditorPanelProps) {
   function handlePointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
     const { sx, sy } = localPoint(e);
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
-    setHover({ wx, wy, tile: hitTile(doc, wx, wy) ?? null });
+    const hit = hitTile(doc, wx, wy) ?? null;
+    setHover({ wx, wy, tile: hit });
+
+    if (tool === 'picker' && canPaint && !transform && !spaceHeld && !dragRef.current) {
+      const picked = pickCanvasColor(wx, wy, hit ?? undefined);
+      setPickerPreview((prev) => {
+        if (!picked || picked[3] === 0) return null;
+        if (prev && sameRgba(prev.color, picked) && Math.abs(prev.clientX - e.clientX) < 2 && Math.abs(prev.clientY - e.clientY) < 2) return prev;
+        return { color: picked, clientX: e.clientX, clientY: e.clientY };
+      });
+    } else if (pickerPreview) {
+      setPickerPreview(null);
+    }
 
     const drag = dragRef.current;
     if (!drag) return;
@@ -336,6 +563,22 @@ export function EditorPanel(props: EditorPanelProps) {
       setView((v) => ({ ...v, offsetX: drag.originX + sx - drag.startX, offsetY: drag.originY + sy - drag.startY }));
     } else if (drag.kind === 'move') {
       p.onMoveTile(drag.tileId, Math.round(wx - drag.offsetX), Math.round(wy - drag.offsetY));
+    } else if (drag.kind === 'move-layer') {
+      const targetDx = Math.round((wx - drag.startWx) * drag.scale);
+      const targetDy = Math.round((wy - drag.startWy) * drag.scale);
+      const dx = targetDx - drag.appliedDx;
+      const dy = targetDy - drag.appliedDy;
+      if (dx !== 0 || dy !== 0) {
+        p.onMoveLayerPixels(drag.layerId, dx, dy);
+        drag.appliedDx = targetDx;
+        drag.appliedDy = targetDy;
+      }
+    } else if (drag.kind === 'transform') {
+      p.onTransformMatrixChange(applyTransformDrag(drag.startMatrix, drag.handle, wx, wy, drag.startWx, drag.startWy, e.shiftKey));
+    } else if (drag.kind === 'transform-rotate') {
+      let delta = Math.atan2(wy - drag.centerY, wx - drag.centerX) - drag.startAngle;
+      if (e.shiftKey) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12);
+      p.onTransformMatrixChange(rotateMatrix(drag.startMatrix, drag.centerX, drag.centerY, delta));
     } else if (drag.kind === 'stroke') {
       const tile = drag.target.kind === 'tile' ? activeTileOf(doc, drag.target.tileId) : undefined;
       const x1 = Math.floor(wx - (tile?.x ?? 0));
@@ -363,16 +606,19 @@ export function EditorPanel(props: EditorPanelProps) {
     const drag = dragRef.current;
     if (!drag) return;
     if (drag.kind === 'move') propsRef.current.onMoveTileEnd();
+    else if (drag.kind === 'move-layer') propsRef.current.onMoveLayerEnd();
     else if (drag.kind === 'stroke') propsRef.current.onStrokeEnd();
     dragRef.current = null;
     try { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
   }
 
-  const cursor = effectiveTool === 'select'
-    ? (dragRef.current?.kind === 'move' ? 'move' : 'default')
+  const cursor = transform
+    ? (dragRef.current?.kind === 'transform-rotate' ? 'grabbing' : 'move')
     : spaceHeld || tool === 'hand'
       ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab')
-      : 'crosshair';
+      : effectiveTool === 'select'
+        ? (dragRef.current?.kind === 'move' || dragRef.current?.kind === 'move-layer' ? 'move' : 'default')
+        : canPaint ? 'crosshair' : 'not-allowed';
 
   return (
     <div className="editor-stage">
@@ -389,13 +635,25 @@ export function EditorPanel(props: EditorPanelProps) {
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           onContextMenu={handleContextMenu}
-          onPointerLeave={() => setHover(null)}
+          onPointerLeave={() => { setHover(null); setPickerPreview(null); }}
         />
         <div className="viewport-hint">
-          {tempSelect ? 'Ctrl 临时选择/移动 · ' : ''}
+          {transform ? '自由变换：拖动 8 手柄缩放 · 框外旋转 · 框内移动 · Shift 切换比例/15° · Enter 提交 · Esc 取消 · '
+            : tempSelect ? 'Ctrl 临时选择/移动 · ' : ''}
           当前图层：{doc.layers.find((l) => l.id === activeLayerId)?.name ?? '—'} · 滚轮缩放 · 空格/中键平移
         </div>
       </div>
+      {pickerPreview && createPortal(
+        <div
+          className="canvas-picker-preview alpha-checker"
+          style={{ left: pickerPreview.clientX - 88, top: pickerPreview.clientY - 88 }}
+        >
+          <span className="canvas-picker-preview-fill" style={{ background: rgbaToCss(pickerPreview.color) }} />
+          <span className="canvas-picker-preview-cross" />
+          <span className="canvas-picker-preview-hex mono">{rgbaToHex(pickerPreview.color)}</span>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

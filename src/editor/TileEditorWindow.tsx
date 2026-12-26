@@ -4,6 +4,7 @@ import { isTauri } from '../ipc/commands';
 import { emitTileStroke, base64ToBytes, type TileOpenPayload } from '../ipc/events';
 import { brushMask, compositeCanvas, drawLine, readPixel } from '../model/document';
 import type { BrushShape, EditorTool, Id, PixelLayer, RGBA, ViewTransform } from '../types';
+import { ColorButton } from '../ui/ColorPicker';
 import { Icon } from '../ui/icons';
 import { Ruler } from '../ui/Ruler';
 import { fitView, screenToWorld, zoomAt } from './view';
@@ -49,7 +50,8 @@ export function TileEditorWindow() {
     void listen<TileOpenPayload>('tile://open', (event) => {
       const t = event.payload.tile;
       const layers: PixelLayer[] = t.layers.map((l) => ({
-        id: l.id, name: l.name, type: 'pixel', visible: l.visible, opacity: l.opacity,
+        id: l.id, name: l.name, type: 'pixel', role: 'pixel', resolutionScale: 1,
+        visible: l.visible, opacity: l.opacity,
         width: l.width, height: l.height, rgba: base64ToBytes(l.rgba),
       }));
       setTile({ ...t, layers });
@@ -182,7 +184,7 @@ export function TileEditorWindow() {
     if (!layer) return;
     if (tool === 'picker') {
       const picked = readPixel(layer, px, py);
-      if (picked && picked[3] > 0) setForeground([picked[0], picked[1], picked[2], 255]);
+      if (picked && picked[3] > 0) setForeground([picked[0], picked[1], picked[2], picked[3]]);
       return;
     }
     const erase = tool === 'eraser';
@@ -246,10 +248,7 @@ export function TileEditorWindow() {
         <button type="button" className={tool === 'brush' ? 'active' : ''} onClick={() => setTool('brush')} title="画笔"><Icon name="brush" size={14} /></button>
         <button type="button" className={tool === 'eraser' ? 'active' : ''} onClick={() => setTool('eraser')} title="橡皮"><Icon name="eraser" size={14} /></button>
         <button type="button" className={tool === 'picker' ? 'active' : ''} onClick={() => setTool('picker')} title="拾色器"><Icon name="picker" size={14} /></button>
-        <input type="color" value={`#${[foreground[0], foreground[1], foreground[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`} onChange={(e) => {
-          const v = e.target.value;
-          setForeground([parseInt(v.slice(1, 3), 16), parseInt(v.slice(3, 5), 16), parseInt(v.slice(5, 7), 16), foreground[3]]);
-        }} />
+        <ColorButton className="toolbar-color-btn" value={foreground} onChange={setForeground} title="前景色" />
         <label className="option-field"><span>形状</span>
           <select value={brushShape} onChange={(e) => setBrushShape(e.target.value as BrushShape)} title="笔刷形状">
             <option value="circle">圆形</option>
@@ -260,11 +259,6 @@ export function TileEditorWindow() {
         <label className="option-field"><span>大小</span>
           <input type="number" className="brush-size-input" min={1} max={64} value={brushSize}
             onChange={(e) => setBrushSize(Math.max(1, Math.min(64, Number(e.target.value) || 1)))} title="笔刷大小（1–64px）" />
-        </label>
-        <label className="option-field"><span>Alpha</span>
-          <input type="range" min={0} max={1} step={0.05} value={foreground[3] / 255}
-            onChange={(e) => setForeground([foreground[0], foreground[1], foreground[2], Math.round(Number(e.target.value) * 255)])} />
-          <span className="mono">{Math.round((foreground[3] / 255) * 100)}%</span>
         </label>
         <span className="option-sep" />
         <select value={activeLayerId ?? ''} onChange={(e) => setActiveLayerId(e.target.value)} title="当前图层">

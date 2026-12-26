@@ -13,21 +13,33 @@ import {
 } from './ipc/events';
 import {
   closePanelWindow,
+  DEFAULT_DOCK_ORDER,
   emitPanelSync,
+  LAYOUT_VERSION,
+  loadLayout,
   openPanelWindow,
+  PANEL_IDS,
   PANEL_TITLES,
+  saveLayout,
   type PanelAction,
+  type PanelDragPayload,
+  type PanelGeometry,
   type PanelId,
   type PanelSyncPayload,
+  type PanelWindowPlacement,
+  type PersistedLayout,
 } from './ipc/panels';
 import {
+  MAX_RESOLUTION_SCALE,
   allTiles,
   cloneDocument,
+  clonePixelLayer,
   cloneTileInstance,
   compositeCanvas,
   compositeCanvasDocument,
   createEmptyDocument,
   createPixelLayer,
+  createReferenceLayer,
   createTileInstance,
   createTileLayer,
   drawLine,
@@ -35,10 +47,54 @@ import {
   findFirstTileLayer,
   findLayerById,
   getTileById,
+  isReferenceLayer,
+  rasterizeAffine,
+  resampleRgba,
+  translateLayer,
 } from './model/document';
 import { History } from './model/history';
 import { deserializeDocument, serializeDocument } from './model/serialize';
-import { type BrushShape, type CanvasDocument, type EditorTool, type Id, type PixelLayer, type RGBA, type ViewTransform } from './types';
+import {
+  type AffineMatrix, type BrushShape, type CanvasDocument, type EditorTool, type Id,
+  type PixelLayer, type RGBA, type TransformSampling, type TransformSession, type TransformSource,
+  type ViewTransform,
+} from './types';
+
+interface ClipboardPixels extends TransformSource {
+  scale: number;
+}
+
+/** PS 式面板拖动状态：index 为停靠列插入位置，null 表示松手将脱离（D-025） */
+interface DockDragState {
+  panel: PanelId;
+  source: 'dock' | 'float';
+  index: number | null;
+}
+
+const DOCK_SNAP_MARGIN = 48;
+const DOCK_DRAG_SLOP = 4;
+const DOCK_PANEL_MIN_HEIGHT = 72;
+const DOCK_PANEL_MAX_HEIGHT = 1200;
+
+interface PasteDestination {
+  kind: 'canvas' | 'tile';
+  layerId: Id;
+  tileId?: Id;
+  width: number; // 可编辑可视区域：画布 W×H 或 Tile 宽高
+  height: number;
+  scale: number; // 目标缓冲倍率
+  smooth: boolean;
+  label: string;
+}
+
+interface ImportQueueItem {
+  source: TransformSource;
+  name: string;
+  visualWidth: number;
+  visualHeight: number;
+  destination?: PasteDestination; // 无则导入为新参考图图层
+  scale?: number;
+}
 import { ContextMenu, ModalDialog, type ContextMenuItem } from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
 import { MenuBar, type MenuGroup } from './ui/MenuBar';
@@ -64,10 +120,16 @@ export default function App() {
   const [editorView, setEditorView] = useState<ViewTransform>({ scale: 2, offsetX: 80, offsetY: 80 });
   const [hoverInfo, setHoverInfo] = useState<HoverInfo>({ worldX: null, worldY: null, pixelX: null, pixelY: null });
   const [viewCommand, setViewCommand] = useState<ViewCommand | undefined>(undefined);
-  const [dialog, setDialog] = useState<'new-canvas' | 'new-tile' | null>(null);
+  const [transform, setTransform] = useState<TransformSession | null>(null);
+  const [transformSampling, setTransformSampling] = useState<TransformSampling>('smooth');
+  const [dialog, setDialog] = useState<'new-canvas' | 'new-tile' | 'new-reference' | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; tileId: Id } | null>(null);
   const [dockWidth, setDockWidth] = useState(300);
-  const [detachedPanels, setDetachedPanels] = useState<PanelId[]>([]);
+  const [dockOrder, setDockOrder] = useState<PanelId[]>(DEFAULT_DOCK_ORDER);
+  const [floatingPanels, setFloatingPanels] = useState<PanelId[]>([]);
+  const [panelHeights, setPanelHeights] = useState<Partial<Record<PanelId, number>>>({});
+  const [collapsedPanels, setCollapsedPanels] = useState<PanelId[]>([]);
+  const [dockDrag, setDockDrag] = useState<DockDragState | null>(null);
 
   const [newCanvasName, setNewCanvasName] = useState('未命名画布');
   const [newCanvasWidth, setNewCanvasWidth] = useState('512');
@@ -78,8 +140,13 @@ export default function App() {
   const [newTileWidth, setNewTileWidth] = useState('32');
   const [newTileHeight, setNewTileHeight] = useState('32');
   const [newTileBg, setNewTileBg] = useState<RGBA>([128, 144, 168, 255]);
+  const [newReferenceScale, setNewReferenceScale] = useState('2');
   const [dialogError, setDialogError] = useState('');
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const importQueueRef = useRef<ImportQueueItem[]>([]);
+  const internalClipboardRef = useRef<ClipboardPixels | null>(null);
+  const toolBeforeTransformRef = useRef<EditorTool>('select');
   const commandSeq = useRef(0);
   const historyRef = useRef(new History<CanvasDocument>(100));
   const [, forceHistoryState] = useState(0);
@@ -103,6 +170,11 @@ export default function App() {
 
   const activeLayer = doc ? findCanvasLayerById(doc.layers, activeLayerId) : undefined;
   const activeTile = doc ? getTileById(doc, activeTileId) : undefined;
+  const canPaint = !!doc && !isReferenceLayer(activeLayer);
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
+  const canPaintRef = useRef(canPaint);
+  canPaintRef.current = canPaint;
 
   const sendViewCommand = useCallback((kind: ViewCommand['kind']) => {
     commandSeq.current += 1;
@@ -305,12 +377,316 @@ export default function App() {
   });
   const handleOpacity = (id: Id, opacity: number) => handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.opacity = opacity; });
 
+  function handleAddReferenceLayer() {
+    if (!doc) return;
+    const scale = Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
+    const layer = createReferenceLayer(doc, scale, `参考图 ${scale}×`);
+    const next = cloneDocument(doc);
+    next.layers.unshift(layer); // 参考图置于底层，便于在像素画下方描画
+    commit(next);
+    setActiveLayerId(layer.id);
+    setTool('select');
+    setStatus(`已新增 ${scale}× 参考图图层（${layer.width}×${layer.height}），可导入或粘贴图片`);
+  }
+
+  function beginLayerTransform() {
+    const current = docRef.current;
+    if (!current) return;
+    const layer = findCanvasLayerById(current.layers, activeLayerId);
+    if (!layer || layer.type !== 'pixel') {
+      setStatus('请选择像素图层或参考图图层后自由变换');
+      return;
+    }
+    const sampling: TransformSampling = isReferenceLayer(layer) ? 'smooth' : 'nearest';
+    toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
+    setTransformSampling(sampling);
+    setTransform({
+      source: { rgba: new Uint8ClampedArray(layer.rgba), width: layer.width, height: layer.height },
+      matrix: { a: layer.width / (layer.resolutionScale || 1), b: 0, c: 0, d: layer.height / (layer.resolutionScale || 1), e: 0, f: 0 },
+      targetLayerId: layer.id,
+      sampling,
+      replace: true,
+      beforeDoc: cloneDocument(current),
+    });
+    sendViewCommand('fit');
+    setStatus('自由变换：拖动 8 手柄缩放 / 框外旋转 / 框内移动，Enter 提交栅格化，Esc 取消');
+  }
+
+  function handleTransformMatrixChange(matrix: AffineMatrix) {
+    setTransform((prev) => (prev ? { ...prev, matrix } : null));
+  }
+
+  function handleTransformSamplingChange(sampling: TransformSampling) {
+    setTransformSampling(sampling);
+    setTransform((prev) => (prev ? { ...prev, sampling } : null));
+  }
+
+  function startImportTransform(targetDoc: CanvasDocument, source: TransformSource, scale: number, name: string) {
+    const layer = createReferenceLayer(targetDoc, scale, name.replace(/\.[^.]+$/, '').slice(0, 40) || '参考图');
+    const fit = Math.min(targetDoc.width / source.width, targetDoc.height / source.height, 1);
+    const w = source.width * fit;
+    const h = source.height * fit;
+    setTransformSampling('smooth');
+    setTransform({
+      source,
+      matrix: { a: w, b: 0, c: 0, d: h, e: (targetDoc.width - w) / 2, f: (targetDoc.height - h) / 2 },
+      targetLayerId: layer.id,
+      sampling: 'smooth',
+      replace: true,
+      beforeDoc: cloneDocument(targetDoc),
+      newLayer: layer,
+    });
+    sendViewCommand('fit');
+    setStatus(`已导入 ${source.width}×${source.height}，调整后按 Enter 栅格化到 ${scale}× 参考图图层`);
+  }
+
+  /** 当前唯一可编辑的粘贴目标：普通/参考像素层整画布，Tile 层仅激活 Tile 实例内部图层 */
+  function getPasteDestination(current: CanvasDocument): PasteDestination | null {
+    const active = findCanvasLayerById(current.layers, activeLayerId);
+    if (active?.type === 'pixel') {
+      const scale = active.resolutionScale || 1;
+      return {
+        kind: 'canvas', layerId: active.id, width: current.width, height: current.height,
+        scale, smooth: active.role === 'reference', label: active.name,
+      };
+    }
+    if (active?.type === 'tile') {
+      const tile = getTileById(current, activeTileId);
+      if (!tile) return null;
+      const layerId = activeTileLayerId && tile.layers.some((l) => l.id === activeTileLayerId)
+        ? activeTileLayerId
+        : tile.layers[tile.layers.length - 1]?.id;
+      if (!layerId) return null;
+      return {
+        kind: 'tile', layerId, tileId: tile.id, width: tile.width, height: tile.height,
+        scale: 1, smooth: false, label: `${tile.name} 内部图层`,
+      };
+    }
+    return null;
+  }
+
+  /** 粘贴到当前可编辑目标：Enter 提交时合成栅格化，不新建图层 */
+  function startPasteSession(
+    targetDoc: CanvasDocument, source: TransformSource,
+    visualWidth: number, visualHeight: number, dest: PasteDestination, name = '图片',
+  ) {
+    const fit = Math.min(dest.width / visualWidth, dest.height / visualHeight, 1);
+    const w = visualWidth * fit;
+    const h = visualHeight * fit;
+    const sampling: TransformSampling = dest.smooth ? 'smooth' : 'nearest';
+    setTransformSampling(sampling);
+    setTransform({
+      source,
+      matrix: { a: w, b: 0, c: 0, d: h, e: (dest.width - w) / 2, f: (dest.height - h) / 2 },
+      targetLayerId: dest.kind === 'canvas' ? dest.layerId : '',
+      targetTile: dest.kind === 'tile' ? { tileId: dest.tileId!, layerId: dest.layerId } : undefined,
+      sampling,
+      replace: false,
+      beforeDoc: cloneDocument(targetDoc),
+    });
+    sendViewCommand('fit');
+    setStatus(`已粘贴 ${name} 到「${dest.label}」：调整后按 Enter 栅格化，Esc 取消`);
+  }
+
+  function commitTransform() {
+    const t = transformRef.current;
+    if (!t) return;
+    const next = cloneDocument(t.beforeDoc);
+    if (t.newLayer) next.layers.unshift(clonePixelLayer(t.newLayer));
+    let targetLabel = '';
+    let targetScale = 1;
+    if (t.targetTile) {
+      const tile = getTileById(next, t.targetTile.tileId);
+      const layer = tile ? findLayerById(tile.layers, t.targetTile.layerId) : undefined;
+      if (!tile || !layer) { setTransform(null); return; }
+      rasterizeAffine(
+        layer.rgba, layer.width, layer.height, 1,
+        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace,
+      );
+      targetLabel = `${tile.name} 内部图层`;
+    } else {
+      const layer = findCanvasLayerById(next.layers, t.targetLayerId);
+      if (!layer || layer.type !== 'pixel') { setTransform(null); return; }
+      targetScale = layer.resolutionScale || 1;
+      rasterizeAffine(
+        layer.rgba, layer.width, layer.height, targetScale,
+        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace,
+      );
+      targetLabel = layer.name;
+      setActiveLayerId(layer.id);
+    }
+    historyRef.current.push(t.beforeDoc);
+    setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
+    docRef.current = next;
+    setTool(toolBeforeTransformRef.current === 'transform' ? 'select' : toolBeforeTransformRef.current);
+    setTransform(null);
+    setRenderTick((v) => v + 1);
+    refreshHistory();
+    broadcastTiles(next, activeTileId);
+
+    const queued = importQueueRef.current.shift();
+    if (queued) {
+      if (queued.destination) {
+        startPasteSession(next, queued.source, queued.visualWidth, queued.visualHeight, queued.destination, queued.name);
+      } else if (!t.targetTile) {
+        startImportTransform(next, queued.source, queued.scale ?? t.newLayer?.resolutionScale ?? 2, queued.name);
+      }
+    } else {
+      setStatus(`已栅格化到「${targetLabel}」（${targetScale}×）`);
+    }
+  }
+
+  function cancelTransform() {
+    if (!transformRef.current) return;
+    importQueueRef.current = [];
+    setTransform(null);
+    setTool(toolBeforeTransformRef.current === 'transform' ? 'select' : toolBeforeTransformRef.current);
+    setStatus('已取消自由变换');
+  }
+
+  function handleSelectTool(nextTool: EditorTool) {
+    if (!docRef.current) return;
+    if (nextTool === 'transform') {
+      beginLayerTransform();
+      return;
+    }
+    if (transformRef.current) cancelTransform();
+    const allowed = canPaintRef.current || nextTool === 'select' || nextTool === 'hand';
+    setTool(allowed ? nextTool : 'select');
+  }
+
+  async function decodeImageFiles(files: File[]): Promise<{ source: TransformSource; name: string }[]> {
+    const decoded: { source: TransformSource; name: string }[] = [];
+    for (const file of files) {
+      try {
+        const bitmap = await createImageBitmap(file);
+        const c = document.createElement('canvas');
+        c.width = bitmap.width;
+        c.height = bitmap.height;
+        const ctx = c.getContext('2d');
+        if (!ctx) { bitmap.close?.(); continue; }
+        ctx.drawImage(bitmap, 0, 0);
+        decoded.push({
+          source: { rgba: ctx.getImageData(0, 0, c.width, c.height).data, width: c.width, height: c.height },
+          name: file.name || '图片',
+        });
+        bitmap.close?.();
+      } catch {
+        setStatus(`无法解码图片：${file.name}`);
+      }
+    }
+    return decoded;
+  }
+
+  /** 通用粘贴：写入当前激活的可编辑像素层或 Tile 内部层，无目标时才新建参考图图层 */
+  async function importImageFiles(files: File[]) {
+    const current = docRef.current;
+    if (!current || !files.length) return;
+    const decoded = await decodeImageFiles(files);
+    if (!decoded.length) return;
+    const dest = getPasteDestination(current);
+    const scale = Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
+    toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
+    if (dest) {
+      importQueueRef.current = decoded.slice(1).map((d) => ({
+        ...d, visualWidth: d.source.width, visualHeight: d.source.height, destination: dest,
+      }));
+      startPasteSession(current, decoded[0].source, decoded[0].source.width, decoded[0].source.height, dest, decoded[0].name);
+    } else {
+      importQueueRef.current = decoded.slice(1).map((d) => ({
+        ...d, visualWidth: d.source.width, visualHeight: d.source.height, scale,
+      }));
+      startImportTransform(current, decoded[0].source, scale, decoded[0].name);
+    }
+  }
+
+  function pasteInternalSource(clip: ClipboardPixels) {
+    const current = docRef.current;
+    if (!current) return;
+    const dest = getPasteDestination(current);
+    const scale = dest ? dest.scale : Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
+    const smooth = dest ? dest.smooth : true;
+    const dstWidth = Math.max(1, Math.round(clip.width * scale / clip.scale));
+    const dstHeight = Math.max(1, Math.round(clip.height * scale / clip.scale));
+    const rgba = resampleRgba(clip.rgba, clip.width, clip.height, dstWidth, dstHeight, smooth);
+    const source: TransformSource = { rgba, width: dstWidth, height: dstHeight };
+    const visualWidth = clip.width / clip.scale;
+    const visualHeight = clip.height / clip.scale;
+    toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
+    if (dest) {
+      startPasteSession(current, source, visualWidth, visualHeight, dest, '图层像素');
+    } else {
+      const layer = createReferenceLayer(current, scale, `参考图 ${scale}×`);
+      const fit = Math.min(current.width / visualWidth, current.height / visualHeight, 1);
+      setTransformSampling('smooth');
+      setTransform({
+        source,
+        matrix: { a: visualWidth * fit, b: 0, c: 0, d: visualHeight * fit, e: (current.width - visualWidth * fit) / 2, f: (current.height - visualHeight * fit) / 2 },
+        targetLayerId: layer.id,
+        sampling: 'smooth', replace: true,
+        beforeDoc: cloneDocument(current), newLayer: layer,
+      });
+      sendViewCommand('fit');
+      setStatus(`已粘贴到 ${scale}× 参考图图层：按 Enter 栅格化，Esc 取消`);
+    }
+  }
+
+  function handleCopyLayer() {
+    const current = docRef.current;
+    if (!current) return;
+    let layer: PixelLayer | undefined;
+    let label = '';
+    const active = findCanvasLayerById(current.layers, activeLayerId);
+    if (active?.type === 'pixel') {
+      layer = active;
+      label = active.name;
+    } else if (active?.type === 'tile') {
+      const tile = getTileById(current, activeTileId);
+      const internal = tile ? findLayerById(tile.layers, activeTileLayerId ?? tile.layers[tile.layers.length - 1]?.id ?? '') : undefined;
+      if (tile && internal) { layer = internal; label = `${tile.name} 内部图层`; }
+    }
+    if (!layer) {
+      setStatus('请选中像素图层或 Tile 实例后复制');
+      return;
+    }
+    internalClipboardRef.current = {
+      rgba: new Uint8ClampedArray(layer.rgba),
+      width: layer.width,
+      height: layer.height,
+      scale: layer.resolutionScale || 1,
+    };
+    setStatus(`已复制「${label}」像素，按 Ctrl+V 粘贴`);
+  }
+
+  function handleMoveLayerStart() {
+    if (!doc) return;
+    historyRef.current.push(cloneDocument(doc));
+    refreshHistory();
+  }
+
+  function handleMoveLayerPixels(layerId: Id, dx: number, dy: number) {
+    if (!doc) return;
+    const layer = findCanvasLayerById(doc.layers, layerId);
+    if (!layer || layer.type !== 'pixel') return;
+    translateLayer(layer, dx, dy);
+    setRenderTick((t) => t + 1);
+  }
+
+  function handleMoveLayerEnd() {
+    if (!doc) return;
+    setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
+  }
+
   const buildPanelSync = useCallback((panel: PanelId): PanelSyncPayload => {
     const current = docRef.current;
     return {
       panel,
+      disabled: !current,
       layers: (current?.layers ?? []).map((l) => ({
-        id: l.id, name: l.name, type: l.type, visible: l.visible, opacity: l.opacity,
+        id: l.id, name: l.name, type: l.type,
+        role: l.type === 'pixel' ? l.role : undefined,
+        resolutionScale: l.type === 'pixel' ? l.resolutionScale : undefined,
+        visible: l.visible, opacity: l.opacity,
         rgbaBase64: l.type === 'pixel' ? bytesToBase64(l.rgba) : undefined,
         width: l.type === 'pixel' ? l.width : undefined,
         height: l.type === 'pixel' ? l.height : undefined,
@@ -328,18 +704,246 @@ export default function App() {
     };
   }, [activeLayerId, activeTileId, foreground, background]);
 
-  const handleDetachPanel = (panel: PanelId) => {
-    setDetachedPanels((prev) => (prev.includes(panel) ? prev : [...prev, panel]));
-    void openPanelWindow(panel);
-    setTimeout(() => void emitPanelSync(panel, buildPanelSync(panel)), 400);
-    setStatus(`${PANEL_TITLES[panel]}已脱离为独立窗口`);
+  // ---- PS 式模块化面板（D-025） ----
+  const buildPanelSyncRef = useRef(buildPanelSync);
+  buildPanelSyncRef.current = buildPanelSync;
+  const dockOrderRef = useRef(dockOrder);
+  dockOrderRef.current = dockOrder;
+  const floatingPanelsRef = useRef(floatingPanels);
+  floatingPanelsRef.current = floatingPanels;
+  const dockColumnRef = useRef<HTMLElement>(null);
+  const panelElsRef = useRef<Partial<Record<PanelId, HTMLElement | null>>>({});
+  const dockGhostRef = useRef<HTMLDivElement | null>(null);
+  const dockPointerRef = useRef({ x: 0, y: 0 });
+  const headerDragRef = useRef<{
+    panel: PanelId; startX: number; startY: number; started: boolean;
+    grabX: number; grabY: number; width: number; height: number;
+  } | null>(null);
+  const panelResizeRef = useRef<{
+    panel: PanelId; startY: number; startHeight: number;
+    fillPanel: PanelId | null; fillHeight: number;
+  } | null>(null);
+
+  /** 停靠列中最后一个展开的面板填满剩余高度（PS 式停靠） */
+  const fillPanel = [...dockOrder].reverse().find((p) => !collapsedPanels.includes(p)) ?? null;
+
+  /** 命中停靠列（含左侧吸附边距）时返回插入位置，否则返回 null */
+  const hitDockIndex = (panel: PanelId, clientX: number, clientY: number): number | null => {
+    const column = dockColumnRef.current;
+    if (!column) return null;
+    const r = column.getBoundingClientRect();
+    if (clientX < r.left - DOCK_SNAP_MARGIN || clientX > r.right || clientY < r.top || clientY > r.bottom) return null;
+    let index = 0;
+    for (const p of dockOrderRef.current) {
+      if (p === panel) continue;
+      const el = panelElsRef.current[p];
+      if (!el) continue;
+      const pr = el.getBoundingClientRect();
+      if (clientY > pr.top + pr.height / 2) index += 1;
+    }
+    return index;
   };
 
-  const handleDockPanel = (panel: PanelId) => {
-    setDetachedPanels((prev) => prev.filter((p) => p !== panel));
+  const insertDockedPanel = (panel: PanelId, index: number) => {
+    setDockOrder((prev) => {
+      const rest = prev.filter((p) => p !== panel);
+      rest.splice(Math.min(index, rest.length), 0, panel);
+      return rest;
+    });
+  };
+
+  const handleDetachPanel = (panel: PanelId, placement: PanelWindowPlacement) => {
+    setDockOrder((prev) => prev.filter((p) => p !== panel));
+    setFloatingPanels((prev) => (prev.includes(panel) ? prev : [...prev, panel]));
+    void openPanelWindow(panel, placement);
+    setTimeout(() => void emitPanelSync(panel, buildPanelSyncRef.current(panel)), 400);
+    setStatus(`${PANEL_TITLES[panel]}已脱离为浮动窗口`);
+  };
+
+  const handleDockFloatingPanel = (panel: PanelId, index: number) => {
+    setFloatingPanels((prev) => prev.filter((p) => p !== panel));
+    insertDockedPanel(panel, index);
     void closePanelWindow(panel);
     setStatus(`${PANEL_TITLES[panel]}已停靠回主窗口`);
   };
+
+  const handleShowPanel = (panel: PanelId) => {
+    if (floatingPanels.includes(panel)) { void openPanelWindow(panel); return; }
+    setDockOrder((prev) => (prev.includes(panel) ? prev : [...prev, panel]));
+  };
+
+  // ---- 布局持久化（D-026） ----
+  /** 浮动窗口几何只放在 ref 中：拖动时每帧都会上报，不能触发整个 App 重渲染 */
+  const floatGeometryRef = useRef<Partial<Record<PanelId, PanelGeometry>>>({});
+  const layoutLoadedRef = useRef(false);
+  const layoutSaveTimerRef = useRef<number | undefined>(undefined);
+  const layoutStateRef = useRef({ dockWidth, dockOrder, collapsedPanels, panelHeights, floatingPanels });
+  layoutStateRef.current = { dockWidth, dockOrder, collapsedPanels, panelHeights, floatingPanels };
+
+  const scheduleLayoutSave = useCallback(() => {
+    if (!layoutLoadedRef.current) return;
+    window.clearTimeout(layoutSaveTimerRef.current);
+    layoutSaveTimerRef.current = window.setTimeout(() => {
+      const s = layoutStateRef.current;
+      const layout: PersistedLayout = {
+        version: LAYOUT_VERSION,
+        dockWidth: s.dockWidth,
+        dockOrder: s.dockOrder,
+        collapsed: s.collapsedPanels,
+        heights: s.panelHeights,
+        floating: s.floatingPanels
+          .map((p) => floatGeometryRef.current[p])
+          .filter((g): g is PanelGeometry => !!g),
+      };
+      void saveLayout(layout).catch((err) => setStatus(`保存布局失败：${String(err)}`));
+    }, 300);
+  }, []);
+
+  useEffect(() => { scheduleLayoutSave(); }, [dockWidth, dockOrder, collapsedPanels, panelHeights, floatingPanels, scheduleLayoutSave]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadLayout()
+      .catch(() => null)
+      .then((layout) => {
+        if (cancelled) return;
+        if (layout) {
+          setDockWidth(Math.max(220, Math.min(560, layout.dockWidth)));
+          setDockOrder(layout.dockOrder);
+          setCollapsedPanels(layout.collapsed);
+          setPanelHeights(layout.heights);
+          setFloatingPanels(layout.floating.map((g) => g.panel));
+          for (const g of layout.floating) {
+            floatGeometryRef.current[g.panel] = g;
+            void openPanelWindow(g.panel, { x: g.x, y: g.y, width: g.width, height: g.height });
+            setTimeout(() => void emitPanelSync(g.panel, buildPanelSyncRef.current(g.panel)), 400);
+          }
+        }
+        layoutLoadedRef.current = true;
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  const handleResetLayout = () => {
+    for (const p of floatingPanels) void closePanelWindow(p);
+    floatGeometryRef.current = {};
+    setFloatingPanels([]);
+    setDockOrder(DEFAULT_DOCK_ORDER);
+    setCollapsedPanels([]);
+    setPanelHeights({});
+    setDockWidth(300);
+    setStatus('布局已复位');
+  };
+
+  const handlePanelHeaderPointerDown = (panel: PanelId, e: React.PointerEvent<HTMLDivElement>) => {
+    const el = panelElsRef.current[panel];
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    headerDragRef.current = {
+      panel, startX: e.clientX, startY: e.clientY, started: false,
+      grabX: e.clientX - r.left, grabY: e.clientY - r.top, width: r.width, height: r.height,
+    };
+  };
+
+  const handlePanelResizePointerDown = (panel: PanelId, e: React.PointerEvent<HTMLDivElement>) => {
+    const el = panelElsRef.current[panel];
+    if (!el || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const fillEl = fillPanel && fillPanel !== panel ? panelElsRef.current[fillPanel] : null;
+    panelResizeRef.current = {
+      panel, startY: e.clientY, startHeight: el.getBoundingClientRect().height,
+      fillPanel: fillEl ? fillPanel : null, fillHeight: fillEl ? fillEl.getBoundingClientRect().height : 0,
+    };
+  };
+
+  const placeDockGhost = (node: HTMLDivElement | null) => {
+    dockGhostRef.current = node;
+    if (node) node.style.transform = `translate(${dockPointerRef.current.x + 14}px, ${dockPointerRef.current.y + 10}px)`;
+  };
+
+  // 主窗口内：底边拖动调高、标题栏拖动重排 / 拖出脱离
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const resize = panelResizeRef.current;
+      if (resize) {
+        const delta = e.clientY - resize.startY;
+        // 填充面板要保持至少最小高度：限制被拖面板的最大高度，差值由填充面板吸收
+        const maxByFill = resize.fillPanel ? resize.startHeight + (resize.fillHeight - DOCK_PANEL_MIN_HEIGHT) : DOCK_PANEL_MAX_HEIGHT;
+        const h = Math.max(DOCK_PANEL_MIN_HEIGHT, Math.min(DOCK_PANEL_MAX_HEIGHT, maxByFill, resize.startHeight + delta));
+        setPanelHeights((prev) => ({ ...prev, [resize.panel]: Math.round(h) }));
+        return;
+      }
+      const drag = headerDragRef.current;
+      if (!drag) return;
+      if (!drag.started) {
+        if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) <= DOCK_DRAG_SLOP) return;
+        drag.started = true;
+      }
+      dockPointerRef.current = { x: e.clientX, y: e.clientY };
+      placeDockGhost(dockGhostRef.current);
+      const index = hitDockIndex(drag.panel, e.clientX, e.clientY);
+      setDockDrag((prev) => (prev && prev.source === 'dock' && prev.panel === drag.panel && prev.index === index
+        ? prev : { panel: drag.panel, source: 'dock', index }));
+    };
+    const onUp = (e: PointerEvent) => {
+      if (panelResizeRef.current) { panelResizeRef.current = null; return; }
+      const drag = headerDragRef.current;
+      headerDragRef.current = null;
+      if (!drag?.started) return;
+      setDockDrag(null);
+      const index = hitDockIndex(drag.panel, e.clientX, e.clientY);
+      if (index !== null) { insertDockedPanel(drag.panel, index); return; }
+      if (!isTauri()) { setStatus('浏览器调试模式下不支持浮动窗口'); return; }
+      handleDetachPanel(drag.panel, { width: drag.width, height: drag.height, grabX: drag.grabX, grabY: drag.grabY });
+    };
+    const onCancel = () => {
+      panelResizeRef.current = null;
+      headerDragRef.current = null;
+      setDockDrag(null);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, []);
+
+  // 浮动窗口：拖动吸附与关闭通知（坐标由 Rust 换算为主窗口客户区逻辑坐标）
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const keep = (fn: () => void) => { if (disposed) fn(); else unlisteners.push(fn); };
+    void listen<PanelDragPayload>('panel://drag', (event) => {
+      const { panel, phase, clientX, clientY } = event.payload;
+      const index = hitDockIndex(panel, clientX, clientY);
+      if (phase === 'drop') {
+        setDockDrag(null);
+        if (index !== null) handleDockFloatingPanel(panel, index);
+        return;
+      }
+      setDockDrag((prev) => (prev && prev.source === 'float' && prev.panel === panel && prev.index === index
+        ? prev : { panel, source: 'float', index }));
+    }).then(keep);
+    void listen<string>('panel://closed', (event) => {
+      const panel = event.payload as PanelId;
+      if (!floatingPanelsRef.current.includes(panel)) return;
+      setFloatingPanels((prev) => prev.filter((p) => p !== panel));
+      setStatus(`${PANEL_TITLES[panel]}已关闭，可在「窗口」菜单重新显示`);
+    }).then(keep);
+    void listen<PanelGeometry>('panel://geometry', (event) => {
+      const g = event.payload;
+      floatGeometryRef.current[g.panel] = g;
+      if (floatingPanelsRef.current.includes(g.panel)) scheduleLayoutSave();
+    }).then(keep);
+    return () => { disposed = true; unlisteners.forEach((fn) => fn()); };
+  }, [scheduleLayoutSave]);
 
   const splitterRef = useRef<{ startX: number; startWidth: number } | null>(null);
   useEffect(() => {
@@ -475,20 +1079,29 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey) setTempSelect(true);
-      const target = e.target as HTMLElement | null;
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
       const ctrl = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
-      if (ctrl && key === 'z') { e.preventDefault(); handleUndo(); }
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (!docRef.current) return;
+      if (transformRef.current) {
+        if (key === 'enter') { e.preventDefault(); commitTransform(); }
+        else if (key === 'escape') { e.preventDefault(); cancelTransform(); }
+        return;
+      }
+      if (ctrl) setTempSelect(key !== 't' && key !== 'v' && key !== 'c');
+      if (ctrl && key === 't') { e.preventDefault(); beginLayerTransform(); }
+      else if (ctrl && key === 'c') { e.preventDefault(); handleCopyLayer(); }
+      else if (ctrl && key === 'v') { /* 由 paste 事件处理剪贴板图片与内部像素 */ }
+      else if (ctrl && key === 'z') { e.preventDefault(); handleUndo(); }
       else if (ctrl && key === 'y') { e.preventDefault(); handleRedo(); }
       else if (ctrl && key === 's') { e.preventDefault(); void handleSave(); }
       else if (ctrl && key === 'd') { e.preventDefault(); handleCloneTile(); }
       else if (!ctrl && key === 'v') setTool('select');
       else if (!ctrl && key === 'h') setTool('hand');
-      else if (!ctrl && key === 'b') setTool('brush');
-      else if (!ctrl && key === 'e') setTool('eraser');
-      else if (!ctrl && key === 'i') setTool('picker');
+      else if (!ctrl && key === 'b' && canPaintRef.current) setTool('brush');
+      else if (!ctrl && key === 'e' && canPaintRef.current) setTool('eraser');
+      else if (!ctrl && key === 'i' && canPaintRef.current) setTool('picker');
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Control' || e.key === 'Meta' || (!e.ctrlKey && !e.metaKey)) setTempSelect(false);
@@ -505,21 +1118,49 @@ export default function App() {
   });
 
   useEffect(() => {
-    for (const panel of detachedPanels) {
+    if (!canPaint && (tool === 'brush' || tool === 'eraser' || tool === 'picker')) setTool('select');
+  }, [canPaint, tool]);
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      const files: File[] = [];
+      for (const item of Array.from(e.clipboardData?.items ?? [])) {
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+      if (files.length) {
+        e.preventDefault();
+        void importImageFiles(files);
+      } else if (internalClipboardRef.current && docRef.current) {
+        e.preventDefault();
+        pasteInternalSource(internalClipboardRef.current);
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
+
+  useEffect(() => {
+    for (const panel of floatingPanels) {
       void emitPanelSync(panel, buildPanelSync(panel));
     }
-  }, [doc, activeLayerId, activeTileId, foreground, background, detachedPanels, buildPanelSync, renderTick]);
+  }, [doc, activeLayerId, activeTileId, foreground, background, floatingPanels, buildPanelSync, renderTick]);
 
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | null = null;
     void listen<PanelAction>('panel://action', (event) => {
       const a = event.payload;
-      if (a.action === 'dock') { handleDockPanel(a.panel); return; }
       if (a.panel === 'layers') {
         switch (a.action) {
           case 'add-pixel-layer': handleAddPixelLayer(); break;
           case 'add-tile-layer': handleAddTileLayer(); break;
+          case 'add-reference-layer': setDialogError(''); setDialog('new-reference'); break;
+          case 'import-reference': fileInputRef.current?.click(); break;
           case 'delete-layer': handleDeleteLayer(a.id); break;
           case 'toggle-layer': handleToggleLayer(a.id); break;
           case 'move-layer': handleMoveLayer(a.id, a.delta); break;
@@ -537,6 +1178,7 @@ export default function App() {
       } else if (a.panel === 'palette') {
         if (a.action === 'set-foreground') setForeground(a.color);
         else if (a.action === 'set-background') setBackground(a.color);
+        else if (a.action === 'activate-canvas-picker') handleSelectTool('picker');
       }
     }).then((fn) => { unlisten = fn; });
     return () => unlisten?.();
@@ -547,6 +1189,7 @@ export default function App() {
       label: '文件',
       items: [
         { label: '新建画布…', action: () => { setDialogError(''); setDialog('new-canvas'); } },
+        { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
         { label: '保存画布  Ctrl+S', action: () => void handleSave(), disabled: !doc },
         { label: '加载画布', action: () => void handleLoad(), disabled: !doc },
         { label: '导出 PNG（按画布尺寸）', action: () => void handleExportPng(), disabled: !doc },
@@ -559,6 +1202,10 @@ export default function App() {
       items: [
         { label: '撤销  Ctrl+Z', action: handleUndo, disabled: !historyStateRef.current.canUndo },
         { label: '重做  Ctrl+Y', action: handleRedo, disabled: !historyStateRef.current.canRedo },
+        { label: 'divider', divider: true },
+        { label: '自由变换  Ctrl+T', action: beginLayerTransform, disabled: !doc || !activeLayer || activeLayer.type !== 'pixel' || !!transform },
+        { label: '复制图层像素  Ctrl+C', action: handleCopyLayer, disabled: !doc || !activeLayer || activeLayer.type !== 'pixel' },
+        { label: '粘贴  Ctrl+V', action: () => internalClipboardRef.current && pasteInternalSource(internalClipboardRef.current), disabled: !doc || !internalClipboardRef.current },
         { label: 'divider', divider: true },
         { label: '复制 Tile  Ctrl+D', action: handleCloneTile, disabled: !activeTile },
         { label: '删除 Tile', action: handleDeleteTile, disabled: !activeTile },
@@ -580,6 +1227,8 @@ export default function App() {
       items: [
         { label: '+ 像素图层', action: () => handleLayerChange((d) => d.layers.push(createPixelLayer(d.width, d.height, `图层 ${d.layers.length + 1}`))), disabled: !doc },
         { label: '+ Tile 图层', action: () => handleLayerChange((d) => d.layers.push(createTileLayer(`Tile 图层 ${d.layers.filter((l) => l.type === 'tile').length + 1}`))), disabled: !doc },
+        { label: '+ 参考图图层…', action: () => { setDialogError(''); setDialog('new-reference'); }, disabled: !doc },
+        { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
       ],
     },
     {
@@ -592,8 +1241,16 @@ export default function App() {
     {
       label: '窗口',
       items: [
-        { label: '打开独立预览窗口', action: handleOpenPreview },
+        { label: '打开独立预览窗口', action: handleOpenPreview, disabled: !doc },
         { label: '打开 Tile 独立编辑窗口', action: () => activeTile && handleOpenTileEditor(activeTile.id), disabled: !activeTile },
+        { label: 'divider', divider: true },
+        ...PANEL_IDS.map((p) => ({
+          label: `显示「${PANEL_TITLES[p]}」面板`,
+          action: () => handleShowPanel(p),
+          disabled: dockOrder.includes(p),
+        })),
+        { label: 'divider', divider: true },
+        { label: '复位布局', action: handleResetLayout },
       ],
     },
   ];
@@ -609,11 +1266,17 @@ export default function App() {
     <div className="app">
       <MenuBar groups={menuGroups} />
       <ToolOptionsBar
-        tool={tool}
+        tool={transform ? 'transform' : tool}
+        disabled={!doc}
+        canPaint={canPaint}
         scale={editorView.scale}
         showGrid={doc?.showGrid ?? true}
         brushSize={brushSize}
         brushShape={brushShape}
+        transformSampling={transformSampling}
+        onTransformSamplingChange={handleTransformSamplingChange}
+        onTransformCommit={commitTransform}
+        onTransformCancel={cancelTransform}
         onBrushSizeChange={setBrushSize}
         onBrushShapeChange={setBrushShape}
         onToggleGrid={() => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; })}
@@ -621,17 +1284,20 @@ export default function App() {
         onZoomOut={() => sendViewCommand('out')}
         onFit={() => sendViewCommand('fit')}
         onZoom100={() => sendViewCommand('100')}
-        onSelectTool={setTool}
+        onSelectTool={handleSelectTool}
       />
       <main className="main-layout">
         <ToolRail
-          tool={tool}
+          tool={transform ? 'transform' : tool}
+          disabled={!doc}
+          canPaint={canPaint}
           foreground={foreground}
           background={background}
-          onSelectTool={setTool}
+          onSelectTool={handleSelectTool}
           onSetForeground={setForeground}
           onSetBackground={setBackground}
           onSwapColors={() => { setForeground(background); setBackground(foreground); }}
+          onCanvasPick={() => handleSelectTool('picker')}
         />
         <section className="center-area">
           <div className="doc-tabs">
@@ -650,7 +1316,7 @@ export default function App() {
             ))}
             <button type="button" className="tab-add" onClick={() => { setDialogError(''); setDialog('new-canvas'); }} title="新建画布">+</button>
             <span className="tab-spacer" />
-            <span className="tab-mode">{doc ? (activeLayer?.type === 'tile' ? 'Tile 图层' : '像素图层') : '无画布'}</span>
+            <span className="tab-mode">{doc ? (activeLayer?.type === 'tile' ? 'Tile 图层' : activeLayer?.type === 'pixel' && activeLayer.role === 'reference' ? `参考图 ${activeLayer.resolutionScale}×` : '像素图层') : '无画布'}</span>
           </div>
           {doc ? (
             <EditorPanel
@@ -665,12 +1331,17 @@ export default function App() {
               brushSize={brushSize}
               brushShape={brushShape}
               tempSelect={tempSelect}
+              canPaint={canPaint}
+              transform={transform}
               viewCommand={viewCommand}
               onSelectLayer={setActiveLayerId}
               onSelectTile={selectTile}
               onMoveTileStart={handleMoveTileStart}
               onMoveTile={handleMoveTile}
               onMoveTileEnd={handleMoveTileEnd}
+              onMoveLayerStart={handleMoveLayerStart}
+              onMoveLayerPixels={handleMoveLayerPixels}
+              onMoveLayerEnd={handleMoveLayerEnd}
               onOpenTileContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
               onStrokeStart={handleStrokeStart}
               onStrokeMove={handleStrokeMove}
@@ -679,6 +1350,9 @@ export default function App() {
               onStatus={setStatus}
               onViewChange={setEditorView}
               onHoverInfo={setHoverInfo}
+              onTransformMatrixChange={handleTransformMatrixChange}
+              onTransformCommit={commitTransform}
+              onTransformCancel={cancelTransform}
             />
           ) : (
             <div className="empty-workspace">
@@ -693,24 +1367,42 @@ export default function App() {
           onPointerDown={(e) => { splitterRef.current = { startX: e.clientX, startWidth: dockWidth }; }}
           title="拖拽调整面板宽度"
         />
-        <aside className="dock-column" style={{ '--dock-width': `${dockWidth}px` } as React.CSSProperties}>
-          {!detachedPanels.includes('layers') && (
-            <DockPanel title="图层" actions={<span className="hint">{doc?.layers.length ?? 0} 层</span>} onDetach={() => handleDetachPanel('layers')}>
+        <aside
+          ref={dockColumnRef}
+          className={`dock-column ${dockDrag && dockDrag.index !== null ? 'snap-target' : ''}`}
+          style={{ '--dock-width': `${dockWidth}px` } as React.CSSProperties}
+        >
+          {dockOrder.map((panel) => {
+            const common = {
+              sectionRef: (el: HTMLElement | null) => { panelElsRef.current[panel] = el; },
+              height: panelHeights[panel],
+              fill: panel === fillPanel,
+              bodyInert: !doc,
+              open: !collapsedPanels.includes(panel),
+              onToggle: () => setCollapsedPanels((prev) => (prev.includes(panel) ? prev.filter((p) => p !== panel) : [...prev, panel])),
+              dragging: dockDrag?.source === 'dock' && dockDrag.panel === panel,
+              onHeaderPointerDown: (e: React.PointerEvent<HTMLDivElement>) => handlePanelHeaderPointerDown(panel, e),
+              onResizePointerDown: (e: React.PointerEvent<HTMLDivElement>) => handlePanelResizePointerDown(panel, e),
+            };
+            if (panel === 'layers') return (
+            <DockPanel key={panel} {...common} title="图层" actions={<span className="hint">{doc?.layers.length ?? 0} 层</span>}>
               <LayerPanel
                 layers={doc?.layers ?? []}
                 activeLayerId={activeLayerId}
                 onSelectLayer={setActiveLayerId}
                 onAddPixelLayer={handleAddPixelLayer}
                 onAddTileLayer={handleAddTileLayer}
+                onAddReferenceLayer={() => { setDialogError(''); setDialog('new-reference'); }}
+                onImportReference={() => fileInputRef.current?.click()}
                 onDeleteLayer={handleDeleteLayer}
                 onToggleLayer={handleToggleLayer}
                 onMoveLayer={handleMoveLayer}
                 onOpacity={handleOpacity}
               />
             </DockPanel>
-          )}
-          {!detachedPanels.includes('tiles') && (
-            <DockPanel title="Tile 集" actions={<button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>+ 新建</button>} onDetach={() => handleDetachPanel('tiles')}>
+            );
+            if (panel === 'tiles') return (
+            <DockPanel key={panel} {...common} title="Tile 集" actions={<button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>+ 新建</button>}>
               <TileSetPanel
                 tiles={doc ? allTiles(doc) : []}
                 activeTileId={activeTileId}
@@ -720,13 +1412,29 @@ export default function App() {
                 onContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
               />
             </DockPanel>
-          )}
-          {!detachedPanels.includes('palette') && (
-            <DockPanel title="调色板" onDetach={() => handleDetachPanel('palette')}>
-              <PalettePanel foreground={foreground} onSetForeground={setForeground} onSetBackground={setBackground} />
+            );
+            return (
+            <DockPanel key={panel} {...common} title="调色板">
+              <PalettePanel foreground={foreground} onSetForeground={setForeground} onSetBackground={setBackground} onCanvasPick={() => handleSelectTool('picker')} />
             </DockPanel>
-          )}
+            );
+          })}
+          {dockDrag && dockDrag.index !== null && (() => {
+            const others = dockOrder
+              .filter((p) => p !== dockDrag.panel)
+              .map((p) => panelElsRef.current[p])
+              .filter((el): el is HTMLElement => !!el);
+            const last = others[others.length - 1];
+            const top = dockDrag.index < others.length ? others[dockDrag.index].offsetTop : last ? last.offsetTop + last.offsetHeight : 0;
+            return <div className="dock-drop-indicator" style={{ top: Math.max(0, top - 2) }} />;
+          })()}
         </aside>
+        {dockDrag?.source === 'dock' && (
+          <div ref={placeDockGhost} className="dock-drag-ghost">
+            <strong>{PANEL_TITLES[dockDrag.panel]}</strong>
+            <span>{dockDrag.index !== null ? '松开：停靠到此处' : '松开：脱离为浮动窗口'}</span>
+          </div>
+        )}
       </main>
       <StatusBar
         info={{
@@ -740,7 +1448,7 @@ export default function App() {
           layerName: activeLayer?.name ?? '—',
           tileCount: doc ? allTiles(doc).length : 0,
           placedCount: 0,
-          mode: doc ? (activeLayer?.type === 'tile' ? 'Tile 图层' : '像素图层') : '无画布',
+          mode: doc ? (activeLayer?.type === 'tile' ? 'Tile 图层' : activeLayer?.type === 'pixel' && activeLayer.role === 'reference' ? `参考图 ${activeLayer.resolutionScale}×` : '像素图层') : '无画布',
         }}
       />
       {dialog === 'new-canvas' && (
@@ -774,6 +1482,39 @@ export default function App() {
           ]}
         />
       )}
+      {dialog === 'new-reference' && (
+        <ModalDialog
+          title="新增参考图图层"
+          confirmLabel="创建图层"
+          onCancel={() => setDialog(null)}
+          onConfirm={() => {
+            const s = Number(newReferenceScale);
+            if (!Number.isInteger(s) || s < 2 || s > MAX_RESOLUTION_SCALE) {
+              setDialogError(`分辨率倍率需为 2–${MAX_RESOLUTION_SCALE} 的整数`);
+              return;
+            }
+            setDialog(null);
+            setDialogError('');
+            handleAddReferenceLayer();
+          }}
+          error={dialogError}
+          fields={[
+            { label: '分辨率倍率', value: newReferenceScale, onChange: setNewReferenceScale, unit: `2–${MAX_RESOLUTION_SCALE} 倍画布分辨率` },
+          ]}
+        />
+      )}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = '';
+          void importImageFiles(files);
+        }}
+      />
       {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onClose={() => setContextMenu(null)} />}
     </div>
   );

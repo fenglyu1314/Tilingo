@@ -1,5 +1,5 @@
 export type IconName =
-  | 'cursor' | 'hand' | 'brush' | 'eraser' | 'picker'
+  | 'cursor' | 'hand' | 'brush' | 'eraser' | 'picker' | 'transform'
   | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'up' | 'down' | 'swap' | 'chevron';
 
 const PATHS: Record<IconName, string> = {
@@ -8,6 +8,7 @@ const PATHS: Record<IconName, string> = {
   brush: 'M11.5 3.5 12.5 4.5 6.5 10.5 5.5 9.5 11.5 3.5ZM5.5 9.5 4 11l1 1-1 2.5 2.5-1 1 1 1.5-1.5L5.5 9.5Z',
   eraser: 'M8.5 4.5 13.5 9.5 9 14H6l-2.5-2.5 5-7ZM9 14h5',
   picker: 'M10.5 3.5 12.5 5.5 5.5 12.5 3 13l.5-2.5 7-7ZM11 3l2 2',
+  transform: 'M2.5 5V2.5H5M11 2.5h2.5V5M13.5 11v2.5H11M5 13.5H2.5V11M4.5 4.5h7v7h-7Z',
   eye: 'M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4Z M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z',
   eyeOff: 'M2 2l12 12M4.2 5.6C2.6 6.8 1.5 8 1.5 8s2.5 4 6.5 4c.9 0 1.7-.2 2.4-.5M7 4.1c.3 0 .7-.1 1-.1 4 0 6.5 4 6.5 4s-.7 1.1-1.8 2.1',
   plus: 'M8 3v10M3 8h10',

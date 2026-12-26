@@ -1,15 +1,17 @@
 import { compositeCanvas } from '../model/document';
 import type { CanvasLayer, Id, RGBA, TileInstance } from '../types';
+import { ColorButton, parseHexColor, rgbaToCss, rgbaToHex, sameRgba } from './ColorPicker';
 import { Icon } from './icons';
 
-const PALETTE = [
-  '#000000', '#1d2b53', '#7e2553', '#008751', '#ab5236', '#5f574f', '#c2c3c7', '#fff1e8',
-  '#ff004d', '#ffa300', '#ffec27', '#00e436', '#29adff', '#83769c', '#ff77a8', '#ffccaa',
-  '#291814', '#111d35', '#422136', '#125359', '#742f29', '#49333b', '#a28879', '#f3ef7d',
-  '#be1250', '#ff8c72', '#18cc86', '#51c5be', '#8168d8', '#b278be', '#ff3d68', '#ffd478',
-];
+/** 预设色板：每项为完整 RGBA（#RRGGBBAA，含透明度） */
+const PALETTE: RGBA[] = [
+  '#000000FF', '#1D2B53FF', '#7E2553FF', '#008751FF', '#AB5236FF', '#5F574FFF', '#C2C3C7FF', '#FFF1E8FF',
+  '#FF004DFF', '#FFA300FF', '#FFEC27FF', '#00E436FF', '#29ADFFFF', '#83769CFF', '#FF77A8FF', '#FFCCAAFF',
+  '#291814FF', '#111D35FF', '#422136FF', '#125359FF', '#742F29FF', '#49333BFF', '#A28879FF', '#F3EF7DFF',
+  '#BE1250FF', '#FF8C72FF', '#18CC86FF', '#51C5BEFF', '#8168D8FF', '#B278BEFF', '#FF3D68FF', '#FFD478FF',
+].map((hex) => parseHexColor(hex)!);
 
-function Thumb({ pixels, width, height, size = 32 }: { pixels: Uint8ClampedArray; width: number; height: number; size?: number }) {
+function Thumb({ pixels, width, height, size = 32, smooth = false }: { pixels: Uint8ClampedArray; width: number; height: number; size?: number; smooth?: boolean }) {
   return (
     <canvas
       ref={(node) => {
@@ -18,7 +20,7 @@ function Thumb({ pixels, width, height, size = 32 }: { pixels: Uint8ClampedArray
       }}
       width={width}
       height={height}
-      className="thumb-canvas"
+      className={`thumb-canvas ${smooth ? 'thumb-smooth' : ''}`}
       style={{ width: size, height: size }}
     />
   );
@@ -30,6 +32,8 @@ export interface LayerPanelProps {
   onSelectLayer: (id: Id) => void;
   onAddPixelLayer: () => void;
   onAddTileLayer: () => void;
+  onAddReferenceLayer: () => void;
+  onImportReference: () => void;
   onDeleteLayer: (id: Id) => void;
   onToggleLayer: (id: Id) => void;
   onMoveLayer: (id: Id, delta: number) => void;
@@ -65,9 +69,9 @@ export function LayerPanel(props: LayerPanelProps) {
               onClick={(e) => { e.stopPropagation(); props.onToggleLayer(layer.id); }}
             ><Icon name={layer.visible ? 'eye' : 'eyeOff'} size={14} /></button>
             {layer.type === 'pixel'
-              ? <Thumb pixels={layer.rgba} width={layer.width} height={layer.height} size={24} />
+              ? <Thumb pixels={layer.rgba} width={layer.width} height={layer.height} size={24} smooth={layer.role === 'reference'} />
               : <div className="tile-layer-icon">▦</div>}
-            <span className="layer-title">{layer.name}{layer.type === 'tile' ? ` (${layer.tiles.length})` : ''}</span>
+            <span className="layer-title">{layer.name}{layer.type === 'tile' ? ` (${layer.tiles.length})` : layer.role === 'reference' ? ` (${layer.resolutionScale}×)` : ''}</span>
             <span className="layer-row-actions">
               <button type="button" className="icon-btn" title="上移" onClick={(e) => { e.stopPropagation(); props.onMoveLayer(layer.id, 1); }}><Icon name="up" size={12} /></button>
               <button type="button" className="icon-btn" title="下移" onClick={(e) => { e.stopPropagation(); props.onMoveLayer(layer.id, -1); }}><Icon name="down" size={12} /></button>
@@ -77,8 +81,10 @@ export function LayerPanel(props: LayerPanelProps) {
         ))}
       </div>
       <div className="panel-footer two-actions">
-        <button type="button" onClick={props.onAddPixelLayer}><Icon name="plus" size={12} /> 像素图层</button>
-        <button type="button" onClick={props.onAddTileLayer}><Icon name="plus" size={12} /> Tile 图层</button>
+        <button type="button" onClick={props.onAddPixelLayer} title="新增普通像素图层"><Icon name="plus" size={12} /> 像素</button>
+        <button type="button" onClick={props.onAddTileLayer} title="新增 Tile 图层"><Icon name="plus" size={12} /> Tile</button>
+        <button type="button" onClick={props.onAddReferenceLayer} title="新增高分辨率参考图图层"><Icon name="plus" size={12} /> 参考图</button>
+        <button type="button" onClick={props.onImportReference} title="导入外部图片到参考图图层">导入</button>
       </div>
     </div>
   );
@@ -125,40 +131,38 @@ export interface PalettePanelProps {
   foreground: RGBA;
   onSetForeground: (color: RGBA) => void;
   onSetBackground: (color: RGBA) => void;
+  onCanvasPick?: () => void;
 }
 
 export function PalettePanel(props: PalettePanelProps) {
-  const fg = `#${[props.foreground[0], props.foreground[1], props.foreground[2]].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-  const alpha = props.foreground[3] / 255;
-  const parse = (hex: string): RGBA => [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16), 255];
   return (
     <div className="palette-panel-body">
       <div className="palette-grid">
-        {PALETTE.map((hex) => (
-          <button
-            key={hex}
-            type="button"
-            className={`palette-swatch ${fg.toLowerCase() === hex ? 'selected' : ''}`}
-            style={{ background: hex }}
-            onClick={() => props.onSetForeground(parse(hex))}
-            onContextMenu={(e) => { e.preventDefault(); props.onSetBackground(parse(hex)); }}
-            title={`${hex.toUpperCase()} · 左键前景 / 右键背景`}
-          />
-        ))}
+        {PALETTE.map((color) => {
+          const hex = rgbaToHex(color);
+          return (
+            <button
+              key={hex}
+              type="button"
+              className={`palette-swatch alpha-checker ${sameRgba(props.foreground, color) ? 'selected' : ''}`}
+              onClick={() => props.onSetForeground(color)}
+              onContextMenu={(e) => { e.preventDefault(); props.onSetBackground(color); }}
+              title={`${hex} · 左键前景 / 右键背景`}
+            >
+              <span className="color-btn-fill" style={{ background: rgbaToCss(color) }} />
+            </button>
+          );
+        })}
       </div>
-      <div className="palette-custom">
-        <span>自定义</span>
-        <input type="color" value={fg} onChange={(e) => props.onSetForeground(parse(e.target.value))} />
-        <span className="mono">{fg.toUpperCase()}</span>
+      <div className="palette-picker">
+        <ColorButton value={props.foreground} onChange={props.onSetForeground} title="前景色拾色器" onCanvasPick={props.onCanvasPick}>
+          <Icon name="picker" size={13} />
+          <span>拾色器</span>
+          <span className="picker-trigger-swatch alpha-checker">
+            <span className="color-btn-fill" style={{ background: rgbaToCss(props.foreground) }} />
+          </span>
+        </ColorButton>
       </div>
-      <label className="palette-alpha">
-        <span>颜色 Alpha</span>
-        <input
-          type="range" min={0} max={1} step={0.05} value={alpha}
-          onChange={(e) => props.onSetForeground([props.foreground[0], props.foreground[1], props.foreground[2], Math.round(Number(e.target.value) * 255)])}
-        />
-        <span className="mono">{Math.round(alpha * 100)}%</span>
-      </label>
     </div>
   );
 }

@@ -1,9 +1,11 @@
-import type { CanvasDocument, CanvasLayer, Id, PixelLayer, TileInstance, TileLayer } from '../types';
+import type { CanvasDocument, CanvasLayer, Id, LayerRole, PixelLayer, TileInstance, TileLayer } from '../types';
 
 interface SerializedPixelLayer {
   id: Id;
   name: string;
   type: 'pixel';
+  role?: LayerRole;
+  resolutionScale?: number;
   visible: boolean;
   opacity: number;
   width: number;
@@ -37,7 +39,7 @@ type SerializedCanvasLayer = SerializedPixelLayer | SerializedTileLayer;
 
 interface SerializedDocument {
   format: 'tilingo-canvas';
-  version: 2;
+  version: 2 | 3;
   id: Id;
   name: string;
   savePath: string;
@@ -66,8 +68,9 @@ function base64ToBytes(base64: string): Uint8ClampedArray {
 
 function encodePixelLayer(layer: PixelLayer): SerializedPixelLayer {
   return {
-    id: layer.id, name: layer.name, type: 'pixel', visible: layer.visible,
-    opacity: layer.opacity, width: layer.width, height: layer.height,
+    id: layer.id, name: layer.name, type: 'pixel',
+    role: layer.role, resolutionScale: layer.resolutionScale,
+    visible: layer.visible, opacity: layer.opacity, width: layer.width, height: layer.height,
     rgba: bytesToBase64(layer.rgba),
   };
 }
@@ -91,9 +94,12 @@ function encodeCanvasLayer(layer: CanvasLayer): SerializedCanvasLayer {
 function decodePixelLayer(data: SerializedPixelLayer): PixelLayer {
   const rgba = base64ToBytes(data.rgba);
   if (rgba.length !== data.width * data.height * 4) throw new Error(`图层像素长度异常: ${data.name}`);
+  const scale = Math.max(1, Math.min(8, Math.round(data.resolutionScale ?? 1)));
   return {
-    id: data.id, name: data.name, type: 'pixel', visible: data.visible,
-    opacity: data.opacity, width: data.width, height: data.height, rgba,
+    id: data.id, name: data.name, type: 'pixel',
+    role: data.role === 'reference' && scale > 1 ? 'reference' : 'pixel',
+    resolutionScale: scale,
+    visible: data.visible, opacity: data.opacity, width: data.width, height: data.height, rgba,
   };
 }
 
@@ -117,7 +123,7 @@ function decodeCanvasLayer(data: SerializedCanvasLayer): CanvasLayer {
 export function serializeDocument(doc: CanvasDocument): string {
   const payload: SerializedDocument = {
     format: 'tilingo-canvas',
-    version: 2,
+    version: 3,
     id: doc.id,
     name: doc.name,
     savePath: doc.savePath,
@@ -132,7 +138,7 @@ export function serializeDocument(doc: CanvasDocument): string {
 
 export function deserializeDocument(json: string): CanvasDocument {
   const data = JSON.parse(json) as SerializedDocument;
-  if (data.format !== 'tilingo-canvas' || data.version !== 2) {
+  if (data.format !== 'tilingo-canvas' || (data.version !== 2 && data.version !== 3)) {
     throw new Error('不支持的画布格式或版本');
   }
   return {
