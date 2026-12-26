@@ -94,7 +94,7 @@ Document
 
 ### 4.1 绘画模块（单画布原地编辑，D-007）
 
-界面按方案 A 重构为专业停靠式布局（D-008）：顶部菜单栏（文件/编辑/视图/图层/瓦片/窗口/帮助）与工具选项条；左侧细长工具箱与前景/背景双色块；中央标签栏（Tile 工作区 / 拼接预览 / 拆分视图）、像素标尺、棋盘格透明底画布与分区状态栏；右侧停靠面板依次容纳图层栈、Tile 集缩略图网格、调色板与可折叠拼接预览。视觉采用深灰中性色与紧凑 1px 边框，不新增依赖。
+界面按方案 A 重构为专业停靠式布局（D-008，2026-12-27 修订分区，术语见 `Docs/02-UiGlossary.md`）：最上方为系统标题栏，标题显示「Tilingo 拼格 · Pixel Autotile & Map Studio — 当前画布名」，由 Rust 命令 `set_main_title` 设置（不改 capability）；第二行为横跨窗口的菜单栏（文件/编辑/视图/图层/瓦片/窗口/帮助）；其下为左中右三区：左侧细长工具箱与前景/背景双色块；中央文档区自上而下为工具选项栏（只作用于画布，不再横跨窗口）、文档标签栏（画布标签）、像素标尺与棋盘格透明底画布视口；右侧停靠面板依次容纳图层栈、Tile 集缩略图网格、调色板与可折叠拼接预览；最底部为横跨窗口的分区状态栏。视觉采用深灰中性色与紧凑 1px 边框，不新增依赖。
 
 - Tile 实例管理：Tile 层一对多，支持创建、复制、删除、重命名；每个实例唯一 ID，复制时深拷贝内部图层与像素并自动分配新 ID；固定 32×32 透明初始。
 - 单画布原地编辑：点击 Tile 选中并可整体拖动；双击 Tile 进入该 Tile 的编辑模式，直接在画布原位落笔，不跳转独立界面；Esc 或点击画布空白退出编辑模式。
@@ -207,6 +207,7 @@ CanvasBase（width, height, gridSize, PixelLayer[] 图层栈）
 - 右侧停靠列固定右对齐且宽度可拖拽调整；图层、Tile 集、调色板可脱离为 Tauri 原生独立窗口，主窗口保持权威状态并经 `panel://sync` 推送快照、经 `panel://action` 接收操作，支持重新停靠（D-012；交互修订见 D-025）。
 - PS 式模块化面板（D-025）：停靠面板拖动底边调整高度，最后一个展开的面板填满停靠列剩余高度（调整上方面板时由其吸收差值，至少保留最小高度）；拖动标题栏在停靠列内显示插入线并重排，拖出停靠列松手即在光标处生成浮动窗口。浮动窗口无系统边框（`decorations(false)`），自绘标题栏拖动经 Rust 命令按 `AppHandle::cursor_position()`（桌面物理坐标，`tauri-2.13.1/src/app.rs`）定位窗口，并换算为主窗口客户区坐标经 `panel://drag` 通知主窗口；主窗口停靠列高亮插入位置，松手即吸附停靠。无边框窗口的 Windows 边缘缩放由 `tauri-runtime-wry-2.14.0/src/lib.rs` 的 `undecorated_resizing` 提供；浮动窗口关闭（`panel://closed`）后经「窗口」菜单重新显示。混合 DPI 多显示器下的拖动表现 `[待验证]`。
 - 布局持久化（D-026）：主窗口把 `{ version: 1, dockWidth, dockOrder, collapsed, heights, floating[] }` 防抖写入 `app_config_dir()/layout.json`（`tauri-2.13.1/src/path/desktop.rs` 的 `app_config_dir` = `config_dir/${identifier}`）。浮动窗口的 `Moved` / `Resized` 事件由 Rust 换算为逻辑坐标，经 `panel://geometry` 通知主窗口记录；恢复时若保存的位置不在任何显示器上，则不设置位置，交给系统默认摆放。读取失败或校验不过时使用默认布局；「窗口 → 复位布局」关闭浮动窗口并恢复默认。
+- 应用设置与首选项（D-027 / D-028）：文档区域以外为纯色背景，默认深灰 `#333333`；「编辑 → 首选项…」打开独立原生设置窗口（`settings.html`，760×520 可缩放，左侧分类导航 + 右侧内容区），改动即时生效并持久化到 `app_config_dir()/settings.json`（JSON，含 `version` 与 `canvasBackground`、`undoDepth`、`defaultCanvasWidth`、`defaultCanvasHeight`），由 Rust 命令 `load_settings` / `save_settings` 读写。主窗口为权威，经 `emit_to` 同步（`settings://ready` / `settings://sync` / `settings://update`）。
 - Windows 多窗口约束（D-013）：创建窗口的 Rust 命令必须为 `async`（wry#583 同步命令死锁，依据 https://docs.rs/tauri/latest/tauri/window/struct.WindowBuilder.html ）；面板使用独立静态 HTML 入口（不依赖查询字符串），因 `WebviewUrl::App` 参数为 `PathBuf`（依据 https://docs.rs/tauri/2/tauri/enum.WebviewUrl.html ）。
 - 应用退出语义（D-014）：主窗口关闭即关闭整个应用，`main` 窗口 `WindowEvent::Destroyed` 时遍历关闭所有子窗口并 `app.exit(0)`；依据 https://github.com/orgs/tauri-apps/discussions/8503 。
 - 铅笔语义（D-015）：画笔即 PS 铅笔，不做混合模式与画笔不透明度；支持 1–64px 笔刷大小（硬边模板）；颜色透明度由前景色 RGBA 的 alpha 表示，每笔直接覆盖目标像素 RGBA（含 alpha），不做 alpha 混合；图层之间仍按 source-over 合成。

@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { emitTo } from '@tauri-apps/api/event';
 import type { BrushShape, RGBA } from '../types';
 import { isTauri } from './commands';
+import type { AppSettings } from './settings';
 
 export interface SerializedTileAsset {
   id: string;
@@ -64,6 +65,37 @@ export function base64ToBytes(base64: string): Uint8ClampedArray {
 
 export async function openPreviewWindow(): Promise<void> {
   if (isTauri()) await invoke<void>('open_preview_window');
+}
+
+export async function setMainTitle(docName: string | null): Promise<void> {
+  if (isTauri()) await invoke<void>('set_main_title', { docName });
+}
+
+export async function openSettingsWindow(): Promise<void> {
+  if (isTauri()) await invoke<void>('open_settings_window');
+}
+
+/** 主窗口 → 首选项窗口：同步当前设置 */
+export interface SettingsSyncPayload {
+  settings: AppSettings;
+}
+
+/** 首选项窗口 → 主窗口：提交修改后的完整设置 */
+export interface SettingsUpdatePayload {
+  settings: AppSettings;
+}
+
+export async function emitSettingsSync(settings: AppSettings): Promise<void> {
+  if (isTauri()) await emitTo('settings', 'settings://sync', { settings });
+}
+
+export async function emitSettingsUpdate(settings: AppSettings): Promise<void> {
+  if (isTauri()) await emitTo('main', 'settings://update', { settings });
+}
+
+/** 首选项窗口就绪后通知主窗口，主窗口据此回推当前设置 */
+export async function emitSettingsReady(): Promise<void> {
+  if (isTauri()) await emitTo('main', 'settings://ready');
 }
 
 export async function openTileEditorWindow(tileName: string): Promise<void> {

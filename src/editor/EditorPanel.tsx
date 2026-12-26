@@ -4,6 +4,7 @@ import { affineCorners, brushMask, compositeCanvas, findLayerById, hitTile, isRe
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, Id, PixelLayer, RGBA, TileInstance, TransformSession, ViewTransform } from '../types';
 import { rgbaToCss, rgbaToHex, sameRgba } from '../ui/ColorPicker';
 import { Ruler } from '../ui/Ruler';
+import { useTheme } from '../theme/store';
 import { fitView, screenToWorld, zoomAt } from './view';
 
 export interface ViewCommand { kind: 'in' | 'out' | 'fit' | '100'; seq: number }
@@ -187,6 +188,7 @@ function rotateMatrix(start: AffineMatrix, centerX: number, centerY: number, del
 
 export function EditorPanel(props: EditorPanelProps) {
   const { doc, tool, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, tempSelect, canPaint, transform } = props;
+  const theme = useTheme();
   const effectiveTool: EditorTool = tempSelect || tool === 'select' ? 'select' : tool;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -275,25 +277,20 @@ export function EditorPanel(props: EditorPanelProps) {
     const cw = doc.width * s;
     const ch = doc.height * s;
 
-    // 画布区域底色与边界
-    ctx.fillStyle = '#14171d';
-    ctx.fillRect(ox, oy, cw, ch);
+    // 视口（画布以外区域）为纯色背景，来自主题 token canvas-bg
+    ctx.fillStyle = theme['canvas-bg'];
+    ctx.fillRect(0, 0, size.width, size.height);
 
-    // 画布级网格辅助线（仅画布内）
-    if (showGrid && doc.gridSize > 0) {
-      const step = doc.gridSize * s;
-      if (step >= 4) {
-        ctx.save();
-        ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
-        ctx.strokeStyle = 'rgba(255,255,255,0.07)';
-        ctx.lineWidth = 1;
-        for (let x = ox; x <= ox + cw; x += step) {
-          ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, oy); ctx.lineTo(Math.round(x) + 0.5, oy + ch); ctx.stroke();
+    // 画布区域透明底：先铺棋盘格窗口背景，透明像素透出棋盘格
+    ctx.fillStyle = theme['checker-a'];
+    ctx.fillRect(ox, oy, cw, ch);
+    {
+      const sq = Math.max(1, Math.round(s));
+      ctx.fillStyle = theme['checker-b'];
+      for (let cy = 0; cy * sq < ch; cy++) {
+        for (let cx = 0; cx * sq < cw; cx++) {
+          if ((cx + cy) % 2 === 0) ctx.fillRect(ox + cx * sq, oy + cy * sq, sq, sq);
         }
-        for (let y = oy; y <= oy + ch; y += step) {
-          ctx.beginPath(); ctx.moveTo(ox, Math.round(y) + 0.5); ctx.lineTo(ox + cw, Math.round(y) + 0.5); ctx.stroke();
-        }
-        ctx.restore();
       }
     }
 
@@ -323,8 +320,26 @@ export function EditorPanel(props: EditorPanelProps) {
     ctx.restore();
     ctx.globalAlpha = 1;
 
+    // 画布级网格辅助线：绘制在所有图层之上（仅画布内）
+    if (showGrid && doc.gridSize > 0) {
+      const step = doc.gridSize * s;
+      if (step >= 4) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
+        ctx.strokeStyle = theme['grid-line'];
+        ctx.lineWidth = 1;
+        for (let x = ox; x <= ox + cw; x += step) {
+          ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, oy); ctx.lineTo(Math.round(x) + 0.5, oy + ch); ctx.stroke();
+        }
+        for (let y = oy; y <= oy + ch; y += step) {
+          ctx.beginPath(); ctx.moveTo(ox, Math.round(y) + 0.5); ctx.lineTo(ox + cw, Math.round(y) + 0.5); ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
     // 画布边框
-    ctx.strokeStyle = '#8e98ac';
+    ctx.strokeStyle = theme['text-muted'];
     ctx.lineWidth = 1;
     ctx.strokeRect(ox + 0.5, oy + 0.5, cw - 1, ch - 1);
 
@@ -351,7 +366,7 @@ export function EditorPanel(props: EditorPanelProps) {
       const handles = transformHandles(m).map(toScreen);
       const center = toScreen(transformCenter(m));
       ctx.save();
-      ctx.strokeStyle = '#46a8ff';
+      ctx.strokeStyle = theme['transform-box'];
       ctx.lineWidth = 1.25;
       ctx.setLineDash([5, 3]);
       ctx.beginPath();
@@ -361,13 +376,13 @@ export function EditorPanel(props: EditorPanelProps) {
       ctx.stroke();
       ctx.setLineDash([]);
       for (const h of handles) {
-        ctx.fillStyle = '#ffffff';
-        ctx.strokeStyle = '#1c70c4';
+        ctx.fillStyle = theme['transform-handle-fill'];
+        ctx.strokeStyle = theme['transform-handle-border'];
         ctx.lineWidth = 1;
         ctx.fillRect(h.x - 4.5, h.y - 4.5, 9, 9);
         ctx.strokeRect(h.x - 4.5, h.y - 4.5, 9, 9);
       }
-      ctx.strokeStyle = '#46a8ff';
+      ctx.strokeStyle = theme['transform-box'];
       ctx.beginPath();
       ctx.moveTo(center.x - 5, center.y); ctx.lineTo(center.x + 5, center.y);
       ctx.moveTo(center.x, center.y - 5); ctx.lineTo(center.x, center.y + 5);
@@ -380,12 +395,12 @@ export function EditorPanel(props: EditorPanelProps) {
     if (activeTile) {
       const tx = ox + activeTile.x * s;
       const ty = oy + activeTile.y * s;
-      ctx.strokeStyle = activeTile.id === activeTileId ? '#e0a63c' : '#5d9fd8';
+      ctx.strokeStyle = activeTile.id === activeTileId ? theme['accent'] : theme['select'];
       ctx.lineWidth = activeTile.id === activeTileId ? 2 : 1;
       ctx.strokeRect(tx + 0.5, ty + 0.5, activeTile.width * s - 1, activeTile.height * s - 1);
       if (activeTile.id === activeTileId && s >= 6 && showGrid) {
         const step = activeTile.gridSize > 0 ? activeTile.gridSize * s : s;
-        ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+        ctx.strokeStyle = theme['grid-line'];
         ctx.lineWidth = 1;
         ctx.save();
         ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
@@ -410,8 +425,8 @@ export function EditorPanel(props: EditorPanelProps) {
       if (activeLayer.type === 'pixel' || tile) {
         const cx = Math.floor(hover.wx);
         const cy = Math.floor(hover.wy);
-        ctx.fillStyle = 'rgba(255,255,255,0.28)';
-        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.fillStyle = theme['brush-hover'];
+        ctx.strokeStyle = theme['brush-hover-stroke'];
         ctx.lineWidth = 1;
         for (const cell of brushMask(brushShape, brushSize)) {
           const wx = cx + cell.dx;
@@ -424,7 +439,7 @@ export function EditorPanel(props: EditorPanelProps) {
         }
       }
     }
-  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform]);
+  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, theme]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();

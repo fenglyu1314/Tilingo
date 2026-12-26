@@ -1,10 +1,16 @@
 export class History<T> {
   private past: T[] = [];
   private future: T[] = [];
-  private readonly limit: number;
+  private limit: number;
 
   constructor(limit = 100) {
     this.limit = limit;
+  }
+
+  /** 调整撤销历史上限（首选项）；立即裁掉超出部分 */
+  setLimit(limit: number): void {
+    this.limit = Math.max(1, Math.floor(limit));
+    while (this.past.length > this.limit) this.past.shift();
   }
 
   /** 在修改文档前调用，保存当前状态作为撤销点 */

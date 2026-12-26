@@ -8,8 +8,12 @@ import {
   emitTileOpen,
   emitTilesUpdated,
   openPreviewWindow,
+  openSettingsWindow,
   openTileEditorWindow,
+  emitSettingsSync,
+  setMainTitle,
   type SerializedTileAsset,
+  type SettingsUpdatePayload,
 } from './ipc/events';
 import {
   closePanelWindow,
@@ -29,6 +33,10 @@ import {
   type PanelWindowPlacement,
   type PersistedLayout,
 } from './ipc/panels';
+import { DEFAULT_CANVAS_SIZE, DEFAULT_UNDO_DEPTH, loadSettings, saveSettings, type AppSettings } from './ipc/settings';
+import { applyTheme, emitThemeChanged, resolveFromSettings } from './theme/store';
+import type { ThemePreset } from './theme/presets';
+import type { ThemeTokens } from './theme/tokens';
 import {
   MAX_RESOLUTION_SCALE,
   allTiles,
@@ -112,6 +120,12 @@ export default function App() {
   const [tempSelect, setTempSelect] = useState(false);
   const [foreground, setForeground] = useState<RGBA>([240, 220, 130, 255]);
   const [background, setBackground] = useState<RGBA>([29, 43, 83, 255]);
+  const [themeId, setThemeId] = useState<string>('dark');
+  const [themeOverrides, setThemeOverrides] = useState<Partial<ThemeTokens>>({});
+  const [customThemes, setCustomThemes] = useState<ThemePreset[]>([]);
+  const [undoDepth, setUndoDepth] = useState(DEFAULT_UNDO_DEPTH);
+  const [defaultCanvasWidth, setDefaultCanvasWidth] = useState(DEFAULT_CANVAS_SIZE);
+  const [defaultCanvasHeight, setDefaultCanvasHeight] = useState(DEFAULT_CANVAS_SIZE);
   const [activeLayerId, setActiveLayerId] = useState<Id | null>(null);
   const [activeTileId, setActiveTileId] = useState<Id | null>(null);
   const [activeTileLayerId, setActiveTileLayerId] = useState<Id | null>(null);
@@ -155,6 +169,8 @@ export default function App() {
   const doc = documents.find((d) => d.id === activeDocId) ?? null;
   const docRef = useRef(doc);
   docRef.current = doc;
+  const docTitleName = doc?.name ?? null;
+  useEffect(() => { void setMainTitle(docTitleName).catch(() => {}); }, [docTitleName]);
   const documentsRef = useRef(documents);
   documentsRef.current = documents;
   const foregroundRef = useRef(foreground);
@@ -777,6 +793,7 @@ export default function App() {
   const floatGeometryRef = useRef<Partial<Record<PanelId, PanelGeometry>>>({});
   const layoutLoadedRef = useRef(false);
   const layoutSaveTimerRef = useRef<number | undefined>(undefined);
+  const settingsLoadedRef = useRef(false);
   const layoutStateRef = useRef({ dockWidth, dockOrder, collapsedPanels, panelHeights, floatingPanels });
   layoutStateRef.current = { dockWidth, dockOrder, collapsedPanels, panelHeights, floatingPanels };
 
@@ -1184,6 +1201,58 @@ export default function App() {
     return () => unlisten?.();
   });
 
+  // ---- 应用设置（D-027 / D-028 / D-029）----
+  const settingsRef = useRef<AppSettings>({ version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight });
+  settingsRef.current = { version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight };
+
+  /** 应用一份完整设置：写入状态、应用主题、调整撤销上限、预填新建画布默认值 */
+  const applySettings = useCallback((s: AppSettings) => {
+    setThemeId(s.themeId);
+    setThemeOverrides(s.themeOverrides);
+    setCustomThemes(s.customThemes);
+    applyTheme(resolveFromSettings(s));
+    setUndoDepth(s.undoDepth);
+    historyRef.current.setLimit(s.undoDepth);
+    setDefaultCanvasWidth(s.defaultCanvasWidth);
+    setDefaultCanvasHeight(s.defaultCanvasHeight);
+    setNewCanvasWidth(String(s.defaultCanvasWidth));
+    setNewCanvasHeight(String(s.defaultCanvasHeight));
+  }, []);
+
+  // 设置变化时持久化到 settings.json，同步给首选项窗口，并广播主题到全部窗口
+  useEffect(() => {
+    if (!settingsLoadedRef.current) return;
+    const settings = settingsRef.current;
+    void saveSettings(settings).catch((err) => setStatus(`保存设置失败：${String(err)}`));
+    void emitSettingsSync(settings);
+    void emitThemeChanged(resolveFromSettings(settings));
+  }, [themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight]);
+
+  // 启动时从 settings.json 加载设置
+  useEffect(() => {
+    let cancelled = false;
+    void loadSettings()
+      .catch(() => null)
+      .then((settings) => {
+        if (cancelled || !settings) return;
+        applySettings(settings);
+      })
+      .finally(() => { if (!cancelled) settingsLoadedRef.current = true; });
+    return () => { cancelled = true; };
+  }, [applySettings]);
+
+  // 首选项窗口就绪时回推当前设置；收到修改时即时生效
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlistenReady: (() => void) | null = null;
+    let unlistenUpdate: (() => void) | null = null;
+    void listen('settings://ready', () => { void emitSettingsSync(settingsRef.current); }).then((fn) => { unlistenReady = fn; });
+    void listen<SettingsUpdatePayload>('settings://update', (event) => {
+      applySettings(event.payload.settings);
+    }).then((fn) => { unlistenUpdate = fn; });
+    return () => { unlistenReady?.(); unlistenUpdate?.(); };
+  }, [applySettings]);
+
   const menuGroups: MenuGroup[] = [
     {
       label: '文件',
@@ -1209,6 +1278,8 @@ export default function App() {
         { label: 'divider', divider: true },
         { label: '复制 Tile  Ctrl+D', action: handleCloneTile, disabled: !activeTile },
         { label: '删除 Tile', action: handleDeleteTile, disabled: !activeTile },
+        { label: 'divider', divider: true },
+        { label: '首选项…', action: () => void openSettingsWindow() },
       ],
     },
     {
@@ -1265,27 +1336,6 @@ export default function App() {
   return (
     <div className="app">
       <MenuBar groups={menuGroups} />
-      <ToolOptionsBar
-        tool={transform ? 'transform' : tool}
-        disabled={!doc}
-        canPaint={canPaint}
-        scale={editorView.scale}
-        showGrid={doc?.showGrid ?? true}
-        brushSize={brushSize}
-        brushShape={brushShape}
-        transformSampling={transformSampling}
-        onTransformSamplingChange={handleTransformSamplingChange}
-        onTransformCommit={commitTransform}
-        onTransformCancel={cancelTransform}
-        onBrushSizeChange={setBrushSize}
-        onBrushShapeChange={setBrushShape}
-        onToggleGrid={() => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; })}
-        onZoomIn={() => sendViewCommand('in')}
-        onZoomOut={() => sendViewCommand('out')}
-        onFit={() => sendViewCommand('fit')}
-        onZoom100={() => sendViewCommand('100')}
-        onSelectTool={handleSelectTool}
-      />
       <main className="main-layout">
         <ToolRail
           tool={transform ? 'transform' : tool}
@@ -1300,6 +1350,27 @@ export default function App() {
           onCanvasPick={() => handleSelectTool('picker')}
         />
         <section className="center-area">
+          <ToolOptionsBar
+            tool={transform ? 'transform' : tool}
+            disabled={!doc}
+            canPaint={canPaint}
+            scale={editorView.scale}
+            showGrid={doc?.showGrid ?? true}
+            brushSize={brushSize}
+            brushShape={brushShape}
+            transformSampling={transformSampling}
+            onTransformSamplingChange={handleTransformSamplingChange}
+            onTransformCommit={commitTransform}
+            onTransformCancel={cancelTransform}
+            onBrushSizeChange={setBrushSize}
+            onBrushShapeChange={setBrushShape}
+            onToggleGrid={() => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; })}
+            onZoomIn={() => sendViewCommand('in')}
+            onZoomOut={() => sendViewCommand('out')}
+            onFit={() => sendViewCommand('fit')}
+            onZoom100={() => sendViewCommand('100')}
+            onSelectTool={handleSelectTool}
+          />
           <div className="doc-tabs">
             {documents.map((d) => (
               <div key={d.id} className={`canvas-tab ${d.id === activeDocId ? 'active' : ''}`}>

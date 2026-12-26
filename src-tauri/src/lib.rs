@@ -776,6 +776,35 @@ async fn open_preview_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 主窗口标题栏（Title Bar）文本：软件名 · 副标题 — 当前画布名
+#[tauri::command]
+async fn set_main_title(app: AppHandle, doc_name: Option<String>) -> Result<(), String> {
+    let base = "Tilingo 拼格 · Pixel Autotile & Map Studio";
+    let title = match doc_name {
+        Some(name) if !name.is_empty() => format!("{base} — {name}"),
+        _ => base.to_string(),
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        window.set_title(&title).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("settings") {
+        window.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
+        .title("Tilingo - 首选项")
+        .inner_size(760.0, 520.0)
+        .min_inner_size(560.0, 400.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn open_tile_editor_window(app: AppHandle, tile_name: String) -> Result<(), String> {
     let title = format!("Tilingo - 独立编辑：{tile_name}");
@@ -860,6 +889,7 @@ async fn open_panel_window(
 }
 
 const LAYOUT_FILE: &str = "layout.json";
+const SETTINGS_FILE: &str = "settings.json";
 
 /// 读取面板布局（D-026）。文件不存在时返回 None，由前端使用默认布局。
 #[tauri::command]
@@ -881,6 +911,28 @@ fn save_layout(app: AppHandle, content: String) -> Result<(), String> {
     let tmp = dir.join("layout.json.tmp");
     fs::write(&tmp, content).map_err(|e| format!("写入布局失败: {e}"))?;
     fs::rename(&tmp, dir.join(LAYOUT_FILE)).map_err(|e| format!("替换布局文件失败: {e}"))
+}
+
+/// 读取应用设置（D-027）。文件不存在时返回 None，由前端使用默认设置。
+#[tauri::command]
+fn load_settings(app: AppHandle) -> Result<Option<String>, String> {
+    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(SETTINGS_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取设置失败: {e}")),
+    }
+}
+
+/// 写入应用设置：先校验为合法 JSON，再写临时文件后替换（与 layout.json 一致）。
+#[tauri::command]
+fn save_settings(app: AppHandle, content: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| format!("设置不是合法 JSON: {e}"))?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let tmp = dir.join("settings.json.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("写入设置失败: {e}"))?;
+    fs::rename(&tmp, dir.join(SETTINGS_FILE)).map_err(|e| format!("替换设置文件失败: {e}"))
 }
 
 #[derive(Clone, Serialize)]
@@ -1003,12 +1055,16 @@ pub fn run() {
             pick_screen_color,
             open_preview_window,
             open_tile_editor_window,
+            open_settings_window,
+            set_main_title,
             open_panel_window,
             close_panel_window,
             panel_drag_begin,
             panel_drag_move,
             load_layout,
-            save_layout
+            save_layout,
+            load_settings,
+            save_settings
         ])
         .run(tauri::generate_context!())
         .expect("Tilingo 应用启动失败");

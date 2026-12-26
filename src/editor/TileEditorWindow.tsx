@@ -7,6 +7,7 @@ import type { BrushShape, EditorTool, Id, PixelLayer, RGBA, ViewTransform } from
 import { ColorButton } from '../ui/ColorPicker';
 import { Icon } from '../ui/icons';
 import { Ruler } from '../ui/Ruler';
+import { useTheme } from '../theme/store';
 import { fitView, screenToWorld, zoomAt } from './view';
 
 interface EditableTile extends Omit<TileOpenPayload['tile'], 'layers'> {
@@ -26,6 +27,7 @@ export function TileEditorWindow() {
   const [status, setStatus] = useState('等待主窗口打开 Tile');
   const [renderTick, setRenderTick] = useState(0);
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
+  const theme = useTheme();
 
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -121,12 +123,12 @@ export function TileEditorWindow() {
     const oy = view.offsetY;
     const w = tile.width * s;
     const h = tile.height * s;
-    ctx.fillStyle = '#14171d';
+    ctx.fillStyle = theme['checker-a'];
     ctx.fillRect(ox, oy, w, h);
     if (tile.showGrid && tile.gridSize > 0) {
       const step = tile.gridSize * s;
       if (step >= 4) {
-        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.strokeStyle = theme['grid-line'];
         ctx.lineWidth = 1;
         for (let x = ox; x <= ox + w; x += step) {
           ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, oy); ctx.lineTo(Math.round(x) + 0.5, oy + h); ctx.stroke();
@@ -142,12 +144,12 @@ export function TileEditorWindow() {
     off.height = tile.height;
     off.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(pixels), tile.width, tile.height), 0, 0);
     ctx.drawImage(off, ox, oy, w, h);
-    ctx.strokeStyle = '#e0a63c';
+    ctx.strokeStyle = theme['accent'];
     ctx.lineWidth = 2;
     ctx.strokeRect(ox + 1, oy + 1, w - 2, h - 2);
     if (hoverCell && tool !== 'hand' && !spaceHeld) {
-      ctx.fillStyle = 'rgba(255,255,255,0.28)';
-      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.fillStyle = theme['brush-hover'];
+      ctx.strokeStyle = theme['brush-hover-stroke'];
       ctx.lineWidth = 1;
       for (const cell of brushMask(brushShape, brushSize)) {
         const px = hoverCell.x + cell.dx;
@@ -159,7 +161,7 @@ export function TileEditorWindow() {
         ctx.strokeRect(x, y, s - 1, s - 1);
       }
     }
-  }, [tile, view, size, renderTick, hoverCell, brushShape, brushSize, tool, spaceHeld]);
+  }, [tile, view, size, renderTick, hoverCell, brushShape, brushSize, tool, spaceHeld, theme]);
 
   function localPoint(e: React.PointerEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();

@@ -9,7 +9,6 @@ import { Icon } from './icons';
 /** 颜色统一以 RGBA 元组（各通道 0–255）作为单一数据结构，透明度是颜色的一部分 */
 
 type Hsv = { h: number; s: number; v: number }; // h: 0–360，s / v: 0–1
-type ValueMode = '255' | '1';
 
 const clamp255 = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
 const clamp01 = (n: number) => Math.max(0, Math.min(1, n));
@@ -82,12 +81,6 @@ function dragHandlers(onMove: (fx: number, fy: number) => void) {
   };
 }
 
-/** 0–255 通道值格式化为 0–1 显示文本（最多 3 位小数，去掉尾零） */
-const to01Text = (v: number) => String(Number((v / 255).toFixed(3)));
-
-/** 通道数值区间偏好在本次会话内共享，各拾色器切换后保持一致 */
-let preferredValueMode: ValueMode = '255';
-
 interface SliderRowProps {
   label: string;
   value: number;
@@ -157,9 +150,8 @@ export function RgbaPicker({ value, onChange, oldColor, onPickingChange, onCanva
   const lastEmitted = useRef<RGBA>(value);
   const [hexText, setHexText] = useState(() => rgbaToHex(value));
   const hexFocused = useRef(false);
-  const [mode, setMode] = useState<ValueMode>(() => preferredValueMode);
+  const [colorMode, setColorMode] = useState<'rgb' | 'hsv'>('rgb');
   const [picking, setPicking] = useState(false);
-  const switchMode = (next: ValueMode) => { preferredValueMode = next; setMode(next); };
 
   useEffect(() => { onPickingChange?.(picking); }, [picking, onPickingChange]);
   useEffect(() => {
@@ -200,7 +192,6 @@ export function RgbaPicker({ value, onChange, oldColor, onPickingChange, onCanva
   };
 
   const [r, g, b] = value;
-  const is255 = mode === '255';
   const rgbaGradients = [
     `linear-gradient(to right, rgb(0, ${g}, ${b}), rgb(255, ${g}, ${b}))`,
     `linear-gradient(to right, rgb(${r}, 0, ${b}), rgb(${r}, 255, ${b}))`,
@@ -245,54 +236,51 @@ export function RgbaPicker({ value, onChange, oldColor, onPickingChange, onCanva
       <div className="rgba-bar rgba-hue" title="色相" {...dragHandlers((fx) => emitHsv({ ...hsv, h: Math.min(fx * 360, 359.999) }))}>
         <div className="rgba-bar-thumb" style={{ left: `${(hsv.h / 360) * 100}%` }} />
       </div>
-      <div className="rgba-sliders-header">
-        <span>RGBA</span>
-        <select
-          className="rgba-mode-select" aria-label="通道数值范围" title="通道数值范围"
-          value={mode} onChange={(e) => switchMode(e.target.value as ValueMode)}
-        >
-          <option value="255">0–255</option>
-          <option value="1">0–1</option>
-        </select>
+      <div className="rgba-mode-toggle">
+        <button type="button" className={colorMode === 'rgb' ? 'active' : ''} onClick={() => setColorMode('rgb')}>RGB</button>
+        <button type="button" className={colorMode === 'hsv' ? 'active' : ''} onClick={() => setColorMode('hsv')}>HSV</button>
       </div>
       <div className="rgba-sliders">
-        {(['R', 'G', 'B', 'A'] as const).map((label, i) => (
-          <SliderRow
-            key={label} label={label}
-            value={is255 ? value[i] : value[i] / 255}
-            min={0} max={is255 ? 255 : 1} step={is255 ? 1 : 'any'}
-            display={is255 ? String(value[i]) : to01Text(value[i])}
-            gradient={rgbaGradients[i]} alpha={i === 3}
-            rangeHint={is255 ? '0–255' : '0–1'}
-            onValue={(n) => setChannel(i, clamp255(is255 ? n : n * 255))}
-            onText={(raw) => commitNumber(raw, (n) => clamp255(is255 ? n : n * 255), (v) => setChannel(i, v))}
-          />
-        ))}
-      </div>
-      <div className="rgba-section-title">HSV</div>
-      <div className="rgba-sliders">
-        <SliderRow
-          label="H" value={Math.round(hsv.h)} min={0} max={360} step={1}
-          display={String(Math.round(hsv.h))} gradient={hueGradient} rangeHint="0–360°"
-          onValue={(n) => applyHsv('h', Math.max(0, Math.min(360, n)))}
-          onText={(raw) => commitNumber(raw, (n) => Math.max(0, Math.min(360, Math.round(n))), (h) => applyHsv('h', h))}
-        />
-        <SliderRow
-          label="S" value={is255 ? svPercent : hsv.s}
-          min={0} max={is255 ? 100 : 1} step={is255 ? 1 : 'any'}
-          display={is255 ? String(svPercent) : String(Number(hsv.s.toFixed(3)))}
-          gradient={hsvGradients[1]} rangeHint={is255 ? '0–100%' : '0–1'}
-          onValue={(n) => applyHsv('s', clamp01(is255 ? n / 100 : n))}
-          onText={(raw) => commitNumber(raw, (n) => clamp01(is255 ? n / 100 : n), (s) => applyHsv('s', s))}
-        />
-        <SliderRow
-          label="V" value={is255 ? vPercent : hsv.v}
-          min={0} max={is255 ? 100 : 1} step={is255 ? 1 : 'any'}
-          display={is255 ? String(vPercent) : String(Number(hsv.v.toFixed(3)))}
-          gradient={hsvGradients[2]} rangeHint={is255 ? '0–100%' : '0–1'}
-          onValue={(n) => applyHsv('v', clamp01(is255 ? n / 100 : n))}
-          onText={(raw) => commitNumber(raw, (n) => clamp01(is255 ? n / 100 : n), (v) => applyHsv('v', v))}
-        />
+        {colorMode === 'rgb' ? (
+          (['R', 'G', 'B', 'A'] as const).map((label, i) => (
+            <SliderRow
+              key={label} label={label}
+              value={value[i]} min={0} max={255} step={1}
+              display={String(value[i])}
+              gradient={rgbaGradients[i]} alpha={i === 3}
+              rangeHint="0–255"
+              onValue={(n) => setChannel(i, n)}
+              onText={(raw) => commitNumber(raw, clamp255, (v) => setChannel(i, v))}
+            />
+          ))
+        ) : (
+          <>
+            <SliderRow
+              label="H" value={Math.round(hsv.h)} min={0} max={360} step={1}
+              display={String(Math.round(hsv.h))} gradient={hueGradient} rangeHint="0–360°"
+              onValue={(n) => applyHsv('h', Math.max(0, Math.min(360, n)))}
+              onText={(raw) => commitNumber(raw, (n) => Math.max(0, Math.min(360, Math.round(n))), (h) => applyHsv('h', h))}
+            />
+            <SliderRow
+              label="S" value={svPercent} min={0} max={100} step={1}
+              display={String(svPercent)} gradient={hsvGradients[1]} rangeHint="0–100%"
+              onValue={(n) => applyHsv('s', clamp01(n / 100))}
+              onText={(raw) => commitNumber(raw, (n) => clamp01(n / 100), (s) => applyHsv('s', s))}
+            />
+            <SliderRow
+              label="V" value={vPercent} min={0} max={100} step={1}
+              display={String(vPercent)} gradient={hsvGradients[2]} rangeHint="0–100%"
+              onValue={(n) => applyHsv('v', clamp01(n / 100))}
+              onText={(raw) => commitNumber(raw, (n) => clamp01(n / 100), (v) => applyHsv('v', v))}
+            />
+            <SliderRow
+              label="A" value={value[3]} min={0} max={255} step={1}
+              display={String(value[3])} gradient={rgbaGradients[3]} alpha rangeHint="0–255"
+              onValue={(n) => setChannel(3, n)}
+              onText={(raw) => commitNumber(raw, clamp255, (v) => setChannel(3, v))}
+            />
+          </>
+        )}
       </div>
       <div className="rgba-eyedropper-row">
         {onCanvasPick && (
@@ -353,6 +341,7 @@ export interface ColorButtonProps {
 export function ColorButton(props: ColorButtonProps) {
   const [open, setOpen] = useState(false);
   const [oldColor, setOldColor] = useState<RGBA>(props.value);
+  const [draft, setDraft] = useState<RGBA>(props.value);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -402,7 +391,7 @@ export function ColorButton(props: ColorButtonProps) {
         className={props.children ? `picker-trigger-btn ${props.className ?? ''}` : `color-btn alpha-checker ${props.className ?? ''}`}
         disabled={props.disabled}
         title={props.title ? `${props.title} ${rgbaToHex(props.value)}` : rgbaToHex(props.value)}
-        onClick={() => { setOldColor(props.value); setPos(null); setOpen((v) => !v); }}
+        onClick={() => { setOldColor(props.value); setDraft(props.value); setPos(null); setOpen((v) => !v); }}
       >
         {props.children ?? <span className="color-btn-fill" style={{ background: rgbaToCss(props.value) }} />}
       </button>
@@ -413,10 +402,14 @@ export function ColorButton(props: ColorButtonProps) {
           style={pos ? { left: pos.left, top: pos.top } : { left: 0, top: 0, visibility: 'hidden' }}
         >
           <RgbaPicker
-            value={props.value} oldColor={oldColor} onChange={props.onChange}
+            value={draft} oldColor={oldColor} onChange={setDraft}
             onPickingChange={(p) => { pickingRef.current = p; }}
             onCanvasPick={props.onCanvasPick ? () => { setOpen(false); props.onCanvasPick?.(); } : undefined}
           />
+          <div className="color-popover-actions">
+            <button type="button" onClick={() => setOpen(false)}>取消</button>
+            <button type="button" className="primary" onClick={() => { props.onChange(draft); setOpen(false); }}>确认</button>
+          </div>
         </div>,
         document.body,
       )}

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { ViewTransform } from '../types';
+import { useTheme } from '../theme/store';
 
 export interface RulerProps {
   orientation: 'horizontal' | 'vertical';
@@ -9,6 +10,7 @@ export interface RulerProps {
 
 export function Ruler({ orientation, view, length }: RulerProps) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const theme = useTheme();
 
   useEffect(() => {
     const canvas = ref.current;
@@ -22,7 +24,7 @@ export function Ruler({ orientation, view, length }: RulerProps) {
       canvas.height = Math.round(h * dpr);
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#1c1f27';
+    ctx.fillStyle = theme['bg-ruler'];
     ctx.fillRect(0, 0, w, h);
 
     const minor = view.scale >= 8 ? 8 : view.scale >= 2 ? 16 : 64;
@@ -37,7 +39,7 @@ export function Ruler({ orientation, view, length }: RulerProps) {
       const pos = Math.round(world * view.scale + offset) + 0.5;
       if (pos < 0 || pos > length) continue;
       const isMajor = world % major === 0;
-      ctx.strokeStyle = isMajor ? '#6d7688' : '#424958';
+      ctx.strokeStyle = isMajor ? theme['ruler-tick-major'] : theme['ruler-tick'];
       ctx.lineWidth = 1;
       ctx.beginPath();
       if (orientation === 'horizontal') {
@@ -49,7 +51,7 @@ export function Ruler({ orientation, view, length }: RulerProps) {
       }
       ctx.stroke();
       if (isMajor) {
-        ctx.fillStyle = '#8e98ac';
+        ctx.fillStyle = theme['text-muted'];
         if (orientation === 'horizontal') ctx.fillText(String(world), pos + 2, 1);
         else {
           ctx.save();
@@ -60,7 +62,7 @@ export function Ruler({ orientation, view, length }: RulerProps) {
         }
       }
     }
-  }, [orientation, view, length]);
+  }, [orientation, view, length, theme]);
 
   return (
     <canvas

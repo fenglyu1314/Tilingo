@@ -23,7 +23,6 @@ export function MenuBar({ groups }: { groups: MenuGroup[] }) {
 
   return (
     <header className="menu-bar" onClick={(e) => e.stopPropagation()}>
-      <div className="app-title">Tilingo <span>Pixel Autotile &amp; Map Studio</span></div>
       <nav className="menu-groups">
         {groups.map((group) => (
           <div key={group.label} className="menu-group">
