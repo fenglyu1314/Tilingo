@@ -25,6 +25,10 @@ export interface EditorPanelProps {
   tempSelect: boolean;
   canPaint: boolean;
   transform: TransformSession | null;
+  /** 透明底棋盘格单格边长（文档像素） */
+  checkerSize: number;
+  /** 网格辅助线间距（像素，0 关闭），全局设置 */
+  gridSize: number;
   viewCommand?: ViewCommand;
   onSelectLayer: (id: Id) => void;
   onSelectTile: (id: Id | null) => void;
@@ -285,11 +289,31 @@ export function EditorPanel(props: EditorPanelProps) {
     ctx.fillStyle = theme['checker-a'];
     ctx.fillRect(ox, oy, cw, ch);
     {
-      const sq = Math.max(1, Math.round(s));
-      ctx.fillStyle = theme['checker-b'];
-      for (let cy = 0; cy * sq < ch; cy++) {
-        for (let cx = 0; cx * sq < cw; cx++) {
-          if ((cx + cy) % 2 === 0) ctx.fillRect(ox + cx * sq, oy + cy * sq, sq, sq);
+      // 格线以文档坐标为基准（checkerSize 文档像素 × 缩放），与图层像素、网格线共用同一套坐标；
+      // 屏幕边界统一取整避免缝隙，并裁切到画布范围。步长不足 1 屏幕像素时无法分辨，退化为纯色底。
+      const step = props.checkerSize * s;
+      if (step >= 1) {
+        const cellsX = Math.ceil(cw / step);
+        const cellsY = Math.ceil(ch / step);
+        // 只遍历与视口相交的格子，画布平移出视口时不做无效循环
+        const firstCx = Math.max(0, Math.floor(-ox / step));
+        const firstCy = Math.max(0, Math.floor(-oy / step));
+        const lastCx = Math.min(cellsX, Math.ceil((size.width - ox) / step));
+        const lastCy = Math.min(cellsY, Math.ceil((size.height - oy) / step));
+        const right = Math.round(ox + cw);
+        const bottom = Math.round(oy + ch);
+        ctx.fillStyle = theme['checker-b'];
+        for (let cy = firstCy; cy < lastCy; cy++) {
+          const y0 = Math.round(oy + cy * step);
+          const y1 = Math.min(bottom, Math.round(oy + (cy + 1) * step));
+          if (y1 <= y0) continue;
+          for (let cx = firstCx; cx < lastCx; cx++) {
+            if ((cx + cy) % 2 !== 0) continue;
+            const x0 = Math.round(ox + cx * step);
+            const x1 = Math.min(right, Math.round(ox + (cx + 1) * step));
+            if (x1 <= x0) continue;
+            ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+          }
         }
       }
     }
@@ -321,8 +345,8 @@ export function EditorPanel(props: EditorPanelProps) {
     ctx.globalAlpha = 1;
 
     // 画布级网格辅助线：绘制在所有图层之上（仅画布内）
-    if (showGrid && doc.gridSize > 0) {
-      const step = doc.gridSize * s;
+    if (showGrid && props.gridSize > 0) {
+      const step = props.gridSize * s;
       if (step >= 4) {
         ctx.save();
         ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
@@ -399,7 +423,7 @@ export function EditorPanel(props: EditorPanelProps) {
       ctx.lineWidth = activeTile.id === activeTileId ? 2 : 1;
       ctx.strokeRect(tx + 0.5, ty + 0.5, activeTile.width * s - 1, activeTile.height * s - 1);
       if (activeTile.id === activeTileId && s >= 6 && showGrid) {
-        const step = activeTile.gridSize > 0 ? activeTile.gridSize * s : s;
+        const step = props.gridSize > 0 ? props.gridSize * s : s;
         ctx.strokeStyle = theme['grid-line'];
         ctx.lineWidth = 1;
         ctx.save();
@@ -439,7 +463,7 @@ export function EditorPanel(props: EditorPanelProps) {
         }
       }
     }
-  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, theme]);
+  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, theme]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();

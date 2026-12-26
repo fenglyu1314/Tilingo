@@ -30,7 +30,7 @@ export type ThemeTokens = Record<ThemeToken, string>;
 /** 首选项「主题」页开放自定义的视觉主色（其余 token 跟随预设） */
 export const PRIMARY_TOKENS: readonly ThemeToken[] = [
   'bg', 'surface', 'bg-bar', 'border', 'text', 'text-muted', 'accent', 'select',
-  'canvas-bg', 'checker-a', 'checker-b', 'grid-line',
+  'canvas-bg', 'checker-a', 'checker-b',
 ] as const;
 
 export interface TokenMeta {
@@ -52,5 +52,4 @@ export const PRIMARY_TOKEN_META: TokenMeta[] = [
   { token: 'canvas-bg', label: '画布背景', group: '画布' },
   { token: 'checker-a', label: '棋盘格·深', group: '画布' },
   { token: 'checker-b', label: '棋盘格·浅', group: '画布' },
-  { token: 'grid-line', label: '网格线', group: '画布' },
 ];

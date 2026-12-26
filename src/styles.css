@@ -37,6 +37,7 @@
   --canvas-bg: #15171d;
   --checker-a: #181b22;
   --checker-b: #20242d;
+  --checker-size: 16px;
   --grid-line: rgba(255,255,255,0.07);
   --ruler-tick: #424958;
   --ruler-tick-major: #6d7688;
@@ -165,8 +166,12 @@ select:disabled { opacity: 0.6; }
     linear-gradient(-45deg, var(--checker-b) 25%, transparent 25%),
     linear-gradient(45deg, transparent 75%, var(--checker-b) 75%),
     linear-gradient(-45deg, transparent 75%, var(--checker-b) 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  background-size: calc(var(--checker-size) * 2) calc(var(--checker-size) * 2);
+  background-position:
+    0 0,
+    0 var(--checker-size),
+    var(--checker-size) calc(var(--checker-size) * -1),
+    calc(var(--checker-size) * -1) 0;
 }
 
 /* 右侧停靠面板 */
@@ -495,6 +500,7 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .settings-label { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
 .settings-label > span:first-child { color: var(--text); }
 .settings-field input[type='number'] { width: 90px; }
+.settings-field select { width: 110px; }
 .settings-hint { color: var(--text-muted); font-size: 11px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); }
 
 /* 首选项「主题」页（D-029） */

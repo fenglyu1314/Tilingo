@@ -4,6 +4,10 @@ import { isTauri } from './commands';
 import type { ThemePreset, ThemeScheme } from '../theme/presets';
 import { THEME_TOKEN_KEYS, type ThemeTokens } from '../theme/tokens';
 
+/** 棋盘格背景可选的单格边长（文档像素） */
+export const CHECKER_SIZES = [1, 2, 4, 8, 16] as const;
+export type CheckerSize = (typeof CHECKER_SIZES)[number];
+
 /** 应用设置（D-027 / D-028 / D-029）：主窗口为权威，持久化为 app_config_dir()/settings.json 的 JSON 文件 */
 export interface AppSettings {
   version: 2;
@@ -18,10 +22,19 @@ export interface AppSettings {
   /** 默认新建画布尺寸（像素） */
   defaultCanvasWidth: number;
   defaultCanvasHeight: number;
+  /** 棋盘格背景单格边长（文档像素，视口背景按 100% 缩放等价换算） */
+  checkerSize: CheckerSize;
+  /** 网格辅助线间距（像素，0 关闭），全局生效 */
+  gridSize: number;
+  /** 网格线颜色（CSS 颜色字符串），独立于主题预设 */
+  gridColor: string;
 }
 
 export const DEFAULT_UNDO_DEPTH = 100;
 export const DEFAULT_CANVAS_SIZE = 512;
+export const DEFAULT_CHECKER_SIZE: CheckerSize = 16;
+export const DEFAULT_GRID_SIZE = 32;
+export const DEFAULT_GRID_COLOR = '#FFFFFF12';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   version: 2,
@@ -31,6 +44,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   undoDepth: DEFAULT_UNDO_DEPTH,
   defaultCanvasWidth: DEFAULT_CANVAS_SIZE,
   defaultCanvasHeight: DEFAULT_CANVAS_SIZE,
+  checkerSize: DEFAULT_CHECKER_SIZE,
+  gridSize: DEFAULT_GRID_SIZE,
+  gridColor: DEFAULT_GRID_COLOR,
 };
 
 const isRgba = (v: unknown): v is RGBA =>
@@ -44,6 +60,17 @@ const clampInt = (v: unknown, min: number, max: number, def: number): number =>
 
 const clampRgba = (v: unknown, def: RGBA): RGBA =>
   isRgba(v) ? v.map((n) => Math.max(0, Math.min(255, Math.round(n)))) as RGBA : def;
+
+/** 棋盘格尺寸只接受下拉菜单提供的候选值，其他值回退默认 */
+const sanitizeCheckerSize = (v: unknown): CheckerSize =>
+  typeof v === 'number' && (CHECKER_SIZES as readonly number[]).includes(v) ? v as CheckerSize : DEFAULT_CHECKER_SIZE;
+
+/** 网格线颜色必须是 CSS 可解析的颜色字符串（拾色器写 #RRGGBBAA，预设写 rgba()） */
+const sanitizeGridColor = (v: unknown, def: string): string =>
+  typeof v === 'string' &&
+  (/^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v) ||
+   /^rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*(?:,\s*[\d.]+\s*)?\)$/.test(v))
+    ? v : def;
 
 const rgbaToCss = (c: RGBA): string =>
   `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${(c[3] / 255).toFixed(3)})`;
@@ -93,18 +120,28 @@ export function parseSettings(text: string): AppSettings | null {
       undoDepth: clampInt(o.undoDepth, 10, 1000, DEFAULT_UNDO_DEPTH),
       defaultCanvasWidth: clampInt(o.defaultCanvasWidth, 1, 8192, DEFAULT_CANVAS_SIZE),
       defaultCanvasHeight: clampInt(o.defaultCanvasHeight, 1, 8192, DEFAULT_CANVAS_SIZE),
+      checkerSize: DEFAULT_CHECKER_SIZE,
+      gridSize: DEFAULT_GRID_SIZE,
+      gridColor: DEFAULT_GRID_COLOR,
     };
   }
 
   if (o.version !== 2 || typeof o.themeId !== 'string') return null;
+  // 网格线颜色原为主题覆盖（D-029），迁移为独立设置后不再随主题预设变化
+  const themeOverrides = sanitizeTokens(o.themeOverrides);
+  const legacyGridColor = themeOverrides['grid-line'];
+  delete themeOverrides['grid-line'];
   return {
     version: 2,
     themeId: o.themeId,
-    themeOverrides: sanitizeTokens(o.themeOverrides),
+    themeOverrides,
     customThemes: sanitizeCustomThemes(o.customThemes),
     undoDepth: clampInt(o.undoDepth, 10, 1000, DEFAULT_UNDO_DEPTH),
     defaultCanvasWidth: clampInt(o.defaultCanvasWidth, 1, 8192, DEFAULT_CANVAS_SIZE),
     defaultCanvasHeight: clampInt(o.defaultCanvasHeight, 1, 8192, DEFAULT_CANVAS_SIZE),
+    checkerSize: sanitizeCheckerSize(o.checkerSize),
+    gridSize: clampInt(o.gridSize, 0, 512, DEFAULT_GRID_SIZE),
+    gridColor: sanitizeGridColor(o.gridColor, sanitizeGridColor(legacyGridColor, DEFAULT_GRID_COLOR)),
   };
 }
 

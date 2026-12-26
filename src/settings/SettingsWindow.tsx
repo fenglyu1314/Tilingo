@@ -2,18 +2,19 @@ import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '../ipc/commands';
 import { emitSettingsReady, emitSettingsUpdate, type SettingsSyncPayload } from '../ipc/events';
-import { DEFAULT_SETTINGS, type AppSettings } from '../ipc/settings';
+import { CHECKER_SIZES, DEFAULT_SETTINGS, type AppSettings, type CheckerSize } from '../ipc/settings';
 import { ColorButton, parseHexColor, rgbaToHex } from '../ui/ColorPicker';
 import { BUILTIN_PRESETS, type ThemePreset } from '../theme/presets';
 import { findPreset } from '../theme/store';
 import { PRIMARY_TOKEN_META, type ThemeToken, type ThemeTokens } from '../theme/tokens';
 import type { RGBA } from '../types';
 
-type SettingsCategory = 'general' | 'theme' | 'canvas';
+type SettingsCategory = 'general' | 'theme' | 'grid' | 'canvas';
 
 const CATEGORIES: { id: SettingsCategory; label: string }[] = [
   { id: 'general', label: '通用' },
   { id: 'theme', label: '主题' },
+  { id: 'grid', label: '网格' },
   { id: 'canvas', label: '画布' },
 ];
 
@@ -180,6 +181,38 @@ export function SettingsWindow() {
               </div>
             </>
           )}
+          {category === 'grid' && (
+            <>
+              <div className="settings-field">
+                <div className="settings-label">
+                  <span>网格线颜色</span>
+                  <span className="hint">独立于主题预设，切换主题不会改变</span>
+                </div>
+                <div className="modal-color-controls">
+                  <ColorButton
+                    value={cssColorToRgba(settings.gridColor) ?? [0, 0, 0, 255]}
+                    onChange={(c) => update({ gridColor: rgbaToHex(c) })}
+                    title="网格线颜色"
+                  />
+                  <span className="mono">{settings.gridColor}</span>
+                </div>
+              </div>
+              <div className="settings-field">
+                <div className="settings-label">
+                  <span>网格尺寸</span>
+                  <span className="hint">画布与 Tile 的网格辅助线间距（0 关闭，0–512）</span>
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  max={512}
+                  value={settings.gridSize}
+                  onChange={(e) => update({ gridSize: clampInt(Number(e.target.value) || 0, 0, 512) })}
+                />
+                <span className="hint">px</span>
+              </div>
+            </>
+          )}
           {category === 'canvas' && (
             <>
               <div className="settings-field">
@@ -209,6 +242,20 @@ export function SettingsWindow() {
                   onChange={(e) => update({ defaultCanvasHeight: clampInt(Number(e.target.value) || 512, 1, 8192) })}
                 />
                 <span className="hint">px</span>
+              </div>
+              <div className="settings-field">
+                <div className="settings-label">
+                  <span>棋盘格背景尺寸</span>
+                  <span className="hint">透明底与视口棋盘格的单格边长</span>
+                </div>
+                <select
+                  value={settings.checkerSize}
+                  onChange={(e) => update({ checkerSize: Number(e.target.value) as CheckerSize })}
+                >
+                  {CHECKER_SIZES.map((size) => (
+                    <option key={size} value={size}>{size} × {size} px</option>
+                  ))}
+                </select>
               </div>
             </>
           )}

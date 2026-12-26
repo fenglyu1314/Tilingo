@@ -33,8 +33,8 @@ import {
   type PanelWindowPlacement,
   type PersistedLayout,
 } from './ipc/panels';
-import { DEFAULT_CANVAS_SIZE, DEFAULT_UNDO_DEPTH, loadSettings, saveSettings, type AppSettings } from './ipc/settings';
-import { applyTheme, emitThemeChanged, resolveFromSettings } from './theme/store';
+import { DEFAULT_CANVAS_SIZE, DEFAULT_CHECKER_SIZE, DEFAULT_GRID_COLOR, DEFAULT_GRID_SIZE, DEFAULT_UNDO_DEPTH, loadSettings, saveSettings, type AppSettings } from './ipc/settings';
+import { applyCheckerSize, applyGridSize, applyTheme, emitCheckerChanged, emitGridSizeChanged, emitThemeChanged, resolveFromSettings } from './theme/store';
 import type { ThemePreset } from './theme/presets';
 import type { ThemeTokens } from './theme/tokens';
 import {
@@ -126,6 +126,9 @@ export default function App() {
   const [undoDepth, setUndoDepth] = useState(DEFAULT_UNDO_DEPTH);
   const [defaultCanvasWidth, setDefaultCanvasWidth] = useState(DEFAULT_CANVAS_SIZE);
   const [defaultCanvasHeight, setDefaultCanvasHeight] = useState(DEFAULT_CANVAS_SIZE);
+  const [checkerSize, setCheckerSize] = useState(DEFAULT_CHECKER_SIZE);
+  const [gridSize, setGridSize] = useState(DEFAULT_GRID_SIZE);
+  const [gridColor, setGridColor] = useState(DEFAULT_GRID_COLOR);
   const [activeLayerId, setActiveLayerId] = useState<Id | null>(null);
   const [activeTileId, setActiveTileId] = useState<Id | null>(null);
   const [activeTileLayerId, setActiveTileLayerId] = useState<Id | null>(null);
@@ -148,7 +151,6 @@ export default function App() {
   const [newCanvasName, setNewCanvasName] = useState('未命名画布');
   const [newCanvasWidth, setNewCanvasWidth] = useState('512');
   const [newCanvasHeight, setNewCanvasHeight] = useState('512');
-  const [newCanvasGrid, setNewCanvasGrid] = useState('32');
   const [newCanvasBg, setNewCanvasBg] = useState<RGBA>([255, 255, 255, 255]);
   const [newTileName, setNewTileName] = useState('新瓦片');
   const [newTileWidth, setNewTileWidth] = useState('32');
@@ -249,17 +251,12 @@ export default function App() {
   function handleCreateCanvas() {
     const w = Number(newCanvasWidth);
     const h = Number(newCanvasHeight);
-    const g = Number(newCanvasGrid);
     if (!Number.isInteger(w) || w < 1 || w > 8192 || !Number.isInteger(h) || h < 1 || h > 8192) {
       setDialogError('宽高需为 1–8192 的整数像素');
       return;
     }
-    if (!Number.isInteger(g) || g < 0 || g > 512) {
-      setDialogError('网格辅助线需为 0–512 的整数像素（0 表示关闭）');
-      return;
-    }
-    const created = createEmptyDocument(newCanvasName.trim() || '未命名画布', w, h, g, newCanvasBg);
-    created.showGrid = g > 0;
+    // gridSize 由首选项「网格」页全局控制，文档字段仅保留以兼容已存文件
+    const created = createEmptyDocument(newCanvasName.trim() || '未命名画布', w, h, gridSize, newCanvasBg);
     setDocuments((prev) => [...prev, created]);
     setActiveDocId(created.id);
     setActiveLayerId(created.layers[created.layers.length - 1]?.id ?? null);
@@ -1202,8 +1199,8 @@ export default function App() {
   });
 
   // ---- 应用设置（D-027 / D-028 / D-029）----
-  const settingsRef = useRef<AppSettings>({ version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight });
-  settingsRef.current = { version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight };
+  const settingsRef = useRef<AppSettings>({ version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor });
+  settingsRef.current = { version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor };
 
   /** 应用一份完整设置：写入状态、应用主题、调整撤销上限、预填新建画布默认值 */
   const applySettings = useCallback((s: AppSettings) => {
@@ -1211,12 +1208,17 @@ export default function App() {
     setThemeOverrides(s.themeOverrides);
     setCustomThemes(s.customThemes);
     applyTheme(resolveFromSettings(s));
+    applyCheckerSize(s.checkerSize);
     setUndoDepth(s.undoDepth);
     historyRef.current.setLimit(s.undoDepth);
     setDefaultCanvasWidth(s.defaultCanvasWidth);
     setDefaultCanvasHeight(s.defaultCanvasHeight);
     setNewCanvasWidth(String(s.defaultCanvasWidth));
     setNewCanvasHeight(String(s.defaultCanvasHeight));
+    setCheckerSize(s.checkerSize);
+    applyGridSize(s.gridSize);
+    setGridSize(s.gridSize);
+    setGridColor(s.gridColor);
   }, []);
 
   // 设置变化时持久化到 settings.json，同步给首选项窗口，并广播主题到全部窗口
@@ -1226,7 +1228,9 @@ export default function App() {
     void saveSettings(settings).catch((err) => setStatus(`保存设置失败：${String(err)}`));
     void emitSettingsSync(settings);
     void emitThemeChanged(resolveFromSettings(settings));
-  }, [themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight]);
+    void emitCheckerChanged(settings.checkerSize);
+    void emitGridSizeChanged(settings.gridSize);
+  }, [themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor]);
 
   // 启动时从 settings.json 加载设置
   useEffect(() => {
@@ -1404,6 +1408,8 @@ export default function App() {
               tempSelect={tempSelect}
               canPaint={canPaint}
               transform={transform}
+              checkerSize={checkerSize}
+              gridSize={gridSize}
               viewCommand={viewCommand}
               onSelectLayer={setActiveLayerId}
               onSelectTile={selectTile}
@@ -1428,7 +1434,7 @@ export default function App() {
           ) : (
             <div className="empty-workspace">
               <div className="empty-workspace-title">Tilingo</div>
-              <p>尚未打开画布。新建画布以设置像素尺寸与网格辅助线。</p>
+              <p>尚未打开画布。新建画布以设置像素尺寸，网格辅助线在首选项中设置。</p>
               <button type="button" className="primary" onClick={() => { setDialogError(''); setDialog('new-canvas'); }}>新建画布</button>
             </div>
           )}
@@ -1533,7 +1539,6 @@ export default function App() {
             { label: '名称', value: newCanvasName, onChange: setNewCanvasName },
             { label: '宽度', value: newCanvasWidth, onChange: setNewCanvasWidth, unit: 'px' },
             { label: '高度', value: newCanvasHeight, onChange: setNewCanvasHeight, unit: 'px' },
-            { label: '网格辅助线', value: newCanvasGrid, onChange: setNewCanvasGrid, unit: 'px（0 关闭）' },
             { label: '背景颜色', kind: 'color', color: newCanvasBg, onColorChange: setNewCanvasBg },
           ]}
         />

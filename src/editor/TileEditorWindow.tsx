@@ -7,7 +7,7 @@ import type { BrushShape, EditorTool, Id, PixelLayer, RGBA, ViewTransform } from
 import { ColorButton } from '../ui/ColorPicker';
 import { Icon } from '../ui/icons';
 import { Ruler } from '../ui/Ruler';
-import { useTheme } from '../theme/store';
+import { useGridSize, useTheme } from '../theme/store';
 import { fitView, screenToWorld, zoomAt } from './view';
 
 interface EditableTile extends Omit<TileOpenPayload['tile'], 'layers'> {
@@ -28,6 +28,7 @@ export function TileEditorWindow() {
   const [renderTick, setRenderTick] = useState(0);
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
   const theme = useTheme();
+  const gridSize = useGridSize();
 
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -125,8 +126,8 @@ export function TileEditorWindow() {
     const h = tile.height * s;
     ctx.fillStyle = theme['checker-a'];
     ctx.fillRect(ox, oy, w, h);
-    if (tile.showGrid && tile.gridSize > 0) {
-      const step = tile.gridSize * s;
+    if (tile.showGrid && gridSize > 0) {
+      const step = gridSize * s;
       if (step >= 4) {
         ctx.strokeStyle = theme['grid-line'];
         ctx.lineWidth = 1;
@@ -161,7 +162,7 @@ export function TileEditorWindow() {
         ctx.strokeRect(x, y, s - 1, s - 1);
       }
     }
-  }, [tile, view, size, renderTick, hoverCell, brushShape, brushSize, tool, spaceHeld, theme]);
+  }, [tile, view, size, renderTick, hoverCell, brushShape, brushSize, tool, spaceHeld, theme, gridSize]);
 
   function localPoint(e: React.PointerEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
