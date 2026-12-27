@@ -5,6 +5,7 @@ import {
   ColorButton, dragHandlers, hsvToRgb, parseHexColor, rgbToHsv,
   rgbaToCss, rgbaToHex, sameRgba, SliderRow, type ColorTarget, type Hsv,
 } from './ColorPicker';
+import { ContextMenu, type ContextMenuItem } from './Dialogs';
 import { Icon } from './icons';
 
 /** 预设色板：每项为完整 RGBA（#RRGGBBAA，含透明度） */
@@ -30,6 +31,296 @@ function Thumb({ pixels, width, height, size = 32, smooth = false }: { pixels: U
   );
 }
 
+/**
+ * 图层行拖拽排序：拖到两行之间的缝隙插入，缝隙高亮、其余行让位、被拖行浮动跟随指针。
+ * onReorder 的 toIndex 为底层数组索引（0 = 最底层）。
+ * 不使用 HTML5 drag&drop：Tauri 在 Windows 上启用 dragDropEnabled 时会替换 WebView2 的拖拽处理器，禁用 draggable。
+ */
+const LAYER_DRAG_MS = 160;
+
+interface LayerDragSession {
+  id: Id;
+  source: HTMLElement;
+  container: HTMLElement;
+  rest: HTMLElement[];
+  ghost: HTMLElement | null;
+  line: HTMLElement | null;
+  slot: HTMLElement | null;
+  grabX: number;
+  grabY: number;
+  rowLeft: number;
+  downX: number;
+  downY: number;
+  paddingTop: number;
+  paddingBottom: string;
+  height: number;
+  gapPx: number;
+  space: number;
+  baseTops: number[];
+  total: number;
+  gap: number;
+  started: boolean;
+  ending: boolean;
+  ghostTimer: number | null;
+  settleTimer: number | null;
+}
+
+/** 缝隙中心（容器内容坐标）：gap = 0..rest.length，对应插入到第 gap 个剩余行之前 */
+const layerDragCenter = (d: LayerDragSession, gap: number): number => {
+  const m = d.rest.length;
+  if (m === 0) return d.paddingTop + d.space / 2;
+  return gap < m ? d.baseTops[gap] + d.space / 2 : d.baseTops[m - 1] + d.height + d.space / 2;
+};
+
+/** 松手后被拖行应落入的槽位顶部（容器内容坐标） */
+const layerDragSlotTop = (d: LayerDragSession, gap: number): number => {
+  const m = d.rest.length;
+  if (m === 0) return d.paddingTop;
+  return gap < m ? d.baseTops[gap] : d.baseTops[m - 1] + d.height + d.gapPx;
+};
+
+const applyLayerGap = (d: LayerDragSession, gap: number) => {
+  d.gap = gap;
+  d.rest.forEach((row, j) => { row.style.transform = j >= gap ? `translateY(${d.space}px)` : 'translateY(0px)'; });
+  if (d.line) d.line.style.top = `${layerDragSlotTop(d, gap) - d.gapPx / 2 - 1}px`;
+  if (d.slot) d.slot.style.top = `${layerDragSlotTop(d, gap)}px`;
+};
+
+const gapFromPointer = (d: LayerDragSession, clientY: number): number => {
+  const cRect = d.container.getBoundingClientRect();
+  const y = clientY - cRect.top + d.container.scrollTop;
+  let best = 0;
+  let dist = Infinity;
+  for (let gap = 0; gap <= d.rest.length; gap++) {
+    const delta = Math.abs(y - layerDragCenter(d, gap));
+    if (delta < dist) { dist = delta; best = gap; }
+  }
+  return best;
+};
+
+const moveLayerGhost = (d: LayerDragSession, x: number, y: number) => {
+  if (d.ghost) d.ghost.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+};
+
+const cancelLayerTimers = (d: LayerDragSession) => {
+  if (d.ghostTimer !== null) window.clearTimeout(d.ghostTimer);
+  if (d.settleTimer !== null) window.clearTimeout(d.settleTimer);
+  d.ghostTimer = null;
+  d.settleTimer = null;
+};
+
+/** 还原让位动画留下的 inline 样式；ghost 由落位动画结束后单独移除 */
+const clearLayerLayout = (d: LayerDragSession) => {
+  const s = d.source.style;
+  s.position = ''; s.visibility = ''; s.height = ''; s.padding = ''; s.border = ''; s.overflow = '';
+  for (const row of d.rest) { row.style.transform = ''; row.style.transition = ''; }
+  d.container.style.position = '';
+  d.container.style.paddingBottom = d.paddingBottom;
+  d.line?.remove();
+  d.slot?.remove();
+  d.line = null;
+  d.slot = null;
+};
+
+const abortLayerDrag = (d: LayerDragSession) => {
+  cancelLayerTimers(d);
+  clearLayerLayout(d);
+  d.ghost?.remove();
+  d.ghost = null;
+};
+
+/** 进入拖拽：抬起被拖行、塌陷原位（FLIP）、显示插入缝隙 */
+const startLayerDrag = (d: LayerDragSession, e: PointerEvent): boolean => {
+  const rows = Array.from(d.container.querySelectorAll<HTMLElement>('.layer-row'));
+  const from = rows.indexOf(d.source);
+  if (from < 0) return false;
+  const rects = rows.map((r) => r.getBoundingClientRect());
+  const h = rects[from].height;
+  const g = rows.length > 1 ? Math.max(0, rects[1].top - rects[0].bottom) : 0;
+  d.height = h; d.gapPx = g; d.space = h + g; d.total = rows.length;
+  d.rest = rows.filter((_, i) => i !== from);
+  d.rowLeft = rects[from].left;
+
+  // 浮动副本：克隆行节点，并复制缩略图 canvas 位图（cloneNode 不带绘制内容）
+  const ghost = d.source.cloneNode(true) as HTMLElement;
+  ghost.classList.remove('selected');
+  ghost.classList.add('layer-drag-ghost');
+  const canvases = Array.from(d.source.querySelectorAll('canvas'));
+  Array.from(ghost.querySelectorAll('canvas')).forEach((cv, i) => {
+    const src = canvases[i];
+    const ctx = cv.getContext('2d');
+    if (src && ctx) { cv.width = src.width; cv.height = src.height; ctx.drawImage(src, 0, 0); }
+  });
+  ghost.style.width = `${rects[from].width}px`;
+  ghost.style.height = `${h}px`;
+  document.body.appendChild(ghost);
+  d.ghost = ghost;
+  moveLayerGhost(d, e.clientX - d.grabX, e.clientY - d.grabY);
+
+  const cs = getComputedStyle(d.container);
+  d.paddingTop = parseFloat(cs.paddingTop) || 0;
+  d.paddingBottom = d.container.style.paddingBottom;
+  const bottom = parseFloat(cs.paddingBottom) || 0;
+  const s = d.source.style;
+  s.position = 'absolute'; s.visibility = 'hidden'; s.height = '0px';
+  s.padding = '0'; s.border = '0'; s.overflow = 'hidden';
+  d.container.style.position = 'relative';
+  d.container.style.paddingBottom = `${bottom + d.space}px`;
+
+  // 塌陷后测量基准位置，先让下方行补偿回原位，再过渡到让位后的位置
+  const cRect = d.container.getBoundingClientRect();
+  d.baseTops = d.rest.map((r) => r.getBoundingClientRect().top - cRect.top + d.container.scrollTop);
+  d.rest.forEach((row) => {
+    row.style.transition = 'none';
+    row.style.transform = rows.indexOf(row) > from ? `translateY(${d.space}px)` : 'translateY(0px)';
+  });
+  void d.container.offsetHeight;
+  d.rest.forEach((row) => { row.style.transition = `transform ${LAYER_DRAG_MS}ms ease`; });
+  d.slot = document.createElement('div');
+  d.slot.className = 'layer-drop-slot';
+  d.slot.style.height = `${h}px`;
+  d.slot.style.transition = 'none';
+  d.container.appendChild(d.slot);
+  d.line = document.createElement('div');
+  d.line.className = 'layer-drop-gap';
+  d.line.style.transition = 'none';
+  d.container.appendChild(d.line);
+  applyLayerGap(d, gapFromPointer(d, e.clientY));
+  void d.container.offsetHeight;
+  window.setTimeout(() => {
+    if (d.slot) d.slot.style.transition = '';
+    if (d.line) d.line.style.transition = '';
+  }, 20);
+  return true;
+};
+
+const layerDragMove = (e: PointerEvent, d: LayerDragSession | null) => {
+  if (!d || d.ending) return;
+  if (!d.started) {
+    if (Math.hypot(e.clientX - d.downX, e.clientY - d.downY) <= 4) return;
+    if (!startLayerDrag(d, e)) return;
+    d.started = true;
+    return;
+  }
+  moveLayerGhost(d, e.clientX - d.grabX, e.clientY - d.grabY);
+  const gap = gapFromPointer(d, e.clientY);
+  if (gap !== d.gap) applyLayerGap(d, gap);
+};
+
+/** 松手：副本滑入槽位，提交排序；等列表顺序落地后清掉让位样式 */
+const finishLayerDrag = (d: LayerDragSession, onReorder: (id: Id, toIndex: number) => void) => {
+  d.ending = true;
+  const gap = d.gap;
+  const cRect = d.container.getBoundingClientRect();
+  const y = cRect.top - d.container.scrollTop + layerDragSlotTop(d, gap);
+  if (d.ghost) {
+    d.ghost.style.transition = `transform ${LAYER_DRAG_MS}ms ease, opacity ${LAYER_DRAG_MS}ms ease`;
+    moveLayerGhost(d, d.rowLeft, y);
+  }
+  onReorder(d.id, d.total - 1 - gap);
+  let tries = 40;
+  const settle = () => {
+    if (d.line === null) return;
+    const rows = Array.from(d.container.querySelectorAll<HTMLElement>('.layer-row'));
+    if (rows[gap] === d.source || tries-- <= 0) { clearLayerLayout(d); return; }
+    d.settleTimer = window.setTimeout(settle, 16);
+  };
+  settle();
+  d.ghostTimer = window.setTimeout(() => { d.ghost?.remove(); d.ghost = null; }, LAYER_DRAG_MS + 20);
+};
+
+export function useLayerDrag(onReorder: (id: Id, toIndex: number) => void, onSelect: (id: Id) => void) {
+  const dragging = useRef<LayerDragSession | null>(null);
+  const callbacks = useRef({ onReorder, onSelect });
+  callbacks.current = { onReorder, onSelect };
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => layerDragMove(e, dragging.current);
+    const onUp = () => {
+      const d = dragging.current;
+      dragging.current = null;
+      if (d?.started) finishLayerDrag(d, callbacks.current.onReorder);
+    };
+    const onCancel = () => {
+      const d = dragging.current;
+      dragging.current = null;
+      if (d?.started) abortLayerDrag(d);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      const d = dragging.current;
+      if (d?.started) abortLayerDrag(d);
+    };
+  }, []);
+
+  const rowDrag = (id: Id) => ({
+    'data-layer-id': id,
+    onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+      const active = dragging.current;
+      if (active?.started) abortLayerDrag(active);
+      const el = e.currentTarget;
+      const container = el.parentElement;
+      if (!container) return;
+      const rect = el.getBoundingClientRect();
+      callbacks.current.onSelect(id);
+      dragging.current = {
+        id, source: el, container, rest: [], ghost: null, line: null, slot: null,
+        grabX: e.clientX - rect.left, grabY: e.clientY - rect.top,
+        rowLeft: rect.left, downX: e.clientX, downY: e.clientY,
+        paddingTop: 0, paddingBottom: '', height: 0, gapPx: 0, space: 0,
+        baseTops: [], total: 0, gap: -1, started: false, ending: false,
+        ghostTimer: null, settleTimer: null,
+      };
+    },
+  });
+  return { rowDrag };
+}
+
+export interface LayerFooterProps {
+  disabled?: boolean;
+  canDelete: boolean;
+  onDelete: () => void;
+  onAddPixelLayer: () => void;
+  onAddTileLayer: () => void;
+  onAddReferenceLayer: () => void;
+  onImportReference: () => void;
+}
+
+/** 图层面板底部：单个「添加图层」下拉 + 删除当前选中图层 */
+export function LayerFooter(props: LayerFooterProps) {
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const items: ContextMenuItem[] = [
+    { label: '像素图层', action: props.onAddPixelLayer },
+    { label: 'Tile 图层', action: props.onAddTileLayer },
+    { label: '参考图图层…', action: props.onAddReferenceLayer },
+    { label: 'divider', divider: true },
+    { label: '导入参考图…', action: props.onImportReference },
+  ];
+  return (
+    <>
+      <div className="panel-footer two-actions">
+        <button
+          type="button" disabled={props.disabled} title="添加图层：选择图层类型"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMenu({ x: Math.max(4, Math.min(r.left, window.innerWidth - 190)), y: Math.max(4, r.top - 136) });
+          }}
+        ><Icon name="plus" size={12} /> 添加图层 ▾</button>
+        <button type="button" disabled={!props.canDelete} title="删除当前选中图层" onClick={props.onDelete}>
+          <Icon name="trash" size={12} /> 删除
+        </button>
+      </div>
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={items} onClose={() => setMenu(null)} />}
+    </>
+  );
+}
+
 export interface LayerPanelProps {
   layers: CanvasLayer[];
   activeLayerId: Id | null;
@@ -38,14 +329,15 @@ export interface LayerPanelProps {
   onAddTileLayer: () => void;
   onAddReferenceLayer: () => void;
   onImportReference: () => void;
-  onDeleteLayer: (id: Id) => void;
+  onDeleteLayer: () => void;
   onToggleLayer: (id: Id) => void;
-  onMoveLayer: (id: Id, delta: number) => void;
+  onReorderLayer: (id: Id, toIndex: number) => void;
   onOpacity: (id: Id, opacity: number) => void;
 }
 
 export function LayerPanel(props: LayerPanelProps) {
   const active = props.layers.find((l) => l.id === props.activeLayerId) ?? props.layers[props.layers.length - 1];
+  const { rowDrag } = useLayerDrag(props.onReorderLayer, props.onSelectLayer);
   return (
     <div className="layer-panel-body">
       <div className="layer-controls">
@@ -66,7 +358,8 @@ export function LayerPanel(props: LayerPanelProps) {
           <div
             key={layer.id}
             className={`layer-row ${layer.id === props.activeLayerId ? 'selected' : ''}`}
-            onClick={() => props.onSelectLayer(layer.id)}
+            title="拖动可调整图层顺序"
+            {...rowDrag(layer.id)}
           >
             <button
               type="button" className="icon-btn" title={layer.visible ? '隐藏图层' : '显示图层'}
@@ -76,20 +369,18 @@ export function LayerPanel(props: LayerPanelProps) {
               ? <Thumb pixels={layer.rgba} width={layer.width} height={layer.height} size={24} smooth={layer.role === 'reference'} />
               : <div className="tile-layer-icon">▦</div>}
             <span className="layer-title">{layer.name}{layer.type === 'tile' ? ` (${layer.tiles.length})` : layer.role === 'reference' ? ` (${layer.resolutionScale}×)` : ''}</span>
-            <span className="layer-row-actions">
-              <button type="button" className="icon-btn" title="上移" onClick={(e) => { e.stopPropagation(); props.onMoveLayer(layer.id, 1); }}><Icon name="up" size={12} /></button>
-              <button type="button" className="icon-btn" title="下移" onClick={(e) => { e.stopPropagation(); props.onMoveLayer(layer.id, -1); }}><Icon name="down" size={12} /></button>
-              <button type="button" className="icon-btn" title="删除" disabled={props.layers.length <= 1} onClick={(e) => { e.stopPropagation(); props.onDeleteLayer(layer.id); }}><Icon name="trash" size={12} /></button>
-            </span>
           </div>
         ))}
       </div>
-      <div className="panel-footer two-actions">
-        <button type="button" onClick={props.onAddPixelLayer} title="新增普通像素图层"><Icon name="plus" size={12} /> 像素</button>
-        <button type="button" onClick={props.onAddTileLayer} title="新增 Tile 图层"><Icon name="plus" size={12} /> Tile</button>
-        <button type="button" onClick={props.onAddReferenceLayer} title="新增高分辨率参考图图层"><Icon name="plus" size={12} /> 参考图</button>
-        <button type="button" onClick={props.onImportReference} title="导入外部图片到参考图图层">导入</button>
-      </div>
+      <LayerFooter
+        disabled={!props.layers.length}
+        canDelete={!!active && props.layers.length > 1}
+        onDelete={props.onDeleteLayer}
+        onAddPixelLayer={props.onAddPixelLayer}
+        onAddTileLayer={props.onAddTileLayer}
+        onAddReferenceLayer={props.onAddReferenceLayer}
+        onImportReference={props.onImportReference}
+      />
     </div>
   );
 }

@@ -14,7 +14,7 @@ import {
 } from '../ipc/panels';
 import type { RGBA } from '../types';
 import { Icon } from '../ui/icons';
-import { ColorPanel, PalettePanel } from '../ui/Panels';
+import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag } from '../ui/Panels';
 
 function Thumb({ rgba, width, height, smooth = false }: { rgba: string; width: number; height: number; smooth?: boolean }) {
   return (
@@ -46,6 +46,10 @@ export function PanelWindow() {
   }, [panel]);
 
   const send = (action: PanelAction) => void emitPanelAction(action);
+  const { rowDrag } = useLayerDrag(
+    (id, toIndex) => send({ panel: 'layers', action: 'reorder-layer', id, toIndex }),
+    (id) => send({ panel: 'layers', action: 'select-layer', id }),
+  );
   const setFg = (color: RGBA) => send({ panel: 'palette', action: 'set-foreground', color });
   const setBg = (color: RGBA) => send({ panel: 'palette', action: 'set-background', color });
 
@@ -109,7 +113,12 @@ export function PanelWindow() {
             </div>
             <div className="layer-rows">
               {[...(state?.layers ?? [])].reverse().map((l) => (
-                <div key={l.id} className={`layer-row ${l.active ? 'selected' : ''}`} onClick={() => send({ panel: 'layers', action: 'select-layer', id: l.id })}>
+                <div
+                  key={l.id}
+                  className={`layer-row ${l.active ? 'selected' : ''}`}
+                  title="拖动可调整图层顺序"
+                  {...rowDrag(l.id)}
+                >
                   <button type="button" className="icon-btn" title={l.visible ? '隐藏' : '显示'} onClick={(e) => { e.stopPropagation(); send({ panel: 'layers', action: 'toggle-layer', id: l.id }); }}>
                     <Icon name={l.visible ? 'eye' : 'eyeOff'} size={14} />
                   </button>
@@ -117,20 +126,21 @@ export function PanelWindow() {
                     ? <Thumb rgba={l.rgbaBase64} width={l.width} height={l.height} smooth={l.role === 'reference'} />
                     : <div className="tile-layer-icon">▦</div>}
                   <span className="layer-title">{l.name}{l.type === 'tile' ? ` (${l.tileCount ?? 0})` : l.role === 'reference' ? ` (${l.resolutionScale ?? 1}×)` : ''}</span>
-                  <span className="layer-row-actions">
-                    <button type="button" className="icon-btn" title="上移" onClick={(e) => { e.stopPropagation(); send({ panel: 'layers', action: 'move-layer', id: l.id, delta: 1 }); }}><Icon name="up" size={12} /></button>
-                    <button type="button" className="icon-btn" title="下移" onClick={(e) => { e.stopPropagation(); send({ panel: 'layers', action: 'move-layer', id: l.id, delta: -1 }); }}><Icon name="down" size={12} /></button>
-                    <button type="button" className="icon-btn" title="删除" onClick={(e) => { e.stopPropagation(); send({ panel: 'layers', action: 'delete-layer', id: l.id }); }}><Icon name="trash" size={12} /></button>
-                  </span>
                 </div>
               ))}
             </div>
-            <div className="panel-footer two-actions">
-              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-pixel-layer' })}><Icon name="plus" size={12} /> 像素</button>
-              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-tile-layer' })}><Icon name="plus" size={12} /> Tile</button>
-              <button type="button" onClick={() => send({ panel: 'layers', action: 'add-reference-layer' })}><Icon name="plus" size={12} /> 参考图</button>
-              <button type="button" onClick={() => send({ panel: 'layers', action: 'import-reference' })}>导入</button>
-            </div>
+            <LayerFooter
+              disabled={!!state?.disabled || !state?.layers.length}
+              canDelete={(state?.layers.length ?? 0) > 1 && !!state?.layers.find((l) => l.active)}
+              onDelete={() => {
+                const active = state?.layers.find((l) => l.active);
+                if (active) send({ panel: 'layers', action: 'delete-layer', id: active.id });
+              }}
+              onAddPixelLayer={() => send({ panel: 'layers', action: 'add-pixel-layer' })}
+              onAddTileLayer={() => send({ panel: 'layers', action: 'add-tile-layer' })}
+              onAddReferenceLayer={() => send({ panel: 'layers', action: 'add-reference-layer' })}
+              onImportReference={() => send({ panel: 'layers', action: 'import-reference' })}
+            />
           </>
         )}
         {panel === 'tiles' && (

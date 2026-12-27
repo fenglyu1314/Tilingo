@@ -428,13 +428,18 @@ export default function App() {
   const handleAddTileLayer = () => handleLayerChange((d) => d.layers.push(createTileLayer(`Tile 图层 ${d.layers.filter((l) => l.type === 'tile').length + 1}`)));
   const handleDeleteLayer = (id: Id) => handleLayerChange((d) => { if (d.layers.length > 1) d.layers = d.layers.filter((l) => l.id !== id); });
   const handleToggleLayer = (id: Id) => handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.visible = !l.visible; });
-  const handleMoveLayer = (id: Id, delta: number) => handleLayerChange((d) => {
-    const index = d.layers.findIndex((l) => l.id === id);
-    const target = index + delta;
-    if (index < 0 || target < 0 || target >= d.layers.length) return;
-    const [layer] = d.layers.splice(index, 1);
-    d.layers.splice(target, 0, layer);
-  });
+  /** 拖拽排序：把图层移到目标索引（0 = 最底层），并保持被拖图层为选中图层 */
+  const handleReorderLayer = (id: Id, toIndex: number) => {
+    if (!doc) return;
+    const from = doc.layers.findIndex((l) => l.id === id);
+    const target = Math.max(0, Math.min(doc.layers.length - 1, toIndex));
+    if (from < 0 || from === target) return;
+    handleLayerChange((d) => {
+      const [layer] = d.layers.splice(from, 1);
+      d.layers.splice(target, 0, layer);
+    });
+    setActiveLayerId(id);
+  };
   const handleOpacity = (id: Id, opacity: number) => handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.opacity = opacity; });
 
   function handleAddReferenceLayer() {
@@ -1278,7 +1283,7 @@ export default function App() {
           case 'import-reference': fileInputRef.current?.click(); break;
           case 'delete-layer': handleDeleteLayer(a.id); break;
           case 'toggle-layer': handleToggleLayer(a.id); break;
-          case 'move-layer': handleMoveLayer(a.id, a.delta); break;
+          case 'reorder-layer': handleReorderLayer(a.id, a.toIndex); break;
           case 'opacity': handleOpacity(a.id, a.opacity); break;
           case 'select-layer': setActiveLayerId(a.id); break;
         }
@@ -1591,9 +1596,9 @@ export default function App() {
                 onAddTileLayer={handleAddTileLayer}
                 onAddReferenceLayer={() => { setDialogError(''); setDialog('new-reference'); }}
                 onImportReference={() => fileInputRef.current?.click()}
-                onDeleteLayer={handleDeleteLayer}
+                onDeleteLayer={() => activeLayer && handleDeleteLayer(activeLayer.id)}
                 onToggleLayer={handleToggleLayer}
-                onMoveLayer={handleMoveLayer}
+                onReorderLayer={handleReorderLayer}
                 onOpacity={handleOpacity}
               />
             </DockPanel>

@@ -64,7 +64,7 @@ export interface PanelDragPayload {
 export type PanelAction =
   | { panel: 'layers'; action: 'add-pixel-layer' | 'add-tile-layer' | 'add-reference-layer' | 'import-reference' }
   | { panel: 'layers'; action: 'delete-layer' | 'toggle-layer'; id: Id }
-  | { panel: 'layers'; action: 'move-layer'; id: Id; delta: number }
+  | { panel: 'layers'; action: 'reorder-layer'; id: Id; toIndex: number }
   | { panel: 'layers'; action: 'opacity'; id: Id; opacity: number }
   | { panel: 'layers'; action: 'select-layer'; id: Id }
   | { panel: 'tiles'; action: 'select-tile'; id: Id }

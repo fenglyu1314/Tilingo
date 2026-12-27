@@ -258,17 +258,17 @@ select:disabled { opacity: 0.6; }
 .mini-field select { padding: 1px 3px; height: 20px; }
 .opacity-field { flex: 1; }
 .opacity-field input[type='range'] { flex: 1; height: 12px; min-width: 40px; }
-.layer-rows { max-height: 132px; overflow: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+.layer-rows { max-height: 132px; overflow: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; user-select: none; }
 .layer-row {
   display: flex; align-items: center; gap: 5px; padding: 3px 4px;
-  border: 1px solid transparent; border-radius: 2px; cursor: pointer;
+  border: 1px solid transparent; border-radius: 2px; cursor: grab; touch-action: none;
 }
+.layer-row:active { cursor: grabbing; }
 .layer-row:hover { background: var(--hover-soft); }
 .layer-row.selected { background: var(--surface-active); border-color: var(--accent); }
 .thumb-canvas { image-rendering: pixelated; border: 1px solid var(--border-strong); background: var(--bg-titlebar); flex-shrink: 0; }
 .thumb-canvas.thumb-smooth { image-rendering: auto; }
 .layer-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
-.layer-row-actions { display: flex; gap: 1px; }
 .panel-footer { padding: 4px 8px; border-top: 1px solid var(--border); }
 .panel-footer button { width: 100%; padding: 3px 6px; display: flex; align-items: center; justify-content: center; gap: 4px; }
 
@@ -479,6 +479,26 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .context-menu button:hover:not(:disabled) { background: var(--hover); }
 
 /* 图层与 Tile 集补充 */
+.layer-drag-ghost {
+  position: fixed; left: 0; top: 0; z-index: 300; pointer-events: none;
+  background: var(--surface-active); border-color: var(--accent); opacity: 0.82;
+  box-shadow: 0 8px 22px rgba(0,0,0,0.5); will-change: transform;
+}
+.layer-drop-slot {
+  position: absolute; left: 4px; right: 4px; z-index: 1; pointer-events: none;
+  border: 1px dashed var(--accent); border-radius: 2px; background: var(--accent-bg);
+  transition: top 160ms ease;
+}
+.layer-drop-gap {
+  position: absolute; left: 4px; right: 4px; height: 2px; z-index: 2; pointer-events: none;
+  background: var(--accent); border-radius: 2px; box-shadow: 0 0 8px var(--accent);
+  transition: top 160ms ease;
+}
+.layer-drop-gap::before, .layer-drop-gap::after {
+  content: ''; position: absolute; top: -2px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+}
+.layer-drop-gap::before { left: -2px; }
+.layer-drop-gap::after { right: -2px; }
 .tile-layer-icon { width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; background: var(--checker-a); border: 1px solid var(--border-strong); color: var(--accent); font-size: 14px; }
 .tile-slot-size { font-size: 9px; color: var(--text-faint); }
 .panel-footer.two-actions { display: flex; gap: 4px; }
