@@ -1,4 +1,4 @@
-import type { BrushShape, EditorTool, SelectionMode, TransformSampling } from '../types';
+import type { BrushShape, EditorTool, SelectionMode } from '../types';
 import { Icon, type IconName } from './icons';
 import { useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 
@@ -16,7 +16,6 @@ export interface ToolOptionsBarProps {
   canPaint: boolean;
   brushSize: number;
   brushShape: BrushShape;
-  transformSampling: TransformSampling;
   selectionMode: SelectionMode;
   hasSelection: boolean;
   bucketTolerance: number;
@@ -25,7 +24,6 @@ export interface ToolOptionsBarProps {
   onDeselect: () => void;
   onBucketToleranceChange: (value: number) => void;
   onBucketContiguousChange: (value: boolean) => void;
-  onTransformSamplingChange: (sampling: TransformSampling) => void;
   onTransformCommit: () => void;
   onTransformCancel: () => void;
   onBrushSizeChange: (size: number) => void;
@@ -58,13 +56,6 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
       <span className="option-sep" />
       {props.tool === 'transform' ? (
         <>
-          <label className="option-field">
-            <span>采样</span>
-            <select value={props.transformSampling} disabled={props.disabled} onChange={(e) => props.onTransformSamplingChange(e.target.value as TransformSampling)} title="栅格化采样方式">
-              <option value="smooth">平滑</option>
-              <option value="nearest">最近邻</option>
-            </select>
-          </label>
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCommit} title={`提交并栅格化 (${k('transform.commit')})`}>提交 {k('transform.commit')}</button>
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCancel} title={`取消 (${k('transform.cancel')})`}>取消 {k('transform.cancel')}</button>
         </>

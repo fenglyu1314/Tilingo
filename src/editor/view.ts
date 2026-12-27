@@ -1,5 +1,5 @@
-import { brushMask, inSelection } from '../model/document';
-import type { BrushShape, SelectionRect, ViewTransform } from '../types';
+import { brushMask } from '../model/document';
+import type { BrushShape, SelectionMask, SelectionRect, ViewTransform } from '../types';
 
 export interface BrushOutlineEdge { x1: number; y1: number; x2: number; y2: number }
 
@@ -58,59 +58,67 @@ export function brushOutlineEdges(
   return edges;
 }
 
+/** 矩形轮廓（框选拖拽预览的快速路径），世界像素坐标 SVG path */
+export function rectOutlinePath(r: SelectionRect): string {
+  return `M${r.x} ${r.y}H${r.x + r.width}V${r.y + r.height}H${r.x}Z`;
+}
+
 /**
- * 选区并集轮廓：按矩形边界坐标压缩成网格，标记选中格子后只取外露边，
- * 再把有向边串成闭合环，返回世界像素坐标的 SVG path。
- * 重叠 / 相接矩形的内部边消失，孔洞边界仍保留。
+ * 位图选区轮廓：每个选中像素只给出外露的有向边（顺时针），再把边串成闭合环，
+ * 同方向的连续边合并为一段，返回世界像素坐标的 SVG path；孔洞边界保留，旋转 / 斜切后的锯齿边缘逐像素描出。
  */
-export function selectionOutlinePath(rects: SelectionRect[]): string {
-  if (!rects.length) return '';
-  const xs = [...new Set(rects.flatMap((r) => [r.x, r.x + r.width]))].sort((a, b) => a - b);
-  const ys = [...new Set(rects.flatMap((r) => [r.y, r.y + r.height]))].sort((a, b) => a - b);
-  const nx = xs.length - 1;
-  const ny = ys.length - 1;
-  const filled = new Uint8Array(nx * ny);
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      if (inSelection(rects, (xs[i] + xs[i + 1]) / 2, (ys[j] + ys[j + 1]) / 2)) filled[j * nx + i] = 1;
+export function selectionOutlinePath(sel: SelectionMask | null): string {
+  if (!sel) return '';
+  const { width: w, height: h, data } = sel;
+  const vw = w + 1;
+  const filled = (i: number, j: number) => i >= 0 && j >= 0 && i < w && j < h && data[j * w + i] !== 0;
+  // 边：起点顶点、终点顶点（顶点索引 = vy * vw + vx）、方向（0 右 1 下 2 左 3 上）
+  const from: number[] = [];
+  const to: number[] = [];
+  const dir: number[] = [];
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      if (!data[j * w + i]) continue;
+      const tl = j * vw + i;
+      const tr = tl + 1;
+      const bl = tl + vw;
+      const br = bl + 1;
+      if (!filled(i, j - 1)) { from.push(tl); to.push(tr); dir.push(0); }
+      if (!filled(i + 1, j)) { from.push(tr); to.push(br); dir.push(1); }
+      if (!filled(i, j + 1)) { from.push(br); to.push(bl); dir.push(2); }
+      if (!filled(i - 1, j)) { from.push(bl); to.push(tl); dir.push(3); }
     }
   }
-  // 每个选中格子只给出外露的四条有向边（顺时针），内部相邻边不产生
-  const edges: [number, number, number, number][] = [];
-  for (let j = 0; j < ny; j++) {
-    for (let i = 0; i < nx; i++) {
-      const k = j * nx + i;
-      if (!filled[k]) continue;
-      if (j === 0 || !filled[k - nx]) edges.push([xs[i], ys[j], xs[i + 1], ys[j]]);
-      if (i === nx - 1 || !filled[k + 1]) edges.push([xs[i + 1], ys[j], xs[i + 1], ys[j + 1]]);
-      if (j === ny - 1 || !filled[k + nx]) edges.push([xs[i + 1], ys[j + 1], xs[i], ys[j + 1]]);
-      if (i === 0 || !filled[k - 1]) edges.push([xs[i], ys[j + 1], xs[i], ys[j]]);
-    }
+  const n = from.length;
+  if (!n) return '';
+  // 按起点顶点建立链表（单像素相接的夹点处一个顶点可有两条出边）
+  const head = new Map<number, number>();
+  const nextOut = new Int32Array(n).fill(-1);
+  for (let k = 0; k < n; k++) {
+    const prev = head.get(from[k]);
+    if (prev !== undefined) nextOut[k] = prev;
+    head.set(from[k], k);
   }
-  const starts = new Map<string, number[]>();
-  edges.forEach((e, i) => {
-    const key = `${e[0]},${e[1]}`;
-    const list = starts.get(key);
-    if (list) list.push(i);
-    else starts.set(key, [i]);
-  });
-  const used = new Uint8Array(edges.length);
-  const loops: string[] = [];
-  for (let i = 0; i < edges.length; i++) {
-    if (used[i]) continue;
-    const start = edges[i];
-    let cur = i;
-    let d = `M${start[0]} ${start[1]}`;
+  const used = new Uint8Array(n);
+  const takeFrom = (v: number): number => {
+    for (let k = head.get(v) ?? -1; k >= 0; k = nextOut[k]) if (!used[k]) return k;
+    return -1;
+  };
+  const point = (v: number) => `${sel.x + (v % vw)} ${sel.y + Math.floor(v / vw)}`;
+  let d = '';
+  for (let k0 = 0; k0 < n; k0++) {
+    if (used[k0]) continue;
+    d += `M${point(from[k0])}`;
+    let k = k0;
     for (;;) {
-      used[cur] = 1;
-      const e = edges[cur];
-      d += `L${e[2]} ${e[3]}`;
-      if (e[2] === start[0] && e[3] === start[1]) break;
-      const next = (starts.get(`${e[2]},${e[3]}`) ?? []).find((k) => !used[k]);
-      if (next === undefined) break;
-      cur = next;
+      used[k] = 1;
+      const next = takeFrom(to[k]);
+      // 方向改变或环结束时才输出拐点，直线段只保留端点
+      if (next < 0 || dir[next] !== dir[k]) d += `L${point(to[k])}`;
+      if (next < 0) break;
+      k = next;
     }
-    loops.push(`${d}Z`);
+    d += 'Z';
   }
-  return loops.join('');
+  return d;
 }

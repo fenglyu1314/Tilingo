@@ -1,4 +1,4 @@
-import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, SelectionRect, TileInstance, TileLayer, TransformSampling } from '../types';
+import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TileLayer, TransformSession } from '../types';
 
 export const MAX_RESOLUTION_SCALE = 8;
 
@@ -173,12 +173,127 @@ export function compositeCanvasDocument(doc: CanvasDocument): Uint8ClampedArray 
   return out;
 }
 
-/** 选区判定：x、y 为画布世界像素坐标（整数） */
-export function inSelection(rects: SelectionRect[], x: number, y: number): boolean {
-  for (const r of rects) {
-    if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) return true;
+/** 选区判定：x、y 为画布世界像素坐标（整数）；空选区恒为 false */
+export function inSelection(sel: SelectionMask | null, x: number, y: number): boolean {
+  if (!sel) return false;
+  const i = x - sel.x;
+  const j = y - sel.y;
+  if (i < 0 || j < 0 || i >= sel.width || j >= sel.height) return false;
+  return sel.data[j * sel.width + i] !== 0;
+}
+
+/** 矩形 → 位图选区 */
+export function selectionFromRect(rect: SelectionRect): SelectionMask | null {
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return { ...rect, data: new Uint8Array(rect.width * rect.height).fill(1) };
+}
+
+/** 收紧到选中像素的包围盒；没有选中像素时返回 null */
+export function cropSelection(sel: SelectionMask): SelectionMask | null {
+  const { width: w, height: h, data } = sel;
+  let x0 = w; let y0 = h; let x1 = -1; let y1 = -1;
+  for (let j = 0; j < h; j++) {
+    const row = j * w;
+    for (let i = 0; i < w; i++) {
+      if (!data[row + i]) continue;
+      if (i < x0) x0 = i;
+      if (i > x1) x1 = i;
+      if (j < y0) y0 = j;
+      if (j > y1) y1 = j;
+    }
   }
-  return false;
+  if (x1 < 0) return null;
+  if (x0 === 0 && y0 === 0 && x1 === w - 1 && y1 === h - 1) return sel;
+  const nw = x1 - x0 + 1;
+  const nh = y1 - y0 + 1;
+  const out = new Uint8Array(nw * nh);
+  for (let j = 0; j < nh; j++) out.set(data.subarray((j + y0) * w + x0, (j + y0) * w + x0 + nw), j * nw);
+  return { x: sel.x + x0, y: sel.y + y0, width: nw, height: nh, data: out };
+}
+
+/** 选区与矩形按模式合成（新选区 / 加选 / 减选 / 相交），结果为空时返回 null */
+export function combineSelection(prev: SelectionMask | null, rect: SelectionRect, mode: SelectionMode): SelectionMask | null {
+  if (mode === 'replace' || (!prev && mode === 'add')) return selectionFromRect(rect);
+  if (!prev) return null;
+  const rx1 = rect.x + rect.width;
+  const ry1 = rect.y + rect.height;
+  if (mode === 'add') {
+    const x0 = Math.min(prev.x, rect.x);
+    const y0 = Math.min(prev.y, rect.y);
+    const w = Math.max(prev.x + prev.width, rx1) - x0;
+    const h = Math.max(prev.y + prev.height, ry1) - y0;
+    const data = new Uint8Array(w * h);
+    for (let j = 0; j < prev.height; j++) {
+      data.set(prev.data.subarray(j * prev.width, (j + 1) * prev.width), (j + prev.y - y0) * w + (prev.x - x0));
+    }
+    for (let j = rect.y - y0; j < ry1 - y0; j++) data.fill(1, j * w + rect.x - x0, j * w + rx1 - x0);
+    return { x: x0, y: y0, width: w, height: h, data };
+  }
+  const data = new Uint8Array(prev.data);
+  for (let j = 0; j < prev.height; j++) {
+    const wy = prev.y + j;
+    const rowInside = wy >= rect.y && wy < ry1;
+    const row = j * prev.width;
+    for (let i = 0; i < prev.width; i++) {
+      const wx = prev.x + i;
+      const inside = rowInside && wx >= rect.x && wx < rx1;
+      if (mode === 'subtract' ? inside : !inside) data[row + i] = 0;
+    }
+  }
+  return cropSelection({ ...prev, data });
+}
+
+/** 平移选区（世界像素整数偏移） */
+export function translateSelection(sel: SelectionMask, dx: number, dy: number): SelectionMask {
+  return { ...sel, x: sel.x + dx, y: sel.y + dy };
+}
+
+/** 裁切选区到世界坐标范围 [x0, x1) × [y0, y1)，结果为空时返回 null */
+export function clipSelection(sel: SelectionMask, x0: number, y0: number, x1: number, y1: number): SelectionMask | null {
+  if (sel.x >= x0 && sel.y >= y0 && sel.x + sel.width <= x1 && sel.y + sel.height <= y1) return sel;
+  const left = Math.max(x0, sel.x);
+  const top = Math.max(y0, sel.y);
+  const right = Math.min(x1, sel.x + sel.width);
+  const bottom = Math.min(y1, sel.y + sel.height);
+  if (right <= left || bottom <= top) return null;
+  const w = right - left;
+  const h = bottom - top;
+  const data = new Uint8Array(w * h);
+  for (let j = 0; j < h; j++) {
+    const src = (top - sel.y + j) * sel.width + (left - sel.x);
+    data.set(sel.data.subarray(src, src + w), j * w);
+  }
+  return cropSelection({ x: left, y: top, width: w, height: h, data });
+}
+
+/**
+ * 选区随仿射矩阵变换：bounds 为矩阵单位方形对应的源范围（世界像素），矩阵把归一化源坐标映射到世界坐标。
+ * 逐个目标像素中心反算回源选区做最近邻判定，旋转 / 斜切后得到精确形状；与 rasterizeAffine 的最近邻采样一致。
+ */
+export function transformSelection(sel: SelectionMask, bounds: SelectionRect, matrix: AffineMatrix): SelectionMask | null {
+  const { a, b, c, d, e, f } = matrix;
+  const det = a * d - b * c;
+  if (Math.abs(det) < 1e-9 || bounds.width <= 0 || bounds.height <= 0) return null;
+  const corners = affineCorners(matrix);
+  const x0 = Math.floor(Math.min(...corners.map((p) => p.x)));
+  const y0 = Math.floor(Math.min(...corners.map((p) => p.y)));
+  const x1 = Math.ceil(Math.max(...corners.map((p) => p.x)));
+  const y1 = Math.ceil(Math.max(...corners.map((p) => p.y)));
+  const w = x1 - x0;
+  const h = y1 - y0;
+  if (w <= 0 || h <= 0) return null;
+  const data = new Uint8Array(w * h);
+  for (let j = 0; j < h; j++) {
+    const dy = y0 + j + 0.5 - f;
+    for (let i = 0; i < w; i++) {
+      const dx = x0 + i + 0.5 - e;
+      const u = (d * dx - c * dy) / det;
+      const v = (-b * dx + a * dy) / det;
+      if (u < 0 || v < 0 || u >= 1 || v >= 1) continue;
+      if (inSelection(sel, bounds.x + Math.floor(u * bounds.width), bounds.y + Math.floor(v * bounds.height))) data[j * w + i] = 1;
+    }
+  }
+  return cropSelection({ x: x0, y: y0, width: w, height: h, data });
 }
 
 /** 由拖拽两端点构造选区，裁切到画布 W×H；空范围返回 null */
@@ -190,41 +305,6 @@ export function selectionRectFromPoints(
   const x1 = Math.max(0, Math.min(width, Math.ceil(Math.max(ax, bx))));
   const y1 = Math.max(0, Math.min(height, Math.ceil(Math.max(ay, by))));
   return x1 > x0 && y1 > y0 ? { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } : null;
-}
-
-/** 加选：矩形并集用列表表示，判定按并集处理 */
-export function addSelectionRect(rects: SelectionRect[], rect: SelectionRect): SelectionRect[] {
-  return [...rects, rect];
-}
-
-/** 减选：把每个矩形沿交集边界拆成最多 4 块，去掉交集部分 */
-export function subtractSelectionRect(rects: SelectionRect[], rect: SelectionRect): SelectionRect[] {
-  const out: SelectionRect[] = [];
-  for (const r of rects) {
-    const ix0 = Math.max(r.x, rect.x);
-    const iy0 = Math.max(r.y, rect.y);
-    const ix1 = Math.min(r.x + r.width, rect.x + rect.width);
-    const iy1 = Math.min(r.y + r.height, rect.y + rect.height);
-    if (ix0 >= ix1 || iy0 >= iy1) { out.push(r); continue; }
-    if (r.y < iy0) out.push({ x: r.x, y: r.y, width: r.width, height: iy0 - r.y });
-    if (iy1 < r.y + r.height) out.push({ x: r.x, y: iy1, width: r.width, height: r.y + r.height - iy1 });
-    if (r.x < ix0) out.push({ x: r.x, y: iy0, width: ix0 - r.x, height: iy1 - iy0 });
-    if (ix1 < r.x + r.width) out.push({ x: ix1, y: iy0, width: r.x + r.width - ix1, height: iy1 - iy0 });
-  }
-  return out;
-}
-
-/** 相交选区：并集与原矩形相交，逐块保留交集部分，无交集时得到空选区 */
-export function intersectSelectionRect(rects: SelectionRect[], rect: SelectionRect): SelectionRect[] {
-  const out: SelectionRect[] = [];
-  for (const r of rects) {
-    const x0 = Math.max(r.x, rect.x);
-    const y0 = Math.max(r.y, rect.y);
-    const x1 = Math.min(r.x + r.width, rect.x + rect.width);
-    const y1 = Math.min(r.y + r.height, rect.y + rect.height);
-    if (x0 < x1 && y0 < y1) out.push({ x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
-  }
-  return out;
 }
 
 /** 像素缓冲写入掩码（缓冲像素坐标），选区为空时返回 undefined 表示不限制 */
@@ -463,58 +543,28 @@ export function isTileReferenced(doc: CanvasDocument, tileId: Id): boolean {
   return allTiles(doc).some((t) => t.id === tileId);
 }
 
-/** 单像素双线性采样（预乘 alpha，避免透明边缘出现暗边） */
-function samplePixel(src: Uint8ClampedArray, width: number, height: number, sx: number, sy: number): RGBA {
-  const x0 = Math.floor(sx);
-  const y0 = Math.floor(sy);
-  const fx = sx - x0;
-  const fy = sy - y0;
-  let pr = 0; let pg = 0; let pb = 0; let pa = 0;
-  for (let oy = 0; oy < 2; oy++) {
-    for (let ox = 0; ox < 2; ox++) {
-      const x = x0 + ox;
-      const y = y0 + oy;
-      if (x < 0 || y < 0 || x >= width || y >= height) continue;
-      const w = (ox ? fx : 1 - fx) * (oy ? fy : 1 - fy);
-      if (w <= 0) continue;
-      const i = (y * width + x) * 4;
-      const a = src[i + 3] / 255;
-      pr += src[i] * a * w;
-      pg += src[i + 1] * a * w;
-      pb += src[i + 2] * a * w;
-      pa += a * w;
-    }
-  }
-  if (pa <= 0) return [0, 0, 0, 0];
-  return [Math.round(pr / pa), Math.round(pg / pa), Math.round(pb / pa), Math.round(Math.min(1, pa) * 255)];
+/** 最近邻采样（像素画只用最近邻，不做平滑插值）；sx / sy 为源像素中心坐标系，越界返回全透明 */
+function sampleNearest(src: Uint8ClampedArray, width: number, height: number, sx: number, sy: number): RGBA {
+  const x = Math.round(sx);
+  const y = Math.round(sy);
+  if (x < 0 || y < 0 || x >= width || y >= height) return [0, 0, 0, 0];
+  const i = (y * width + x) * 4;
+  return [src[i], src[i + 1], src[i + 2], src[i + 3]];
 }
 
-function sampleAt(src: Uint8ClampedArray, width: number, height: number, sx: number, sy: number, sampling: TransformSampling): RGBA {
-  if (sampling === 'nearest') {
-    const x = Math.round(sx);
-    const y = Math.round(sy);
-    if (x < 0 || y < 0 || x >= width || y >= height) return [0, 0, 0, 0];
-    const i = (y * width + x) * 4;
-    return [src[i], src[i + 1], src[i + 2], src[i + 3]];
-  }
-  if (sx < -1 || sy < -1 || sx > width || sy > height) return [0, 0, 0, 0];
-  return samplePixel(src, width, height, sx, sy);
-}
-
-/** 跨分辨率缩放（D-021）：保持画布视觉尺寸时按倍率比重采样源像素 */
+/** 跨分辨率缩放（D-021）：保持画布视觉尺寸时按倍率比最近邻重采样源像素 */
 export function resampleRgba(
   src: Uint8ClampedArray, srcWidth: number, srcHeight: number,
-  dstWidth: number, dstHeight: number, smooth = false,
+  dstWidth: number, dstHeight: number,
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(dstWidth * dstHeight * 4);
   const sxScale = srcWidth / dstWidth;
   const syScale = srcHeight / dstHeight;
-  const sampling: TransformSampling = smooth ? 'smooth' : 'nearest';
   for (let y = 0; y < dstHeight; y++) {
     const sy = (y + 0.5) * syScale - 0.5;
     for (let x = 0; x < dstWidth; x++) {
       const sx = (x + 0.5) * sxScale - 0.5;
-      const c = sampleAt(src, srcWidth, srcHeight, sx, sy, sampling);
+      const c = sampleNearest(src, srcWidth, srcHeight, sx, sy);
       const i = (y * dstWidth + x) * 4;
       out[i] = c[0]; out[i + 1] = c[1]; out[i + 2] = c[2]; out[i + 3] = c[3];
     }
@@ -523,13 +573,13 @@ export function resampleRgba(
 }
 
 /**
- * 将源像素经仿射矩阵一次性栅格化到目标图层缓冲（D-019 / D-022）。
+ * 将源像素经仿射矩阵一次性栅格化到目标图层缓冲（D-019 / D-022），逐目标像素中心反算后最近邻采样。
  * 矩阵把源归一化坐标 [0,1]² 映射到画布世界像素坐标；目标缓冲坐标按 dstScale 换算回世界坐标。
  */
 export function rasterizeAffine(
   dst: Uint8ClampedArray, dstWidth: number, dstHeight: number, dstScale: number,
   src: Uint8ClampedArray, srcWidth: number, srcHeight: number,
-  matrix: AffineMatrix, sampling: TransformSampling, replace: boolean,
+  matrix: AffineMatrix, replace: boolean,
   mask?: PixelWriteMask,
 ): void {
   const { a, b, c, d, e, f } = matrix;
@@ -546,9 +596,16 @@ export function rasterizeAffine(
       }
     } else dst.fill(0);
   }
-  for (let y = 0; y < dstHeight; y++) {
+  // 只遍历变换框覆盖的目标像素（外扩一个源像素的采样范围），框外像素反算必落在源范围外，结果与全量遍历一致
+  const corners = affineCorners(matrix);
+  const margin = (Math.hypot(a, b) / srcWidth + Math.hypot(c, d) / srcHeight) * dstScale + 1;
+  const x0 = Math.max(0, Math.floor(Math.min(...corners.map((p) => p.x)) * dstScale - margin));
+  const y0 = Math.max(0, Math.floor(Math.min(...corners.map((p) => p.y)) * dstScale - margin));
+  const x1 = Math.min(dstWidth, Math.ceil(Math.max(...corners.map((p) => p.x)) * dstScale + margin));
+  const y1 = Math.min(dstHeight, Math.ceil(Math.max(...corners.map((p) => p.y)) * dstScale + margin));
+  for (let y = y0; y < y1; y++) {
     const wy = (y + 0.5) / dstScale;
-    for (let x = 0; x < dstWidth; x++) {
+    for (let x = x0; x < x1; x++) {
       const wx = (x + 0.5) / dstScale;
       const dx = wx - e;
       const dy = wy - f;
@@ -557,7 +614,7 @@ export function rasterizeAffine(
       const sx = u * srcWidth - 0.5;
       const sy = v * srcHeight - 0.5;
       if (sx < -1 || sy < -1 || sx > srcWidth || sy > srcHeight) continue;
-      const cSrc = sampleAt(src, srcWidth, srcHeight, sx, sy, sampling);
+      const cSrc = sampleNearest(src, srcWidth, srcHeight, sx, sy);
       if (cSrc[3] === 0) continue;
       if (mask && !mask(x, y)) continue;
       const di = (y * dstWidth + x) * 4;
@@ -575,6 +632,46 @@ export function rasterizeAffine(
       }
     }
   }
+}
+
+/** 选区写入掩码：把图层缓冲像素按倍率换算成画布世界像素再做选区判定；无选区返回 undefined（不限制） */
+export function selectionWriteMask(sel: SelectionMask | null, originX = 0, originY = 0, scale = 1): PixelWriteMask | undefined {
+  if (!sel) return undefined;
+  return (x, y) => inSelection(sel, Math.floor(x / scale) + originX, Math.floor(y / scale) + originY);
+}
+
+/** 自由变换第一步：选区变换时剪切目标层原选区内像素（整层 / 粘贴会话不处理）；只依赖会话选区，可在变换过程中缓存 */
+export function cutTransformSource(t: TransformSession, layer: PixelLayer, originX: number, originY: number): void {
+  if (t.selection) clearPixels(layer, selectionWriteMask(t.selection.mask, originX, originY, layer.resolutionScale || 1));
+}
+
+/**
+ * 自由变换第二步：按矩阵把变换源栅格化写入目标层（提交与实时预览共用，保证预览即最终像素）。
+ * 选区变换按变换后选区 source-over 写入（变换后选区为空时不写入）；整层变换按 replace 清空重写；
+ * 粘贴会话按 pasteSelection（当前选区）限制写入范围。matrix 需已换算到目标层所在画布的本地世界坐标。
+ */
+export function writeTransformResult(
+  t: TransformSession, layer: PixelLayer, matrix: AffineMatrix, originX: number, originY: number,
+  nextSelection: SelectionMask | null, pasteSelection: SelectionMask | null,
+): void {
+  const n = layer.resolutionScale || 1;
+  const { rgba, width, height } = layer;
+  if (t.selection) {
+    const mask = nextSelection ? selectionWriteMask(nextSelection, originX, originY, n) : () => false;
+    rasterizeAffine(rgba, width, height, n, t.source.rgba, t.source.width, t.source.height, matrix, false, mask);
+    return;
+  }
+  rasterizeAffine(
+    rgba, width, height, n, t.source.rgba, t.source.width, t.source.height, matrix, t.replace,
+    selectionWriteMask(pasteSelection, originX, originY, n),
+  );
+}
+
+/** 选区变换后的选区：位图按矩阵精确变换（含旋转 / 斜切），再裁切到可编辑范围 [x0,x1)×[y0,y1) */
+export function transformedSessionSelection(t: TransformSession, x0: number, y0: number, x1: number, y1: number): SelectionMask | null {
+  if (!t.selection) return null;
+  const moved = transformSelection(t.selection.mask, t.selection.bounds, t.matrix);
+  return moved ? clipSelection(moved, x0, y0, x1, y1) : null;
 }
 
 /** 选择/移动工具平移像素层内容，按图层缓冲像素坐标裁切（D-019） */

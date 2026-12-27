@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { addSelectionRect, affineCorners, compositeCanvas, findLayerById, hitTile, inSelection, intersectSelectionRect, isReferenceLayer, readPixel, selectionRectFromPoints, subtractSelectionRect } from '../model/document';
-import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
+import { affineCorners, clipSelection, combineSelection, compositeCanvas, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
+import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { getShortcuts, holdBindingFromEvent, isModifierHeld, isModifierName, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 import { Ruler } from '../ui/Ruler';
 import { useTheme } from '../theme/store';
-import { brushOutlineEdges, fitView, screenToWorld, selectionOutlinePath, zoomAt } from './view';
+import { brushOutlineEdges, fitView, rectOutlinePath, screenToWorld, selectionOutlinePath, zoomAt } from './view';
 
 export interface ViewCommand { kind: 'in' | 'out' | 'fit' | '100'; seq: number }
 export interface HoverInfo { worldX: number | null; worldY: number | null; pixelX: number | null; pixelY: number | null }
@@ -36,17 +36,19 @@ export interface EditorPanelProps {
   isolatedTileId: Id | null;
   onEnterTileIsolation: (tileId: Id) => void;
   onExitTileIsolation: () => void;
-  /** 悬浮像素（D-032）：Alt 拖动复制的选区像素，叠加写入前单独绘制 */
+  /** 悬浮像素（D-032）：选择工具拖动 / Alt 拖动产生的选区像素，退出选区状态写入前单独绘制 */
   floating: FloatingPixels | null;
   /** 开始复制选区像素为悬浮像素，成功返回 true */
   onBeginFloatingCopy: () => boolean;
+  /** 开始移动（剪切）选区像素为悬浮像素，成功返回 true */
+  onBeginSelectionMove: () => boolean;
   onMoveFloating: (dx: number, dy: number) => void;
   /** Alt 拖动 Tile：原位复制出新 Tile 并返回其 ID */
   onDuplicateTileForDrag: (tileId: Id) => Id | null;
   canPaint: boolean;
   transform: TransformSession | null;
-  /** 当前画布的选区（世界像素坐标） */
-  selection: SelectionRect[];
+  /** 当前画布的位图选区（世界像素坐标），null 表示无选区 */
+  selection: SelectionMask | null;
   /** 透明底棋盘格单格边长（文档像素） */
   checkerSize: number;
   /** 网格辅助线间距（像素，0 关闭），全局设置 */
@@ -83,8 +85,18 @@ type DragState =
   | { kind: 'stroke'; target: StrokeTarget; lastX: number; lastY: number }
   | { kind: 'float'; startWx: number; startWy: number; baseDx: number; baseDy: number }
   | { kind: 'marquee'; startWx: number; startWy: number; startSx: number; startSy: number; mode: SelectionMode; moved: boolean }
-  | { kind: 'transform'; handle: number | 'move'; startWx: number; startWy: number; startMatrix: AffineMatrix }
+  | { kind: 'transform'; part: TransformPart; startWx: number; startWy: number; startMatrix: AffineMatrix }
   | { kind: 'transform-rotate'; centerX: number; centerY: number; startAngle: number; startMatrix: AffineMatrix };
+
+/**
+ * 自由变换命中部位（PS 语义，D-022）：框内移动；角锚点整体缩放；边锚点单轴缩放；
+ * 边锚点外侧一圈斜切；其余框外区域（含角外侧）旋转。handle 序号见 HANDLE_UV。
+ */
+type TransformPart =
+  | { kind: 'move' }
+  | { kind: 'scale'; handle: number }
+  | { kind: 'skew'; handle: number }
+  | { kind: 'rotate' };
 
 type Point = { x: number; y: number };
 
@@ -111,7 +123,10 @@ function tileCanvas(off: HTMLCanvasElement, pixels: Uint8ClampedArray, width: nu
   return off;
 }
 
+/** 锚点命中半径（屏幕像素） */
 const HANDLE_HIT_PX = 12;
+/** 边锚点外侧斜切区半径（屏幕像素）：锚点命中区以外、框外且离该边锚点最近时为斜切 */
+const SKEW_HIT_PX = 30;
 /** 主画布激活 Tile 图层却尝试写入像素时的提示（D-034） */
 export const TILE_DIRECT_WRITE_NOTICE = 'tile图层无法直接写入像素，请双击tile进入tile编辑模式';
 /** Tile 单独编辑模式下父画布的淡化强度（视口底色覆盖的不透明度） */
@@ -145,88 +160,177 @@ function transformCenter(m: AffineMatrix): Point {
   return { x: m.e + (m.a + m.c) / 2, y: m.f + (m.b + m.d) / 2 };
 }
 
-function hitTransform(m: AffineMatrix, wx: number, wy: number, scale: number): number | 'move' | 'rotate' | null {
-  const threshold = HANDLE_HIT_PX / scale;
-  const handles = transformHandles(m);
-  for (let i = 0; i < handles.length; i++) {
-    if (Math.hypot(handles[i].x - wx, handles[i].y - wy) <= threshold) return i;
-  }
+/** 8 个锚点在单位方形中的位置：0 左上 1 右上 2 右下 3 左下 4 上边 5 右边 6 下边 7 左边（与 transformHandles 一致） */
+const HANDLE_UV: readonly [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1], [0.5, 0], [1, 0.5], [0.5, 1], [0, 0.5]];
+
+function matrixPoint(m: AffineMatrix, u: number, v: number): Point {
+  return { x: m.e + u * m.a + v * m.c, y: m.f + u * m.b + v * m.d };
+}
+
+/** 把世界向量按矩阵基向量 U=(a,b)、V=(c,d) 分解：D = ku·U + kv·V */
+function decompose(m: AffineMatrix, dx: number, dy: number): { ku: number; kv: number } | null {
   const det = m.a * m.d - m.b * m.c;
-  if (Math.abs(det) > 1e-9) {
-    const dx = wx - m.e;
-    const dy = wy - m.f;
-    const u = (m.d * dx - m.c * dy) / det;
-    const v = (-m.b * dx + m.a * dy) / det;
-    if (u >= 0 && u <= 1 && v >= 0 && v <= 1) return 'move';
+  if (Math.abs(det) < 1e-9) return null;
+  return { ku: (m.d * dx - m.c * dy) / det, kv: (-m.b * dx + m.a * dy) / det };
+}
+
+function hitTransform(m: AffineMatrix, wx: number, wy: number, scale: number): TransformPart {
+  const handles = transformHandles(m);
+  let nearest = 0;
+  let nearestDist = Infinity;
+  handles.forEach((h, i) => {
+    const dist = Math.hypot(h.x - wx, h.y - wy);
+    if (dist < nearestDist) { nearest = i; nearestDist = dist; }
+  });
+  if (nearestDist <= HANDLE_HIT_PX / scale) return { kind: 'scale', handle: nearest };
+  const k = decompose(m, wx - m.e, wy - m.f);
+  if (k && k.ku >= 0 && k.ku <= 1 && k.kv >= 0 && k.kv <= 1) return { kind: 'move' };
+  // 框外：离边锚点最近且在斜切半径内为斜切，其余（角外侧及更远处）为旋转
+  if (nearest >= 4 && nearestDist <= SKEW_HIT_PX / scale) return { kind: 'skew', handle: nearest };
+  return { kind: 'rotate' };
+}
+
+/** 缩放系数下限，避免矩阵退化为 0 面积（保留符号以支持翻转） */
+function clampFactor(k: number): number {
+  return Math.abs(k) < 0.01 ? (k < 0 ? -0.01 : 0.01) : k;
+}
+
+/**
+ * 锚点缩放：角锚点默认等比（toggle=Shift 切换为非等比），边锚点只缩放该轴（toggle 切换为等比）；
+ * fromCenter=Alt 以中心为固定点，否则固定对角 / 对边。按矩阵基向量计算，旋转 / 斜切后的框同样适用。
+ */
+function scaleMatrix(start: AffineMatrix, handle: number, wx: number, wy: number, toggle: boolean, fromCenter: boolean): AffineMatrix {
+  const [hu, hv] = HANDLE_UV[handle];
+  const au = fromCenter ? 0.5 : 1 - hu;
+  const av = fromCenter ? 0.5 : 1 - hv;
+  const anchor = matrixPoint(start, au, av);
+  const dx = wx - anchor.x;
+  const dy = wy - anchor.y;
+  const k = decompose(start, dx, dy);
+  if (!k) return start;
+  const su = hu - au;
+  const sv = hv - av;
+  let fu = 1;
+  let fv = 1;
+  if (handle < 4) {
+    if (!toggle) {
+      // 等比：指针位移投影到锚点对角线方向
+      const hx = su * start.a + sv * start.c;
+      const hy = su * start.b + sv * start.d;
+      const len2 = hx * hx + hy * hy;
+      fu = fv = len2 > 1e-9 ? (dx * hx + dy * hy) / len2 : 1;
+    } else {
+      fu = k.ku / su;
+      fv = k.kv / sv;
+    }
+  } else if (su !== 0) {
+    fu = k.ku / su;
+    if (toggle) fv = Math.abs(fu);
+  } else {
+    fv = k.kv / sv;
+    if (toggle) fu = Math.abs(fv);
   }
-  const corners = affineCorners(m);
-  const minX = Math.min(...corners.map((p) => p.x));
-  const maxX = Math.max(...corners.map((p) => p.x));
-  const minY = Math.min(...corners.map((p) => p.y));
-  const maxY = Math.max(...corners.map((p) => p.y));
-  const pad = 22 / scale;
-  if (wx >= minX - pad && wx <= maxX + pad && wy >= minY - pad && wy <= maxY + pad) return 'rotate';
-  return null;
+  fu = clampFactor(fu);
+  fv = clampFactor(fv);
+  const a = start.a * fu; const b = start.b * fu;
+  const c = start.c * fv; const d = start.d * fv;
+  return { a, b, c, d, e: anchor.x - au * a - av * c, f: anchor.y - au * b - av * d };
+}
+
+/**
+ * 边锚点外侧斜切：拖动的边沿自身方向平移，对边固定；symmetric=Alt 时对边反向等量平移（以中心对称）。
+ * 位移按指针位移在该边方向上的正交投影计算。
+ */
+function skewMatrix(start: AffineMatrix, handle: number, dx: number, dy: number, symmetric: boolean): AffineMatrix {
+  const { a, b, c, d, e, f } = start;
+  const k = symmetric ? 2 : 1;
+  if (handle === 4 || handle === 6) {
+    const len2 = a * a + b * b;
+    if (len2 < 1e-9) return start;
+    const s = (dx * a + dy * b) / len2;
+    // 上边：v=0 处平移 s·U；下边：v=1 处平移 s·U
+    if (handle === 4) {
+      return { a, b, c: c - k * s * a, d: d - k * s * b, e: e + s * a, f: f + s * b };
+    }
+    return { a, b, c: c + k * s * a, d: d + k * s * b, e: symmetric ? e - s * a : e, f: symmetric ? f - s * b : f };
+  }
+  const len2 = c * c + d * d;
+  if (len2 < 1e-9) return start;
+  const s = (dx * c + dy * d) / len2;
+  // 右边：u=1 处平移 s·V；左边：u=0 处平移 s·V
+  if (handle === 5) {
+    return { a: a + k * s * c, b: b + k * s * d, c, d, e: symmetric ? e - s * c : e, f: symmetric ? f - s * d : f };
+  }
+  return { a: a - k * s * c, b: b - k * s * d, c, d, e: e + s * c, f: f + s * d };
 }
 
 function applyTransformDrag(
-  start: AffineMatrix, handle: number | 'move',
-  wx: number, wy: number, startWx: number, startWy: number, shift: boolean,
+  start: AffineMatrix, part: TransformPart,
+  wx: number, wy: number, startWx: number, startWy: number, toggle: boolean, fromCenter: boolean,
 ): AffineMatrix {
-  let { a: ux, b: uy, c: vx, d: vy, e, f } = start;
-  if (handle === 'move') {
-    return { ...start, e: e + (wx - startWx), f: f + (wy - startWy) };
+  if (part.kind === 'move') return { ...start, e: start.e + (wx - startWx), f: start.f + (wy - startWy) };
+  if (part.kind === 'scale') return scaleMatrix(start, part.handle, wx, wy, toggle, fromCenter);
+  if (part.kind === 'skew') return skewMatrix(start, part.handle, wx - startWx, wy - startWy, fromCenter);
+  return start;
+}
+
+// ---- 自由变换光标：SVG 自绘，按框的当前方向旋转（PS 风格）；同角度缓存 ----
+
+const transformCursorCache = new Map<string, string>();
+
+function arrowHead(tx: number, ty: number, dx: number, dy: number): string {
+  const len = 4.2;
+  const half = 3.1;
+  const bx = tx - dx * len;
+  const by = ty - dy * len;
+  const r = (n: number) => n.toFixed(2);
+  return `M${r(tx)} ${r(ty)}L${r(bx - dy * half)} ${r(by + dx * half)}L${r(bx + dy * half)} ${r(by - dx * half)}Z`;
+}
+
+const CURSOR_GLYPHS: Record<'resize' | 'rotate' | 'skew', { lines: string; heads: string; fallback: string }> = {
+  // 双向箭头（基准方向沿 x 轴）
+  resize: { lines: 'M7 12H17', heads: arrowHead(3, 12, -1, 0) + arrowHead(21, 12, 1, 0), fallback: 'ew-resize' },
+  // 弧形双向箭头（基准为指针在中心右侧，弧向外凸）
+  rotate: {
+    lines: 'M10.2 5.2Q18.5 12 10.2 18.8',
+    heads: arrowHead(7.6, 3.1, -0.77, -0.64) + arrowHead(7.6, 20.9, -0.77, 0.64),
+    fallback: 'crosshair',
+  },
+  // 斜切：沿边方向的双向箭头 + 表示该边的短线（基准边沿 x 轴）
+  skew: { lines: 'M7 9.5H17M6 15.5H18', heads: arrowHead(3, 9.5, -1, 0) + arrowHead(21, 9.5, 1, 0), fallback: 'ew-resize' },
+};
+
+function transformCursor(kind: 'resize' | 'rotate' | 'skew', angleRad: number): string {
+  const deg = ((Math.round((angleRad * 180) / Math.PI) % 360) + 360) % 360;
+  const key = `${kind}:${deg}`;
+  const cached = transformCursorCache.get(key);
+  if (cached) return cached;
+  const g = CURSOR_GLYPHS[kind];
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><g transform='rotate(${deg} 12 12)'>`
+    + `<path d='${g.lines}' fill='none' stroke='#fff' stroke-width='3.6' stroke-linecap='round'/>`
+    + `<path d='${g.heads}' fill='#fff' stroke='#fff' stroke-width='2.2' stroke-linejoin='round'/>`
+    + `<path d='${g.lines}' fill='none' stroke='#000' stroke-width='1.4' stroke-linecap='round'/>`
+    + `<path d='${g.heads}' fill='#000'/>`
+    + `</g></svg>`;
+  const css = `url("data:image/svg+xml,${encodeURIComponent(svg)}") 12 12, ${g.fallback}`;
+  transformCursorCache.set(key, css);
+  return css;
+}
+
+/** 部位对应的光标：缩放沿缩放方向，斜切沿边方向，旋转沿中心→指针方向 */
+function cursorForTransformPart(m: AffineMatrix, part: TransformPart, wx: number, wy: number): string {
+  if (part.kind === 'move') return 'move';
+  const uAngle = Math.atan2(m.b, m.a);
+  const vAngle = Math.atan2(m.d, m.c);
+  if (part.kind === 'rotate') {
+    const c = transformCenter(m);
+    return transformCursor('rotate', Math.atan2(wy - c.y, wx - c.x));
   }
-  if (handle < 4) {
-    const su = handle === 1 || handle === 2 ? 1 : 0;
-    const sv = handle === 2 || handle === 3 ? 1 : 0;
-    const fixedX = e + (1 - su) * ux + (1 - sv) * vx;
-    const fixedY = f + (1 - su) * uy + (1 - sv) * vy;
-    const sU = su ? -1 : 1;
-    const sV = sv ? -1 : 1;
-    const du = sU * ux; const dv = sU * uy;
-    const eu = sV * vx; const ev = sV * vy;
-    const dx = fixedX - wx;
-    const dy = fixedY - wy;
-    let nDu: number; let nDv: number; let nEu: number; let nEv: number;
-    if (shift) {
-      const len2u = du * du + dv * dv;
-      const len2v = eu * eu + ev * ev;
-      const ku = len2u > 1e-9 ? (dx * du + dy * dv) / len2u : 1;
-      const kv = len2v > 1e-9 ? (dx * eu + dy * ev) / len2v : 1;
-      nDu = du * ku; nDv = dv * ku; nEu = eu * kv; nEv = ev * kv;
-    } else {
-      const oldLen = Math.hypot(du + eu, dv + ev);
-      const ratio = Math.max(0.02, oldLen > 1e-9 ? Math.hypot(dx, dy) / oldLen : 1);
-      nDu = du * ratio; nDv = dv * ratio; nEu = eu * ratio; nEv = ev * ratio;
-    }
-    ux = sU * nDu; uy = sU * nDv; vx = sV * nEu; vy = sV * nEv;
-    // 固定对角顶点，避免拖动控制点时整个变换框跟着平移
-    e = fixedX - (1 - su) * ux - (1 - sv) * vx;
-    f = fixedY - (1 - su) * uy - (1 - sv) * vy;
-    return { a: ux, b: uy, c: vx, d: vy, e, f };
-  }
-  const isU = handle === 5 || handle === 7;
-  const su = handle === 5 ? 1 : handle === 7 ? 0 : 0.5;
-  const sv = handle === 6 ? 1 : handle === 4 ? 0 : 0.5;
-  if (isU) {
-    const fx = e + (1 - su) * ux + sv * vx;
-    const fy = f + (1 - su) * uy + sv * vy;
-    const nUx = su ? wx - fx : fx - wx;
-    const nUy = su ? wy - fy : fy - wy;
-    e = fx - (1 - su) * nUx - sv * vx;
-    f = fy - (1 - su) * nUy - sv * vy;
-    ux = nUx; uy = nUy;
-  } else {
-    const fx = e + su * ux + (1 - sv) * vx;
-    const fy = f + su * uy + (1 - sv) * vy;
-    const nVx = sv ? wx - fx : fx - wx;
-    const nVy = sv ? wy - fy : fy - wy;
-    e = fx - su * ux - (1 - sv) * nVx;
-    f = fy - su * uy - (1 - sv) * nVy;
-    vx = nVx; vy = nVy;
-  }
-  return { a: ux, b: uy, c: vx, d: vy, e, f };
+  if (part.kind === 'skew') return transformCursor('skew', part.handle === 4 || part.handle === 6 ? uAngle : vAngle);
+  if (part.handle >= 4) return transformCursor('resize', part.handle === 5 || part.handle === 7 ? uAngle : vAngle);
+  const c = transformCenter(m);
+  const h = transformHandles(m)[part.handle];
+  return transformCursor('resize', Math.atan2(h.y - c.y, h.x - c.x));
 }
 
 function rotateMatrix(start: AffineMatrix, centerX: number, centerY: number, deltaRad: number): AffineMatrix {
@@ -258,7 +362,22 @@ export function EditorPanel(props: EditorPanelProps) {
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [hover, setHover] = useState<{ wx: number; wy: number; tile: TileInstance | null } | null>(null);
   const [marqueeDraft, setMarqueeDraft] = useState<SelectionRect | null>(null);
+  /** 自由变换预览的剪切底图缓存（见 transformPreview）：按会话选区与目标层缓冲判定是否失效 */
+  const cutPreviewRef = useRef<{ session: TransformSession['selection']; source: Uint8ClampedArray; rgba: Uint8ClampedArray } | null>(null);
   const [marqueeMode, setMarqueeMode] = useState<SelectionMode>('replace');
+
+  // 切换画布：清掉进行中的拖动、框选草稿与变换预览缓存，避免旧画布的交互状态带到新画布
+  useEffect(() => {
+    dragRef.current = null;
+    setMarqueeDraft(null);
+    cutPreviewRef.current = null;
+  }, [doc.id]);
+  // 变换会话结束（提交 / 取消 / 被边界清理）时，丢弃仍指向它的手柄拖动与预览缓存
+  useEffect(() => {
+    if (props.transform) return;
+    if (dragRef.current?.kind === 'transform' || dragRef.current?.kind === 'transform-rotate') dragRef.current = null;
+    cutPreviewRef.current = null;
+  }, [props.transform]);
 
   // Tile 单独编辑模式：可编辑范围为该 Tile 矩形（含越界部分），否则为画布 W×H
   const isoTile = activeTileOf(doc, props.isolatedTileId);
@@ -270,6 +389,49 @@ export function EditorPanel(props: EditorPanelProps) {
     ? { x0: isoTile.x, y0: isoTile.y, x1: isoTile.x + isoTile.width, y1: isoTile.y + isoTile.height }
     : { x0: 0, y0: 0, x1: doc.width, y1: doc.height };
   const inEditBounds = (wx: number, wy: number) => wx >= editBounds.x0 && wy >= editBounds.y0 && wx < editBounds.x1 && wy < editBounds.y1;
+  /** 选区变换期间：行军蚁跟随变换后的选区（旋转 / 斜切为精确形状）；undefined 表示不在选区变换中 */
+  const transformedSelection = useMemo<SelectionMask | null | undefined>(() => {
+    const t = props.transform;
+    if (!t?.selection) return undefined;
+    const moved = transformSelection(t.selection.mask, t.selection.bounds, t.matrix);
+    return moved ? clipSelection(moved, editBounds.x0, editBounds.y0, editBounds.x1, editBounds.y1) : null;
+  }, [props.transform, editBounds.x0, editBounds.y0, editBounds.x1, editBounds.y1]);
+  /**
+   * 自由变换实时预览：用与 Enter 提交相同的 cutTransformSource + writeTransformResult 得出目标层最终像素，
+   * 变换过程中所见即提交结果。剪切底图只依赖会话选区与图层缓冲，缓存后逐帧只做栅格化。
+   */
+  const transformPreview = useMemo(() => {
+    const t = props.transform;
+    if (!t) return null;
+    let base: PixelLayer | undefined;
+    let originX = 0;
+    let originY = 0;
+    let matrix = t.matrix;
+    if (t.targetTile) {
+      const target = t.targetTile;
+      const tile = activeTileOf(doc, target.tileId);
+      if (!tile) return null;
+      base = t.newLayer?.id === target.layerId ? t.newLayer : tile.layers.find((l) => l.id === target.layerId);
+      originX = tile.x;
+      originY = tile.y;
+      matrix = { ...t.matrix, e: t.matrix.e - tile.x, f: t.matrix.f - tile.y };
+    } else {
+      base = t.newLayer?.id === t.targetLayerId
+        ? t.newLayer
+        : doc.layers.find((l): l is PixelLayer => l.type === 'pixel' && l.id === t.targetLayerId);
+    }
+    if (!base) return null;
+    let cut = cutPreviewRef.current;
+    if (!cut || cut.session !== t.selection || cut.source !== base.rgba) {
+      const cutLayer = { ...base, rgba: new Uint8ClampedArray(base.rgba) };
+      cutTransformSource(t, cutLayer, originX, originY);
+      cut = { session: t.selection, source: base.rgba, rgba: cutLayer.rgba };
+      cutPreviewRef.current = cut;
+    }
+    const layer: PixelLayer = { ...base, rgba: new Uint8ClampedArray(cut.rgba) };
+    writeTransformResult(t, layer, matrix, originX, originY, transformedSelection ?? null, props.selection);
+    return { layer, inTile: !!t.targetTile, isNew: base === t.newLayer };
+  }, [props.transform, doc, renderTick, transformedSelection, props.selection]);
   /** 命中的 Tile：单独编辑模式下只认被编辑的 Tile */
   const tileAt = (wx: number, wy: number): TileInstance | undefined => (isoTile ? (inEditBounds(wx, wy) ? isoTile : undefined) : hitTile(doc, wx, wy));
   /** 框选矩形裁切到可编辑范围 */
@@ -411,19 +573,27 @@ export function EditorPanel(props: EditorPanelProps) {
     };
     fillChecker(0, 0, doc.width, doc.height);
 
-    // 按图层列表栈序合成，严格裁切到画布 W×H
+    // 自由变换期间目标层改画实时预览的最终像素（新建的参考图层按提交时的位置置于栈底）
     const off = document.createElement('canvas');
+    const pv = transformPreview;
+    const drawPixelLayer = (layer: PixelLayer, x: number, y: number) => {
+      const shown = pv && pv.layer.id === layer.id ? pv.layer : layer;
+      const n = shown.resolutionScale || 1;
+      ctx.globalAlpha = shown.opacity;
+      ctx.imageSmoothingEnabled = isReferenceLayer(shown);
+      ctx.drawImage(tileCanvas(off, shown.rgba, shown.width, shown.height), x, y, (shown.width / n) * s, (shown.height / n) * s);
+      ctx.imageSmoothingEnabled = false;
+    };
+
+    // 按图层列表栈序合成，严格裁切到画布 W×H
     ctx.save();
     ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
+    if (pv?.isNew && !pv.inTile) drawPixelLayer(pv.layer, ox, oy);
     for (const layer of doc.layers) {
       if (!layer.visible) continue;
-      if (transform?.replace && !transform.targetTile && transform.targetLayerId === layer.id) continue;
       ctx.globalAlpha = layer.opacity;
       if (layer.type === 'pixel') {
-        const n = layer.resolutionScale || 1;
-        ctx.imageSmoothingEnabled = isReferenceLayer(layer);
-        ctx.drawImage(tileCanvas(off, layer.rgba, layer.width, layer.height), ox, oy, (layer.width / n) * s, (layer.height / n) * s);
-        ctx.imageSmoothingEnabled = false;
+        drawPixelLayer(layer, ox, oy);
       } else {
         for (const tile of layer.tiles) {
           if (isoTile && tile.id === isoTile.id) continue; // 单独编辑的 Tile 在淡化层之上单独绘制
@@ -475,13 +645,10 @@ export function EditorPanel(props: EditorPanelProps) {
       // 逐层绘制 Tile 内部图层；参考图按倍率缩放并平滑，只在单独编辑时可见（D-031）
       ctx.save();
       ctx.beginPath(); ctx.rect(tx, ty, tw, th); ctx.clip();
+      if (pv?.isNew && pv.inTile) drawPixelLayer(pv.layer, tx, ty);
       for (const layer of isoTile.layers) {
         if (!layer.visible) continue;
-        if (transform?.replace && transform.targetTile?.layerId === layer.id) continue;
-        const n = layer.resolutionScale || 1;
-        ctx.globalAlpha = layer.opacity;
-        ctx.imageSmoothingEnabled = isReferenceLayer(layer);
-        ctx.drawImage(tileCanvas(off, layer.rgba, layer.width, layer.height), tx, ty, (layer.width / n) * s, (layer.height / n) * s);
+        drawPixelLayer(layer, tx, ty);
       }
       ctx.restore();
       ctx.globalAlpha = 1;
@@ -518,24 +685,9 @@ export function EditorPanel(props: EditorPanelProps) {
       ctx.imageSmoothingEnabled = false;
     }
 
-    // 自由变换实时预览与 PS 风格 8 手柄定界框
+    // PS 风格 8 手柄定界框（像素预览已在图层合成中按最终栅格化结果绘制）
     if (transform) {
-      const t = transform;
-      const m = t.matrix;
-      const srcCanvas = tileCanvas(document.createElement('canvas'), t.source.rgba, t.source.width, t.source.height);
-      ctx.save();
-      // 变换过程中不按画布裁切，仅 Enter 提交时由目标缓冲裁切
-      ctx.globalAlpha = 0.9;
-      ctx.imageSmoothingEnabled = t.sampling === 'smooth';
-      ctx.setTransform(
-        (dpr * s * m.a) / t.source.width, (dpr * s * m.b) / t.source.width,
-        (dpr * s * m.c) / t.source.height, (dpr * s * m.d) / t.source.height,
-        dpr * (ox + m.e * s), dpr * (oy + m.f * s),
-      );
-      ctx.drawImage(srcCanvas, 0, 0);
-      ctx.restore();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
+      const m = transform.matrix;
       const toScreen = (p: Point): Point => ({ x: ox + p.x * s, y: oy + p.y * s });
       const corners = affineCorners(m).map(toScreen);
       const handles = transformHandles(m).map(toScreen);
@@ -604,7 +756,7 @@ export function EditorPanel(props: EditorPanelProps) {
           const wx = cx + dx;
           const wy = cy + dy;
           if (!inEditBounds(wx, wy)) return false;
-          return !props.selection.length || inSelection(props.selection, wx, wy);
+          return !props.selection || inSelection(props.selection, wx, wy);
         });
         ctx.strokeStyle = `rgb(${foreground[0]}, ${foreground[1]}, ${foreground[2]})`;
         ctx.lineWidth = 1;
@@ -616,7 +768,7 @@ export function EditorPanel(props: EditorPanelProps) {
         ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -692,29 +844,33 @@ export function EditorPanel(props: EditorPanelProps) {
 
     if (transform) {
       const part = hitTransform(transform.matrix, wx, wy, view.scale);
-      if (part !== null) {
-        if (part === 'rotate') {
-          const c = transformCenter(transform.matrix);
-          dragRef.current = {
-            kind: 'transform-rotate', centerX: c.x, centerY: c.y,
-            startAngle: Math.atan2(wy - c.y, wx - c.x), startMatrix: transform.matrix,
-          };
-        } else {
-          dragRef.current = { kind: 'transform', handle: part, startWx: wx, startWy: wy, startMatrix: transform.matrix };
-        }
-        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+      if (part.kind === 'rotate') {
+        const c = transformCenter(transform.matrix);
+        dragRef.current = {
+          kind: 'transform-rotate', centerX: c.x, centerY: c.y,
+          startAngle: Math.atan2(wy - c.y, wx - c.x), startMatrix: transform.matrix,
+        };
+      } else {
+        dragRef.current = { kind: 'transform', part, startWx: wx, startWy: wy, startMatrix: transform.matrix };
       }
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       return;
     }
 
     if (effectiveTool === 'select') {
       // Alt 拖动复制（D-032）：命中选区时复制选区像素为悬浮像素；已有悬浮像素时直接拖动它
       const duplicate = isModifierHeld(sc['mod.duplicate'], e);
-      const insideSelection = props.selection.length > 0 && inSelection(props.selection, Math.floor(wx), Math.floor(wy));
+      const insideSelection = inSelection(props.selection, Math.floor(wx), Math.floor(wy));
       if (insideSelection && (duplicate || props.floating)) {
         const base = duplicate ? null : props.floating;
         if (duplicate && !p.onBeginFloatingCopy()) return;
         dragRef.current = { kind: 'float', startWx: wx, startWy: wy, baseDx: base?.dx ?? 0, baseDy: base?.dy ?? 0 };
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+        return;
+      }
+      // 非 Alt 拖动命中选区：剪切选区内像素为悬浮像素并随拖动移动（选区同步移动）
+      if (insideSelection && !props.floating && p.onBeginSelectionMove()) {
+        dragRef.current = { kind: 'float', startWx: wx, startWy: wy, baseDx: 0, baseDy: 0 };
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
         return;
       }
@@ -832,7 +988,10 @@ export function EditorPanel(props: EditorPanelProps) {
         drag.appliedDy = targetDy;
       }
     } else if (drag.kind === 'transform') {
-      p.onTransformMatrixChange(applyTransformDrag(drag.startMatrix, drag.handle, wx, wy, drag.startWx, drag.startWy, isModifierHeld(sc['mod.transformConstrain'], e)));
+      p.onTransformMatrixChange(applyTransformDrag(
+        drag.startMatrix, drag.part, wx, wy, drag.startWx, drag.startWy,
+        isModifierHeld(sc['mod.transformConstrain'], e), isModifierHeld(sc['mod.transformCenter'], e),
+      ));
     } else if (drag.kind === 'transform-rotate') {
       let delta = Math.atan2(wy - drag.centerY, wx - drag.centerX) - drag.startAngle;
       if (isModifierHeld(sc['mod.transformConstrain'], e)) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12);
@@ -883,22 +1042,31 @@ export function EditorPanel(props: EditorPanelProps) {
     try { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
   }
 
-  // 选区只显示并集的外轮廓（含孔洞边界）；拖动预览按当前模式提前算出结果
+  // 选区只显示外轮廓（含孔洞边界）；变换期间跟随变换后选区，框选拖动预览按当前模式提前算出结果
   const outlinePath = useMemo(() => {
-    let rects = props.selection;
+    if (transformedSelection !== undefined) return selectionOutlinePath(transformedSelection);
     if (marqueeDraft) {
-      if (marqueeMode === 'add') rects = addSelectionRect(rects, marqueeDraft);
-      else if (marqueeMode === 'subtract') rects = subtractSelectionRect(rects, marqueeDraft);
-      else if (marqueeMode === 'intersect') rects = intersectSelectionRect(rects, marqueeDraft);
-      else rects = [marqueeDraft];
+      if (marqueeMode === 'replace') return rectOutlinePath(marqueeDraft);
+      return selectionOutlinePath(combineSelection(props.selection, marqueeDraft, marqueeMode));
     }
-    return selectionOutlinePath(rects);
-  }, [props.selection, marqueeDraft, marqueeMode]);
+    return selectionOutlinePath(props.selection);
+  }, [props.selection, marqueeDraft, marqueeMode, transformedSelection]);
   // 1px 描边落在物理像素中心，避免半像素抗锯齿把蚂蚁线冲淡成灰线
   const selectionTransform = `translate(${Math.round(view.offsetX) + 0.5} ${Math.round(view.offsetY) + 0.5}) scale(${view.scale})`;
 
+  // 自由变换光标：拖动中保持按下时的部位，否则按悬停位置命中；方向随框当前的旋转 / 斜切
+  const transformCursorNow = (): string => {
+    if (!transform) return 'default';
+    const drag = dragRef.current;
+    const wx = hover?.wx ?? 0;
+    const wy = hover?.wy ?? 0;
+    if (drag?.kind === 'transform-rotate') return cursorForTransformPart(transform.matrix, { kind: 'rotate' }, wx, wy);
+    if (drag?.kind === 'transform') return cursorForTransformPart(transform.matrix, drag.part, wx, wy);
+    if (!hover) return 'move';
+    return cursorForTransformPart(transform.matrix, hitTransform(transform.matrix, wx, wy, view.scale), wx, wy);
+  };
   const cursor = transform
-    ? (dragRef.current?.kind === 'transform-rotate' ? 'grabbing' : 'move')
+    ? (spaceHeld ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab') : transformCursorNow())
     : spaceHeld || tool === 'hand'
       ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab')
       : effectiveTool === 'select'
@@ -939,11 +1107,11 @@ export function EditorPanel(props: EditorPanelProps) {
           </svg>
         )}
         <div className="viewport-hint">
-          {transform ? `自由变换：拖动 8 手柄缩放 · 框外旋转 · 框内移动 · ${key('mod.transformConstrain')} 切换比例/15° · ${key('transform.commit')} 提交 · ${key('transform.cancel')} 取消 · `
+          {transform ? `自由变换${transform.selection ? '（选区内容 · 选区随变换）' : ''}：角锚点缩放 · 边锚点单向缩放 · 边锚点外斜切 · 其余框外旋转 · 框内移动 · ${key('mod.transformConstrain')} 切换等比/15° · ${key('mod.transformCenter')} 以中心 · ${key('transform.commit')} 提交 · ${key('transform.cancel')} 取消 · `
             : tempSelect ? `${key('hold.tempSelect')} 临时选择/移动 · `
               : effectiveTool === 'picker' && tool === 'brush' ? `${key('hold.tempPicker')} 临时吸管 · ` : ''}
-          {props.floating ? `悬浮像素：拖动调整 · 取消选择或切换工具时写入 · ${key('edit.deletePixels')} 丢弃 · ` : ''}
-          {props.selection.length ? `仅选区内像素可编辑 · ${key('edit.deselect')} / ${key('edit.escape')} 取消选择 · ` : ''}
+          {props.floating ? `${props.floating.cut ? '移动选区像素' : '悬浮像素'}：拖动调整 · 取消选择或创建新选区时写入 · ${key('edit.deletePixels')} 丢弃 · ` : ''}
+          {props.selection ? `仅选区内像素可编辑 · ${key('edit.deselect')} / ${key('edit.escape')} 取消选择 · ` : ''}
           {isoTile ? `Tile 单独编辑 · 双击 Tile 外或 ${key('edit.escape')} 返回父画布 · ` : ''}
           当前图层：{(isoTile ? isoLayer?.name : doc.layers.find((l) => l.id === activeLayerId)?.name) ?? '—'} · 滚轮缩放 · {key('hold.pan')}/中键平移
         </div>

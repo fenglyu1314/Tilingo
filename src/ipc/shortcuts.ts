@@ -50,6 +50,7 @@ export const SHORTCUT_ACTIONS = [
   { id: 'mod.selectAdd', label: '框选时加选', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Shift', scope: 'mod-marquee' },
   { id: 'mod.selectSubtract', label: '框选时减选', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Alt', scope: 'mod-marquee' },
   { id: 'mod.transformConstrain', label: '变换时切换比例 / 15° 吸附', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Shift', scope: 'mod-transform' },
+  { id: 'mod.transformCenter', label: '变换时以中心缩放 / 对称斜切', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Alt', scope: 'mod-transform' },
 ] as const satisfies readonly ShortcutAction[];
 
 export type ShortcutId = (typeof SHORTCUT_ACTIONS)[number]['id'];
