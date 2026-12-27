@@ -1,24 +1,25 @@
 import type { BrushShape, EditorTool, TransformSampling } from '../types';
-import { Icon } from './icons';
 
 export interface ToolOptionsBarProps {
   tool: EditorTool;
   /** 无画布时整条选项栏禁用（灰色不可使用） */
   disabled?: boolean;
   canPaint: boolean;
-  scale: number;
-  showGrid: boolean;
   brushSize: number;
   brushShape: BrushShape;
   transformSampling: TransformSampling;
+  hasSelection: boolean;
+  bucketTolerance: number;
+  bucketContiguous: boolean;
+  onSelectAll: () => void;
+  onDeselect: () => void;
+  onBucketToleranceChange: (value: number) => void;
+  onBucketContiguousChange: (value: boolean) => void;
   onTransformSamplingChange: (sampling: TransformSampling) => void;
   onTransformCommit: () => void;
   onTransformCancel: () => void;
   onBrushSizeChange: (size: number) => void;
   onBrushShapeChange: (shape: BrushShape) => void;
-  onToggleGrid: () => void;
-  onZoomIn: () => void;
-  onZoomOut: () => void;
   onFit: () => void;
   onZoom100: () => void;
   onSelectTool: (tool: EditorTool) => void;
@@ -31,10 +32,12 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
         <span>工具</span>
         <select value={props.tool} disabled={props.disabled} onChange={(e) => props.onSelectTool(e.target.value as EditorTool)}>
           <option value="select">选择/移动 (V)</option>
+          <option value="marquee">矩形选区 (M)</option>
           <option value="transform">自由变换 (Ctrl+T)</option>
           <option value="hand">抓手 (H)</option>
           <option value="brush" disabled={!props.canPaint}>铅笔 (B)</option>
           <option value="eraser" disabled={!props.canPaint}>橡皮 (E)</option>
+          <option value="bucket" disabled={!props.canPaint}>油漆桶 (G)</option>
           <option value="picker" disabled={!props.canPaint}>拾色器 (I)</option>
         </select>
       </label>
@@ -52,6 +55,34 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCancel} title="取消 (Esc)">取消 Esc</button>
         </>
       ) : props.tool === 'select' && <span className="option-hint">点选并拖动 Tile 实例或参考图图层；按住 Ctrl 可临时切换</span>}
+      {props.tool === 'marquee' && (
+        <>
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title="全选画布 (Ctrl+A)">全选</button>
+          <span className="option-hint">拖拽框选 · Shift 加选 · Alt 减选 · Ctrl+D / Esc 取消 · 仅选区内可编辑像素</span>
+        </>
+      )}
+      {props.tool === 'bucket' && (
+        <>
+          <label className="option-field">
+            <span>容差</span>
+            <input
+              type="number"
+              className="brush-size-input"
+              min={0}
+              max={255}
+              value={props.bucketTolerance}
+              disabled={props.disabled}
+              onChange={(e) => props.onBucketToleranceChange(Math.max(0, Math.min(255, Math.round(Number(e.target.value) || 0))))}
+              title="同色判定容差（RGBA 各通道最大差值，0–255）"
+            />
+          </label>
+          <label className="option-check">
+            <input type="checkbox" checked={props.bucketContiguous} disabled={props.disabled} onChange={(e) => props.onBucketContiguousChange(e.target.checked)} />
+            <span>连续</span>
+          </label>
+          <span className="option-hint">前景色填充同色区域{props.hasSelection ? ' · 仅限选区内' : ''}</span>
+        </>
+      )}
       {(props.tool === 'brush' || props.tool === 'eraser') && (
         <>
           <label className="option-field">
@@ -85,18 +116,11 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
         </>
       )}
       {props.tool === 'picker' && <span className="option-hint">从当前 Tile 当前图层取样前景色</span>}
-      <div className="option-right">
-        <label className="option-check">
-          <input type="checkbox" checked={props.showGrid} disabled={props.disabled} onChange={props.onToggleGrid} />
-          <span>网格</span>
-        </label>
-        <span className="option-sep" />
-        <Icon name="hand" size={13} />
-        <span className="mono zoom-value">{Math.round(props.scale * 100)}%</span>
-        <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onZoomOut} title="缩小">−</button>
-        <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onZoomIn} title="放大">+</button>
-        <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onFit} title="适应窗口">适应</button>
-      </div>
+      {props.hasSelection && (
+        <div className="option-right">
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onDeselect} title="取消选择 (Ctrl+D)">取消选择</button>
+        </div>
+      )}
     </div>
   );
 }

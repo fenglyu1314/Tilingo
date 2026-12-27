@@ -1,9 +1,11 @@
 export type IconName =
-  | 'cursor' | 'hand' | 'brush' | 'eraser' | 'picker' | 'transform'
+  | 'cursor' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'eraser' | 'picker' | 'transform'
   | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'up' | 'down' | 'swap' | 'chevron';
 
 const PATHS: Record<IconName, string> = {
   cursor: 'M3 2l10 7-4.5 1L7 14 3 2Z',
+  marquee: 'M2.5 2.5h3M7.5 2.5h3M12.5 5v3M12.5 10v1.5M10.5 13.5h-3M5.5 13.5h-3M2.5 10V7M2.5 5V2.5',
+  bucket: 'M7 2.5 13 8.5 8.5 13 2.5 7 7 2.5ZM2.5 7 8.5 13M12.5 10.5c0 1.2 1 2.2 2.3 2.2s2.2-1 2.2-2.2c0-1.1-1.1-1.8-2.2-2.5-.6.8-2.3 1.4-2.3 2.5Z',
   hand: 'M6 13V6.5a1.5 1.5 0 0 1 3 0V11m0-5V4.5a1.5 1.5 0 0 1 3 0V11m0-4.5a1.5 1.5 0 0 1 3 0V11m0-2.5a1.5 1.5 0 0 1 3 0v3.2c0 2.3-1.7 4.3-4 4.3H8.6c-1.4 0-2.6-.7-3.3-1.8L3.4 13a1.4 1.4 0 0 1 2.3-1.6L6 13Z',
   brush: 'M11.5 3.5 12.5 4.5 6.5 10.5 5.5 9.5 11.5 3.5ZM5.5 9.5 4 11l1 1-1 2.5 2.5-1 1 1 1.5-1.5L5.5 9.5Z',
   eraser: 'M8.5 4.5 13.5 9.5 9 14H6l-2.5-2.5 5-7ZM9 14h5',

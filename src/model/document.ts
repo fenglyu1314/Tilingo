@@ -1,4 +1,4 @@
-import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, TileInstance, TileLayer, TransformSampling } from '../types';
+import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, SelectionRect, TileInstance, TileLayer, TransformSampling } from '../types';
 
 export const MAX_RESOLUTION_SCALE = 8;
 
@@ -166,8 +166,53 @@ export function compositeCanvasDocument(doc: CanvasDocument): Uint8ClampedArray 
   return out;
 }
 
-export function writePixel(layer: PixelLayer, x: number, y: number, color: RGBA, erase: boolean): void {
+/** 选区判定：x、y 为画布世界像素坐标（整数） */
+export function inSelection(rects: SelectionRect[], x: number, y: number): boolean {
+  for (const r of rects) {
+    if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) return true;
+  }
+  return false;
+}
+
+/** 由拖拽两端点构造选区，裁切到画布 W×H；空范围返回 null */
+export function selectionRectFromPoints(
+  ax: number, ay: number, bx: number, by: number, width: number, height: number,
+): SelectionRect | null {
+  const x0 = Math.max(0, Math.min(width, Math.floor(Math.min(ax, bx))));
+  const y0 = Math.max(0, Math.min(height, Math.floor(Math.min(ay, by))));
+  const x1 = Math.max(0, Math.min(width, Math.ceil(Math.max(ax, bx))));
+  const y1 = Math.max(0, Math.min(height, Math.ceil(Math.max(ay, by))));
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } : null;
+}
+
+/** 加选：矩形并集用列表表示，判定按并集处理 */
+export function addSelectionRect(rects: SelectionRect[], rect: SelectionRect): SelectionRect[] {
+  return [...rects, rect];
+}
+
+/** 减选：把每个矩形沿交集边界拆成最多 4 块，去掉交集部分 */
+export function subtractSelectionRect(rects: SelectionRect[], rect: SelectionRect): SelectionRect[] {
+  const out: SelectionRect[] = [];
+  for (const r of rects) {
+    const ix0 = Math.max(r.x, rect.x);
+    const iy0 = Math.max(r.y, rect.y);
+    const ix1 = Math.min(r.x + r.width, rect.x + rect.width);
+    const iy1 = Math.min(r.y + r.height, rect.y + rect.height);
+    if (ix0 >= ix1 || iy0 >= iy1) { out.push(r); continue; }
+    if (r.y < iy0) out.push({ x: r.x, y: r.y, width: r.width, height: iy0 - r.y });
+    if (iy1 < r.y + r.height) out.push({ x: r.x, y: iy1, width: r.width, height: r.y + r.height - iy1 });
+    if (r.x < ix0) out.push({ x: r.x, y: iy0, width: ix0 - r.x, height: iy1 - iy0 });
+    if (ix1 < r.x + r.width) out.push({ x: ix1, y: iy0, width: r.x + r.width - ix1, height: iy1 - iy0 });
+  }
+  return out;
+}
+
+/** 像素缓冲写入掩码（缓冲像素坐标），选区为空时返回 undefined 表示不限制 */
+export type PixelWriteMask = (x: number, y: number) => boolean;
+
+export function writePixel(layer: PixelLayer, x: number, y: number, color: RGBA, erase: boolean, mask?: PixelWriteMask): void {
   if (x < 0 || y < 0 || x >= layer.width || y >= layer.height) return;
+  if (mask && !mask(x, y)) return;
   const i = (y * layer.width + x) * 4;
   if (erase) {
     layer.rgba[i] = 0;
@@ -220,9 +265,10 @@ export function stampBrush(
   color: RGBA,
   erase: boolean,
   shape: BrushShape = 'square',
+  mask?: PixelWriteMask,
 ): void {
   for (const cell of brushMask(shape, size)) {
-    writePixel(layer, cx + cell.dx, cy + cell.dy, color, erase);
+    writePixel(layer, cx + cell.dx, cy + cell.dy, color, erase, mask);
   }
 }
 
@@ -236,6 +282,7 @@ export function drawLine(
   erase: boolean,
   size = 1,
   shape: BrushShape = 'square',
+  mask?: PixelWriteMask,
 ): void {
   let dx = Math.abs(x1 - x0);
   let dy = Math.abs(y1 - y0);
@@ -245,12 +292,80 @@ export function drawLine(
   let x = x0;
   let y = y0;
   for (;;) {
-    stampBrush(layer, x, y, size, color, erase, shape);
+    stampBrush(layer, x, y, size, color, erase, shape, mask);
     if (x === x1 && y === y1) break;
     const e2 = 2 * err;
     if (e2 > -dy) { err -= dy; x += sx; }
     if (e2 < dx) { err += dx; y += sy; }
   }
+}
+
+/**
+ * 油漆桶：以 (x,y) 处 RGBA 为目标色，容差按 RGBA 各通道最大差值（0–255）比较。
+ * contiguous=true 时 4 邻域洪水填充，false 时替换整层同色像素；两者都受 mask（选区）限制。
+ * 与铅笔一致直接覆盖 RGBA（含 alpha），不做 alpha 混合（D-015）。
+ */
+export function floodFill(
+  layer: PixelLayer, x: number, y: number, color: RGBA,
+  tolerance = 0, contiguous = true, mask?: PixelWriteMask,
+): boolean {
+  const w = layer.width;
+  const h = layer.height;
+  const rgba = layer.rgba;
+  if (x < 0 || y < 0 || x >= w || y >= h) return false;
+  if (mask && !mask(x, y)) return false;
+  const si = (y * w + x) * 4;
+  const target: RGBA = [rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3]];
+  const matches = (i: number): boolean => Math.max(
+    Math.abs(rgba[i] - target[0]), Math.abs(rgba[i + 1] - target[1]),
+    Math.abs(rgba[i + 2] - target[2]), Math.abs(rgba[i + 3] - target[3]),
+  ) <= tolerance;
+  const write = (i: number) => {
+    rgba[i] = color[0]; rgba[i + 1] = color[1]; rgba[i + 2] = color[2]; rgba[i + 3] = color[3];
+  };
+  let changed = false;
+  if (!contiguous) {
+    for (let py = 0; py < h; py++) {
+      for (let px = 0; px < w; px++) {
+        if (mask && !mask(px, py)) continue;
+        const i = (py * w + px) * 4;
+        if (!matches(i)) continue;
+        if (color[0] === rgba[i] && color[1] === rgba[i + 1] && color[2] === rgba[i + 2] && color[3] === rgba[i + 3]) continue;
+        write(i);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  const visited = new Uint8Array(w * h);
+  const allowed = (px: number, py: number): boolean => px >= 0 && py >= 0 && px < w && py < h
+    && (!mask || mask(px, py));
+  const stack: number[] = [y * w + x];
+  visited[y * w + x] = 1;
+  while (stack.length) {
+    const idx = stack.pop()!;
+    const i = idx * 4;
+    if (!matches(i)) continue;
+    if (color[0] !== rgba[i] || color[1] !== rgba[i + 1] || color[2] !== rgba[i + 2] || color[3] !== rgba[i + 3]) {
+      write(i);
+      changed = true;
+    }
+    const px = idx % w;
+    const py = (idx - px) / w;
+    const neighbors = [
+      px > 0 ? idx - 1 : -1,
+      px + 1 < w ? idx + 1 : -1,
+      py > 0 ? idx - w : -1,
+      py + 1 < h ? idx + w : -1,
+    ];
+    for (const n of neighbors) {
+      if (n < 0 || visited[n]) continue;
+      visited[n] = 1;
+      if (!allowed(n % w, (n - (n % w)) / w)) continue;
+      if (matches(n * 4)) stack.push(n);
+    }
+  }
+  return changed;
 }
 
 export function readPixel(layer: PixelLayer, x: number, y: number): RGBA | null {
@@ -376,11 +491,22 @@ export function rasterizeAffine(
   dst: Uint8ClampedArray, dstWidth: number, dstHeight: number, dstScale: number,
   src: Uint8ClampedArray, srcWidth: number, srcHeight: number,
   matrix: AffineMatrix, sampling: TransformSampling, replace: boolean,
+  mask?: PixelWriteMask,
 ): void {
   const { a, b, c, d, e, f } = matrix;
   const det = a * d - b * c;
   if (Math.abs(det) < 1e-9) return;
-  if (replace) dst.fill(0);
+  if (replace) {
+    if (mask) {
+      for (let y = 0; y < dstHeight; y++) {
+        for (let x = 0; x < dstWidth; x++) {
+          if (!mask(x, y)) continue;
+          const di = (y * dstWidth + x) * 4;
+          dst.fill(0, di, di + 4);
+        }
+      }
+    } else dst.fill(0);
+  }
   for (let y = 0; y < dstHeight; y++) {
     const wy = (y + 0.5) / dstScale;
     for (let x = 0; x < dstWidth; x++) {
@@ -394,6 +520,7 @@ export function rasterizeAffine(
       if (sx < -1 || sy < -1 || sx > srcWidth || sy > srcHeight) continue;
       const cSrc = sampleAt(src, srcWidth, srcHeight, sx, sy, sampling);
       if (cSrc[3] === 0) continue;
+      if (mask && !mask(x, y)) continue;
       const di = (y * dstWidth + x) * 4;
       if (replace) {
         dst[di] = cSrc[0]; dst[di + 1] = cSrc[1]; dst[di + 2] = cSrc[2]; dst[di + 3] = cSrc[3];
@@ -412,12 +539,13 @@ export function rasterizeAffine(
 }
 
 /** 选择/移动工具平移像素层内容，按图层缓冲像素坐标裁切（D-019） */
-export function translateLayer(layer: PixelLayer, dx: number, dy: number): void {
+export function translateLayer(layer: PixelLayer, dx: number, dy: number, mask?: PixelWriteMask): void {
   const ix = Math.round(dx);
   const iy = Math.round(dy);
   if (ix === 0 || iy === 0) return;
   const w = layer.width;
   const h = layer.height;
+  const before = mask ? layer.rgba : null;
   const out = new Uint8ClampedArray(layer.rgba.length);
   for (let y = 0; y < h; y++) {
     const sy = y - iy;
@@ -431,6 +559,16 @@ export function translateLayer(layer: PixelLayer, dx: number, dy: number): void 
       out[di + 1] = layer.rgba[si + 1];
       out[di + 2] = layer.rgba[si + 2];
       out[di + 3] = layer.rgba[si + 3];
+    }
+  }
+  // 有选区时只平移选区内像素，选区外保持不动
+  if (before && mask) {
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (mask(x, y)) continue;
+        const i = (y * w + x) * 4;
+        out[i] = before[i]; out[i + 1] = before[i + 1]; out[i + 2] = before[i + 2]; out[i + 3] = before[i + 3];
+      }
     }
   }
   layer.rgba = out;

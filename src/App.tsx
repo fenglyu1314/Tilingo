@@ -54,18 +54,23 @@ import {
   findCanvasLayerById,
   findFirstTileLayer,
   findLayerById,
+  floodFill,
   getTileById,
+  inSelection,
   isReferenceLayer,
   rasterizeAffine,
   resampleRgba,
+  subtractSelectionRect,
   translateLayer,
+  addSelectionRect,
+  type PixelWriteMask,
 } from './model/document';
 import { History } from './model/history';
 import { deserializeDocument, serializeDocument } from './model/serialize';
 import {
   type AffineMatrix, type BrushShape, type CanvasDocument, type EditorTool, type Id,
-  type PixelLayer, type RGBA, type TransformSampling, type TransformSession, type TransformSource,
-  type ViewTransform,
+  type PixelLayer, type RGBA, type SelectionMode, type SelectionRect,
+  type TransformSampling, type TransformSession, type TransformSource, type ViewTransform,
 } from './types';
 
 interface ClipboardPixels extends TransformSource {
@@ -78,6 +83,8 @@ interface DockDragState {
   source: 'dock' | 'float';
   index: number | null;
 }
+
+const EMPTY_SELECTION: SelectionRect[] = [];
 
 const DOCK_SNAP_MARGIN = 48;
 const DOCK_DRAG_SLOP = 4;
@@ -117,6 +124,10 @@ export default function App() {
   const [tool, setTool] = useState<EditorTool>('brush');
   const [brushSize, setBrushSize] = useState(1);
   const [brushShape, setBrushShape] = useState<BrushShape>('circle');
+  /** 选区按画布分别保存，不进入文档、序列化与撤销栈 */
+  const [selectionByDoc, setSelectionByDoc] = useState<Record<Id, SelectionRect[]>>({});
+  const [bucketTolerance, setBucketTolerance] = useState(0);
+  const [bucketContiguous, setBucketContiguous] = useState(true);
   const [tempSelect, setTempSelect] = useState(false);
   const [foreground, setForeground] = useState<RGBA>([240, 220, 130, 255]);
   const [background, setBackground] = useState<RGBA>([29, 43, 83, 255]);
@@ -179,6 +190,30 @@ export default function App() {
   foregroundRef.current = foreground;
   const toolRef = useRef(tool);
   toolRef.current = tool;
+  const selection = activeDocId ? (selectionByDoc[activeDocId] ?? EMPTY_SELECTION) : EMPTY_SELECTION;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const bucketToleranceRef = useRef(bucketTolerance);
+  bucketToleranceRef.current = bucketTolerance;
+  const bucketContiguousRef = useRef(bucketContiguous);
+  bucketContiguousRef.current = bucketContiguous;
+
+  /** 生成像素缓冲坐标的写入掩码：把缓冲像素换算成画布世界像素再做选区判定 */
+  const selectionMask = (rects: SelectionRect[], originX = 0, originY = 0, scale = 1): PixelWriteMask | undefined => {
+    if (!rects.length) return undefined;
+    return (x, y) => inSelection(rects, Math.floor(x / scale) + originX, Math.floor(y / scale) + originY);
+  };
+
+  const updateSelection = (updater: SelectionRect[] | ((prev: SelectionRect[]) => SelectionRect[])) => {
+    const id = docRef.current?.id;
+    if (!id) return;
+    setSelectionByDoc((prev) => {
+      const current = prev[id] ?? EMPTY_SELECTION;
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      if (next.length === current.length && next.every((r, i) => r === current[i])) return prev;
+      return { ...prev, [id]: next };
+    });
+  };
   const brushSizeRef = useRef(brushSize);
   brushSizeRef.current = brushSize;
   const brushShapeRef = useRef(brushShape);
@@ -238,7 +273,8 @@ export default function App() {
         const tile = getTileById(next, event.payload.tileId);
         const layer = tile ? findLayerById(tile.layers, event.payload.layerId) : undefined;
         if (!layer) return;
-        drawLine(layer, event.payload.x, event.payload.y, event.payload.x, event.payload.y, event.payload.color, event.payload.erase, event.payload.size, event.payload.shape);
+        const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
+        drawLine(layer, event.payload.x, event.payload.y, event.payload.x, event.payload.y, event.payload.color, event.payload.erase, event.payload.size, event.payload.shape, mask);
         setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
         docRef.current = next;
         setRenderTick((t) => t + 1);
@@ -273,6 +309,12 @@ export default function App() {
   function handleCloseCanvas(id: Id) {
     const remaining = documents.filter((d) => d.id !== id);
     setDocuments(remaining);
+    setSelectionByDoc((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     if (activeDocId === id) {
       const next = remaining[remaining.length - 1] ?? null;
       setActiveDocId(next?.id ?? null);
@@ -512,18 +554,20 @@ export default function App() {
       const tile = getTileById(next, t.targetTile.tileId);
       const layer = tile ? findLayerById(tile.layers, t.targetTile.layerId) : undefined;
       if (!tile || !layer) { setTransform(null); return; }
+      const mask = selectionMask(selectionRef.current, tile.x, tile.y, layer.resolutionScale || 1);
       rasterizeAffine(
         layer.rgba, layer.width, layer.height, 1,
-        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace,
+        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace, mask,
       );
       targetLabel = `${tile.name} 内部图层`;
     } else {
       const layer = findCanvasLayerById(next.layers, t.targetLayerId);
       if (!layer || layer.type !== 'pixel') { setTransform(null); return; }
       targetScale = layer.resolutionScale || 1;
+      const mask = selectionMask(selectionRef.current, 0, 0, targetScale);
       rasterizeAffine(
         layer.rgba, layer.width, layer.height, targetScale,
-        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace,
+        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace, mask,
       );
       targetLabel = layer.name;
       setActiveLayerId(layer.id);
@@ -564,8 +608,52 @@ export default function App() {
       return;
     }
     if (transformRef.current) cancelTransform();
-    const allowed = canPaintRef.current || nextTool === 'select' || nextTool === 'hand';
+    const allowed = canPaintRef.current || nextTool === 'select' || nextTool === 'hand' || nextTool === 'marquee';
     setTool(allowed ? nextTool : 'select');
+  }
+
+  function handleSelectAll() {
+    const current = docRef.current;
+    if (!current) return;
+    updateSelection([{ x: 0, y: 0, width: current.width, height: current.height }]);
+    setStatus(`已全选画布 (${current.width}×${current.height})，仅选区内像素可编辑`);
+  }
+
+  function handleDeselect() {
+    if (!selectionRef.current.length) return;
+    updateSelection(EMPTY_SELECTION);
+    setStatus('已取消选择');
+  }
+
+  function handleSelectionChange(rect: SelectionRect | null, mode: SelectionMode) {
+    if (!rect) {
+      if (mode === 'replace') { updateSelection(EMPTY_SELECTION); setStatus('已取消选择'); }
+      return;
+    }
+    updateSelection((prev) => {
+      if (mode === 'add') return addSelectionRect(prev, rect);
+      if (mode === 'subtract') return subtractSelectionRect(prev, rect);
+      return [rect];
+    });
+    setStatus(`选区 ${rect.width}×${rect.height} @ (${rect.x}, ${rect.y}) · 仅选区内像素可编辑 · Ctrl+D 取消`);
+  }
+
+  /** 油漆桶：填充当前激活层（或激活 Tile 内部层）的同色区域，选区外不改 */
+  function handleBucketFill(target: StrokeTarget, x: number, y: number) {
+    const current = docRef.current;
+    if (!current) return;
+    const next = cloneDocument(current);
+    const tile = target.kind === 'tile' ? getTileById(next, target.tileId) : undefined;
+    const layer = target.kind === 'tile'
+      ? findLayerById(tile?.layers ?? [], target.layerId)
+      : next.layers.find((l): l is PixelLayer => l.id === target.layerId && l.type === 'pixel');
+    if (!layer) return;
+    const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
+    const changed = floodFill(layer, x, y, foregroundRef.current, bucketToleranceRef.current, bucketContiguousRef.current, mask);
+    if (!changed) { setStatus('油漆桶：该处已是前景色或位于选区外，无像素被修改'); return; }
+    commit(next);
+    broadcastTiles(next, tile?.id ?? activeTileId);
+    setStatus(`油漆桶已填充${selectionRef.current.length ? '（仅限选区内）' : ''}`);
   }
 
   async function decodeImageFiles(files: File[]): Promise<{ source: TransformSource; name: string }[]> {
@@ -681,7 +769,7 @@ export default function App() {
     if (!doc) return;
     const layer = findCanvasLayerById(doc.layers, layerId);
     if (!layer || layer.type !== 'pixel') return;
-    translateLayer(layer, dx, dy);
+    translateLayer(layer, dx, dy, selectionMask(selectionRef.current, 0, 0, layer.resolutionScale || 1));
     setRenderTick((t) => t + 1);
   }
 
@@ -1005,7 +1093,9 @@ export default function App() {
       ? findLayerById(getTileById(doc, target.tileId)?.layers ?? [], target.layerId)
       : doc.layers.find((l): l is PixelLayer => l.id === target.layerId && l.type === 'pixel');
     if (!layer) return;
-    drawLine(layer, x, y, x, y, foregroundRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current);
+    const tile = target.kind === 'tile' ? getTileById(doc, target.tileId) : undefined;
+    const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
+    drawLine(layer, x, y, x, y, foregroundRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, mask);
     setRenderTick((t) => t + 1);
   }
 
@@ -1055,6 +1145,7 @@ export default function App() {
       const json = await loadDocument(doc.savePath);
       const loaded = deserializeDocument(json);
       loaded.id = doc.id;
+      setSelectionByDoc((prev) => ({ ...prev, [doc.id]: EMPTY_SELECTION }));
       historyRef.current.clear();
       setDocuments((prev) => prev.map((d) => (d.id === loaded.id ? loaded : d)));
       docRef.current = loaded;
@@ -1103,15 +1194,19 @@ export default function App() {
         else if (key === 'escape') { e.preventDefault(); cancelTransform(); }
         return;
       }
-      if (ctrl) setTempSelect(key !== 't' && key !== 'v' && key !== 'c');
+      if (ctrl) setTempSelect(key !== 't' && key !== 'v' && key !== 'c' && key !== 'a' && key !== 'd');
       if (ctrl && key === 't') { e.preventDefault(); beginLayerTransform(); }
       else if (ctrl && key === 'c') { e.preventDefault(); handleCopyLayer(); }
       else if (ctrl && key === 'v') { /* 由 paste 事件处理剪贴板图片与内部像素 */ }
       else if (ctrl && key === 'z') { e.preventDefault(); handleUndo(); }
       else if (ctrl && key === 'y') { e.preventDefault(); handleRedo(); }
       else if (ctrl && key === 's') { e.preventDefault(); void handleSave(); }
-      else if (ctrl && key === 'd') { e.preventDefault(); handleCloneTile(); }
+      else if (ctrl && key === 'a') { e.preventDefault(); handleSelectAll(); }
+      else if (ctrl && key === 'd') { e.preventDefault(); if (selectionRef.current.length) handleDeselect(); else handleCloneTile(); }
+      else if (!ctrl && key === 'escape') { if (selectionRef.current.length) { e.preventDefault(); handleDeselect(); } }
       else if (!ctrl && key === 'v') setTool('select');
+      else if (!ctrl && key === 'm') setTool('marquee');
+      else if (!ctrl && key === 'g' && canPaintRef.current) setTool('bucket');
       else if (!ctrl && key === 'h') setTool('hand');
       else if (!ctrl && key === 'b' && canPaintRef.current) setTool('brush');
       else if (!ctrl && key === 'e' && canPaintRef.current) setTool('eraser');
@@ -1132,7 +1227,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (!canPaint && (tool === 'brush' || tool === 'eraser' || tool === 'picker')) setTool('select');
+    if (!canPaint && (tool === 'brush' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) setTool('select');
   }, [canPaint, tool]);
 
   useEffect(() => {
@@ -1276,11 +1371,14 @@ export default function App() {
         { label: '撤销  Ctrl+Z', action: handleUndo, disabled: !historyStateRef.current.canUndo },
         { label: '重做  Ctrl+Y', action: handleRedo, disabled: !historyStateRef.current.canRedo },
         { label: 'divider', divider: true },
+        { label: '全选  Ctrl+A', action: handleSelectAll, disabled: !doc },
+        { label: '取消选择  Ctrl+D / Esc', action: handleDeselect, disabled: !selection.length },
+        { label: 'divider', divider: true },
         { label: '自由变换  Ctrl+T', action: beginLayerTransform, disabled: !doc || !activeLayer || activeLayer.type !== 'pixel' || !!transform },
         { label: '复制图层像素  Ctrl+C', action: handleCopyLayer, disabled: !doc || !activeLayer || activeLayer.type !== 'pixel' },
         { label: '粘贴  Ctrl+V', action: () => internalClipboardRef.current && pasteInternalSource(internalClipboardRef.current), disabled: !doc || !internalClipboardRef.current },
         { label: 'divider', divider: true },
-        { label: '复制 Tile  Ctrl+D', action: handleCloneTile, disabled: !activeTile },
+        { label: '复制 Tile', action: handleCloneTile, disabled: !activeTile },
         { label: '删除 Tile', action: handleDeleteTile, disabled: !activeTile },
         { label: 'divider', divider: true },
         { label: '首选项…', action: () => void openSettingsWindow() },
@@ -1344,19 +1442,21 @@ export default function App() {
         tool={transform ? 'transform' : tool}
         disabled={!doc}
         canPaint={canPaint}
-        scale={editorView.scale}
-        showGrid={doc?.showGrid ?? true}
         brushSize={brushSize}
         brushShape={brushShape}
         transformSampling={transformSampling}
+        hasSelection={selection.length > 0}
+        bucketTolerance={bucketTolerance}
+        bucketContiguous={bucketContiguous}
+        onSelectAll={handleSelectAll}
+        onDeselect={handleDeselect}
+        onBucketToleranceChange={setBucketTolerance}
+        onBucketContiguousChange={setBucketContiguous}
         onTransformSamplingChange={handleTransformSamplingChange}
         onTransformCommit={commitTransform}
         onTransformCancel={cancelTransform}
         onBrushSizeChange={setBrushSize}
         onBrushShapeChange={setBrushShape}
-        onToggleGrid={() => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; })}
-        onZoomIn={() => sendViewCommand('in')}
-        onZoomOut={() => sendViewCommand('out')}
         onFit={() => sendViewCommand('fit')}
         onZoom100={() => sendViewCommand('100')}
         onSelectTool={handleSelectTool}
@@ -1408,6 +1508,9 @@ export default function App() {
               tempSelect={tempSelect}
               canPaint={canPaint}
               transform={transform}
+              selection={selection}
+              onSelectionChange={handleSelectionChange}
+              onBucketFill={handleBucketFill}
               checkerSize={checkerSize}
               gridSize={gridSize}
               viewCommand={viewCommand}

@@ -83,5 +83,15 @@ export interface CanvasDocument extends CanvasBase<CanvasLayer> {
   savePath: string;
 }
 
-export type EditorTool = 'select' | 'hand' | 'brush' | 'picker' | 'eraser' | 'transform';
+export type EditorTool = 'select' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'picker' | 'eraser' | 'transform';
 export type BrushShape = 'circle' | 'square' | 'line';
+
+/** 矩形选区：画布世界像素坐标，范围 [x, x+width) × [y, y+height)，并集语义 */
+export interface SelectionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type SelectionMode = 'replace' | 'add' | 'subtract';

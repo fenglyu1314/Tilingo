@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { affineCorners, brushMask, compositeCanvas, findLayerById, hitTile, isReferenceLayer, readPixel } from '../model/document';
-import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, Id, PixelLayer, RGBA, TileInstance, TransformSession, ViewTransform } from '../types';
+import { affineCorners, brushMask, compositeCanvas, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints } from '../model/document';
+import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, Id, PixelLayer, RGBA, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { rgbaToCss, rgbaToHex, sameRgba } from '../ui/ColorPicker';
 import { Ruler } from '../ui/Ruler';
 import { useTheme } from '../theme/store';
@@ -25,6 +25,8 @@ export interface EditorPanelProps {
   tempSelect: boolean;
   canPaint: boolean;
   transform: TransformSession | null;
+  /** 当前画布的选区（世界像素坐标） */
+  selection: SelectionRect[];
   /** 透明底棋盘格单格边长（文档像素） */
   checkerSize: number;
   /** 网格辅助线间距（像素，0 关闭），全局设置 */
@@ -42,6 +44,8 @@ export interface EditorPanelProps {
   onStrokeStart: () => void;
   onStrokeMove: (target: StrokeTarget, x: number, y: number) => void;
   onStrokeEnd: () => void;
+  onSelectionChange: (rect: SelectionRect | null, mode: SelectionMode) => void;
+  onBucketFill: (target: StrokeTarget, x: number, y: number) => void;
   onPickColor: (color: RGBA) => void;
   onStatus: (text: string) => void;
   onViewChange: (view: ViewTransform) => void;
@@ -56,6 +60,7 @@ type DragState =
   | { kind: 'move'; tileId: Id; offsetX: number; offsetY: number }
   | { kind: 'move-layer'; layerId: Id; scale: number; startWx: number; startWy: number; appliedDx: number; appliedDy: number }
   | { kind: 'stroke'; target: StrokeTarget; lastX: number; lastY: number }
+  | { kind: 'marquee'; startWx: number; startWy: number; mode: SelectionMode }
   | { kind: 'transform'; handle: number | 'move'; startWx: number; startWy: number; startMatrix: AffineMatrix }
   | { kind: 'transform-rotate'; centerX: number; centerY: number; startAngle: number; startMatrix: AffineMatrix };
 
@@ -205,6 +210,7 @@ export function EditorPanel(props: EditorPanelProps) {
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [hover, setHover] = useState<{ wx: number; wy: number; tile: TileInstance | null } | null>(null);
   const [pickerPreview, setPickerPreview] = useState<{ color: RGBA; clientX: number; clientY: number } | null>(null);
+  const [marqueeDraft, setMarqueeDraft] = useState<SelectionRect | null>(null);
   useEffect(() => { setPickerPreview(null); }, [tool, canPaint, transform]);
 
   useEffect(() => {
@@ -442,6 +448,7 @@ export function EditorPanel(props: EditorPanelProps) {
     const activeLayer = doc.layers.find((l) => l.id === activeLayerId);
     if (hover && activeLayer?.visible && canPaint && !transform
       && effectiveTool !== 'hand' && effectiveTool !== 'select'
+      && effectiveTool !== 'marquee' && effectiveTool !== 'bucket'
       && hover.wx >= 0 && hover.wy >= 0 && hover.wx < doc.width && hover.wy < doc.height) {
       const tile = activeLayer.type === 'tile' && hover.tile && activeLayer.tiles.some((t) => t.id === hover.tile!.id)
         ? hover.tile
@@ -456,6 +463,7 @@ export function EditorPanel(props: EditorPanelProps) {
           const wx = cx + cell.dx;
           const wy = cy + cell.dy;
           if (wx < 0 || wy < 0 || wx >= doc.width || wy >= doc.height) continue;
+          if (props.selection.length && !inSelection(props.selection, wx, wy)) continue;
           const x = ox + wx * s + 0.5;
           const y = oy + wy * s + 0.5;
           ctx.fillRect(x, y, s - 1, s - 1);
@@ -463,7 +471,7 @@ export function EditorPanel(props: EditorPanelProps) {
         }
       }
     }
-  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, theme]);
+  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, theme]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -558,6 +566,16 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
 
+    if (effectiveTool === 'marquee') {
+      dragRef.current = {
+        kind: 'marquee', startWx: wx, startWy: wy,
+        mode: e.shiftKey ? 'add' : e.altKey ? 'subtract' : 'replace',
+      };
+      setMarqueeDraft(null);
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+      return;
+    }
+
     if (!canPaint) return;
 
     // 裁切范围内绘制；目标由当前唯一激活图层决定
@@ -572,6 +590,11 @@ export function EditorPanel(props: EditorPanelProps) {
     const tileForTarget = target.kind === 'tile' ? activeTileOf(doc, target.tileId) : undefined;
     const px = tileForTarget ? Math.floor(wx - tileForTarget.x) : Math.floor(wx);
     const py = tileForTarget ? Math.floor(wy - tileForTarget.y) : Math.floor(wy);
+    if (effectiveTool === 'bucket') {
+      if (px < 0 || py < 0 || px >= (tileForTarget?.width ?? doc.width) || py >= (tileForTarget?.height ?? doc.height)) return;
+      p.onBucketFill(target, px, py);
+      return;
+    }
     p.onStrokeStart();
     dragRef.current = { kind: 'stroke', target, lastX: px, lastY: py };
     p.onStrokeMove(target, px, py);
@@ -618,6 +641,8 @@ export function EditorPanel(props: EditorPanelProps) {
       let delta = Math.atan2(wy - drag.centerY, wx - drag.centerX) - drag.startAngle;
       if (e.shiftKey) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12);
       p.onTransformMatrixChange(rotateMatrix(drag.startMatrix, drag.centerX, drag.centerY, delta));
+    } else if (drag.kind === 'marquee') {
+      setMarqueeDraft(selectionRectFromPoints(drag.startWx, drag.startWy, wx, wy, doc.width, doc.height));
     } else if (drag.kind === 'stroke') {
       const tile = drag.target.kind === 'tile' ? activeTileOf(doc, drag.target.tileId) : undefined;
       const x1 = Math.floor(wx - (tile?.x ?? 0));
@@ -644,7 +669,12 @@ export function EditorPanel(props: EditorPanelProps) {
   function handlePointerUp(e: React.PointerEvent<HTMLCanvasElement>) {
     const drag = dragRef.current;
     if (!drag) return;
-    if (drag.kind === 'move') propsRef.current.onMoveTileEnd();
+    if (drag.kind === 'marquee') {
+      const { sx, sy } = localPoint(e);
+      const { x: wx, y: wy } = screenToWorld(view, sx, sy);
+      propsRef.current.onSelectionChange(selectionRectFromPoints(drag.startWx, drag.startWy, wx, wy, doc.width, doc.height), drag.mode);
+      setMarqueeDraft(null);
+    } else if (drag.kind === 'move') propsRef.current.onMoveTileEnd();
     else if (drag.kind === 'move-layer') propsRef.current.onMoveLayerEnd();
     else if (drag.kind === 'stroke') propsRef.current.onStrokeEnd();
     dragRef.current = null;
@@ -657,7 +687,8 @@ export function EditorPanel(props: EditorPanelProps) {
       ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab')
       : effectiveTool === 'select'
         ? (dragRef.current?.kind === 'move' || dragRef.current?.kind === 'move-layer' ? 'move' : 'default')
-        : canPaint ? 'crosshair' : 'not-allowed';
+        : effectiveTool === 'marquee' || effectiveTool === 'bucket' ? 'crosshair'
+          : canPaint ? 'crosshair' : 'not-allowed';
 
   return (
     <div className="editor-stage">
@@ -676,9 +707,22 @@ export function EditorPanel(props: EditorPanelProps) {
           onContextMenu={handleContextMenu}
           onPointerLeave={() => { setHover(null); setPickerPreview(null); }}
         />
+        {[...props.selection, ...(marqueeDraft ? [marqueeDraft] : [])].map((r, i) => (
+          <div
+            key={i}
+            className="selection-march"
+            style={{
+              left: view.offsetX + r.x * view.scale,
+              top: view.offsetY + r.y * view.scale,
+              width: r.width * view.scale,
+              height: r.height * view.scale,
+            }}
+          />
+        ))}
         <div className="viewport-hint">
           {transform ? '自由变换：拖动 8 手柄缩放 · 框外旋转 · 框内移动 · Shift 切换比例/15° · Enter 提交 · Esc 取消 · '
             : tempSelect ? 'Ctrl 临时选择/移动 · ' : ''}
+          {props.selection.length ? '仅选区内像素可编辑 · Ctrl+D / Esc 取消选择 · ' : ''}
           当前图层：{doc.layers.find((l) => l.id === activeLayerId)?.name ?? '—'} · 滚轮缩放 · 空格/中键平移
         </div>
       </div>
