@@ -1,6 +1,7 @@
+import { useEffect, useRef, useState } from 'react';
 import type { BrushShape, EditorTool, SelectionMode } from '../types';
 import { Icon, type IconName } from './icons';
-import { useShortcuts, type ShortcutId } from '../ipc/shortcuts';
+import { isModifierHeld, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 
 const SELECTION_MODES = (k: (id: ShortcutId) => string): { mode: SelectionMode; icon: IconName; label: string; title: string }[] => [
   { mode: 'replace', icon: 'selectionNew', label: '新选区', title: '新选区：拖拽范围替换当前选区' },
@@ -37,7 +38,30 @@ export interface ToolOptionsBarProps {
 export function ToolOptionsBar(props: ToolOptionsBarProps) {
   // 选项文案中的按键随首选项「快捷键」配置变化（D-033）
   const sc = useShortcuts();
+  const scRef = useRef(sc);
+  scRef.current = sc;
   const k = (id: ShortcutId) => sc[id] ?? '未设置';
+  // 拖动修饰键按下时临时高亮对应选区模式，优先级与 EditorPanel 的框选判定一致（Shift 加选 > Alt 减选）
+  const [heldModifierMode, setHeldModifierMode] = useState<SelectionMode | null>(null);
+  useEffect(() => {
+    const update = (e: KeyboardEvent) => {
+      const current = scRef.current;
+      setHeldModifierMode(
+        isModifierHeld(current['mod.selectAdd'], e) ? 'add'
+          : isModifierHeld(current['mod.selectSubtract'], e) ? 'subtract' : null,
+      );
+    };
+    const clear = () => setHeldModifierMode(null);
+    window.addEventListener('keydown', update);
+    window.addEventListener('keyup', update);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('keydown', update);
+      window.removeEventListener('keyup', update);
+      window.removeEventListener('blur', clear);
+    };
+  }, []);
+  const effectiveSelectionMode = heldModifierMode ?? props.selectionMode;
   return (
     <div className={`tool-options-bar ${props.disabled ? 'disabled' : ''}`}>
       <label className="option-field">
@@ -69,13 +93,13 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
               <button
                 key={m.mode}
                 type="button"
-                className={`icon-btn ${props.selectionMode === m.mode ? 'active' : ''}`}
+                className={`icon-btn selection-mode-btn ${effectiveSelectionMode === m.mode ? 'active' : ''}`}
                 disabled={props.disabled}
                 onClick={() => props.onSelectionModeChange(m.mode)}
                 title={m.title}
                 aria-label={m.label}
-                aria-pressed={props.selectionMode === m.mode}
-              ><Icon name={m.icon} size={14} /></button>
+                aria-pressed={effectiveSelectionMode === m.mode}
+              ><Icon name={m.icon} viewBox="0.8 0.8 14.4 14.4" /></button>
             ))}
           </span>
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title={`全选画布 (${k('edit.selectAll')})`}>全选</button>

@@ -83,6 +83,8 @@ export interface EditorPanelProps {
   onPickColor: (color: RGBA, target: StrokeColorSource) => void;
   onStatus: (text: string) => void;
   onViewChange: (view: ViewTransform) => void;
+  /** 视口尺寸与变换同步，供外部粘贴计算「视图中心」世界坐标 */
+  onViewportChange?: (view: ViewTransform, width: number, height: number) => void;
   onHoverInfo: (info: HoverInfo) => void;
   onTransformMatrixChange: (matrix: AffineMatrix) => void;
   onTransformCommit: () => void;
@@ -512,7 +514,10 @@ export function EditorPanel(props: EditorPanelProps) {
     return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', blur); };
   }, []);
 
-  useEffect(() => { props.onViewChange(view); }, [view]);
+  useEffect(() => {
+    props.onViewChange(view);
+    props.onViewportChange?.(view, size.width, size.height);
+  }, [view, size.width, size.height]);
   useEffect(() => {
     const tile = hover?.tile ?? null;
     props.onHoverInfo({
@@ -1204,7 +1209,7 @@ export function EditorPanel(props: EditorPanelProps) {
           {transform ? `自由变换${transform.selection ? '（选区内容 · 选区随变换）' : ''}：角锚点缩放 · 边锚点单向缩放 · 边锚点外斜切 · 其余框外旋转 · 框内移动 · ${key('mod.transformConstrain')} 切换等比/15° · ${key('mod.transformCenter')} 以中心 · ${key('transform.commit')} 提交 · ${key('transform.cancel')} 取消 · `
             : tempSelect ? `${key('hold.tempSelect')} 临时选择/移动 · `
               : effectiveTool === 'picker' && supportsTempPicker(tool) ? `${key('hold.tempPicker')} 临时吸管 · ` : ''}
-          {props.floating ? `${props.floating.cut ? '移动选区像素' : '悬浮像素'}：拖动调整 · 取消选择或创建新选区时写入 · ${key('edit.deletePixels')} 丢弃 · ` : ''}
+          {props.floating ? `${props.floating.cut ? '移动选区像素' : '悬浮像素'}：拖动调整 · 取消选择或创建新选区时写入 · ${key('edit.deletePixels')} 删除 · ` : ''}
           {props.selection ? `仅选区内像素可编辑 · ${key('edit.deselect')} / ${key('edit.escape')} 取消选择 · ` : ''}
           {isoTile ? `Tile 单独编辑 · 双击 Tile 外或 ${key('edit.escape')} 返回父画布 · ` : ''}
           当前图层：{(isoTile ? isoLayer?.name : doc.layers.find((l) => l.id === activeLayerId)?.name) ?? '—'} · 滚轮缩放 · {key('hold.pan')}/中键平移

@@ -83,10 +83,10 @@ const ICONS: Record<IconName, readonly IconPath[]> = {
   ],
 };
 
-export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+export function Icon({ name, size = 16, viewBox = '0 0 16 16' }: { name: IconName; size?: number; viewBox?: string }) {
   return (
     <svg
-      width={size} height={size} viewBox="0 0 16 16"
+      width={size} height={size} viewBox={viewBox}
       stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round"
       focusable="false" aria-hidden="true"
     >

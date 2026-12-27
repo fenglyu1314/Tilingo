@@ -1037,6 +1037,195 @@ fn close_panel_window(app: AppHandle, panel: String) -> Result<(), String> {
     Ok(())
 }
 
+// 系统剪贴板（Win32 原生 API，不新增依赖）：写入 CF_DIB 供其他程序读取，并附自定义格式标记，
+// 使回到应用后能判断系统剪贴板是否仍保留本应用的复制内容；外部复制会自动清空标记。
+#[cfg(target_os = "windows")]
+mod system_clipboard {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::thread;
+    use std::time::Duration;
+
+    type HANDLE = *mut c_void;
+    const CF_DIB: u32 = 8;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const MARKER_FORMAT: &str = "TilingoClipboardMarker";
+
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hWnd: HANDLE) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(uFormat: u32, hData: HANDLE) -> HANDLE;
+        fn GetClipboardData(uFormat: u32) -> HANDLE;
+        fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(uFormat: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> HANDLE;
+        fn GlobalLock(hMem: HANDLE) -> *mut c_void;
+        fn GlobalUnlock(hMem: HANDLE) -> i32;
+        fn GlobalFree(hMem: HANDLE) -> HANDLE;
+        fn GlobalSize(hMem: HANDLE) -> usize;
+    }
+
+    fn marker_format() -> u32 {
+        let name: Vec<u16> = MARKER_FORMAT.encode_utf16().chain(Some(0)).collect();
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    }
+
+    fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::with_capacity(input.len() / 4 * 3);
+        let mut acc: u32 = 0;
+        let mut bits = 0;
+        for &b in input.as_bytes() {
+            if b == b'=' { break; }
+            let v = TABLE.iter().position(|&c| c == b).ok_or("无效的 base64 数据")? as u32;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_retry(hwnd: HANDLE) -> Result<(), String> {
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(hwnd) } != 0 { return Ok(()); }
+            thread::sleep(Duration::from_millis(15));
+        }
+        Err("无法打开系统剪贴板".into())
+    }
+
+    /// 把 RGBA 像素以 32bpp CF_DIB（自下而上 BGRA）写入系统剪贴板，并写入自定义标记
+    pub fn write_pixels(hwnd: HANDLE, rgba_base64: &str, width: u32, height: u32, marker: &str) -> Result<(), String> {
+        let rgba = decode_base64(rgba_base64)?;
+        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+            return Err("像素缓冲尺寸无效".into());
+        }
+        let header = BITMAPINFOHEADER {
+            bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            bi_width: width as i32,
+            bi_height: height as i32, // 正值表示自下而上，兼容所有 DIB 读取方
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        let mut dib = Vec::with_capacity(header.bi_size as usize + rgba.len());
+        unsafe {
+            let p = &header as *const BITMAPINFOHEADER as *const u8;
+            dib.extend_from_slice(std::slice::from_raw_parts(p, header.bi_size as usize));
+        }
+        for y in (0..height as usize).rev() {
+            for x in 0..width as usize {
+                let si = (y * width as usize + x) * 4;
+                dib.extend_from_slice(&[rgba[si + 2], rgba[si + 1], rgba[si], rgba[si + 3]]);
+            }
+        }
+        let marker_utf16: Vec<u16> = marker.encode_utf16().chain(Some(0)).collect();
+        let marker_bytes: Vec<u8> = marker_utf16.iter().flat_map(|c| c.to_le_bytes()).collect();
+
+        unsafe {
+            open_retry(hwnd)?;
+            if EmptyClipboard() == 0 { CloseClipboard(); return Err("无法清空系统剪贴板".into()); }
+            let fmt = marker_format();
+            let dib_mem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+            let marker_mem = GlobalAlloc(GMEM_MOVEABLE, marker_bytes.len());
+            if dib_mem.is_null() || marker_mem.is_null() {
+                if !dib_mem.is_null() { GlobalFree(dib_mem); }
+                if !marker_mem.is_null() { GlobalFree(marker_mem); }
+                CloseClipboard();
+                return Err("无法分配系统剪贴板内存".into());
+            }
+            let dib_ptr = GlobalLock(dib_mem) as *mut u8;
+            ptr::copy_nonoverlapping(dib.as_ptr(), dib_ptr, dib.len());
+            GlobalUnlock(dib_mem);
+            let marker_ptr = GlobalLock(marker_mem) as *mut u8;
+            ptr::copy_nonoverlapping(marker_bytes.as_ptr(), marker_ptr, marker_bytes.len());
+            GlobalUnlock(marker_mem);
+            if SetClipboardData(CF_DIB, dib_mem).is_null() { GlobalFree(dib_mem); CloseClipboard(); return Err("无法写入 CF_DIB".into()); }
+            if SetClipboardData(fmt, marker_mem).is_null() { GlobalFree(marker_mem); CloseClipboard(); return Err("无法写入剪贴板标记".into()); }
+            CloseClipboard();
+        }
+        Ok(())
+    }
+
+    /// 读取本应用标记；系统剪贴板被外部程序覆盖时标记消失，返回空串
+    pub fn read_marker(hwnd: HANDLE) -> Result<String, String> {
+        unsafe {
+            open_retry(hwnd)?;
+            let fmt = marker_format();
+            if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 { CloseClipboard(); return Ok(String::new()); }
+            let h = GetClipboardData(fmt);
+            if h.is_null() { CloseClipboard(); return Ok(String::new()); }
+            let len = GlobalSize(h) / 2;
+            let p = GlobalLock(h) as *const u16;
+            let text = if p.is_null() || len == 0 {
+                String::new()
+            } else {
+                String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+                    .trim_end_matches('\0')
+                    .to_string()
+            };
+            GlobalUnlock(h);
+            CloseClipboard();
+            Ok(text)
+        }
+    }
+}
+
+#[tauri::command]
+fn write_clipboard_pixels(window: tauri::Window, rgba_base64: String, width: u32, height: u32, marker: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as *mut std::ffi::c_void;
+        system_clipboard::write_pixels(hwnd, &rgba_base64, width, height, &marker)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, rgba_base64, width, height, marker);
+        Err("系统剪贴板写入仅支持 Windows".into())
+    }
+}
+
+#[tauri::command]
+fn read_clipboard_marker(window: tauri::Window) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as *mut std::ffi::c_void;
+        system_clipboard::read_marker(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        Ok(String::new())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1086,7 +1275,9 @@ pub fn run() {
             load_settings,
             save_settings,
             load_shortcuts,
-            save_shortcuts
+            save_shortcuts,
+            write_clipboard_pixels,
+            read_clipboard_marker
         ])
         .run(tauri::generate_context!())
         .expect("Tilingo 应用启动失败");

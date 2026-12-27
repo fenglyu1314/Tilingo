@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
-import { isTauri, loadDocument, saveDocument } from './ipc/commands';
+import { isTauri, loadDocument, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
 import {
   bytesToBase64,
   emitTilesUpdated,
@@ -95,6 +95,15 @@ import {
 
 interface ClipboardPixels extends TransformSource {
   scale: number;
+  /** 复制时选区包围盒在画布世界坐标中的左上角，供偏移 / 原地粘贴定位 */
+  originX: number;
+  originY: number;
+  /** 复制时的选区位图（世界坐标）；null 表示整层复制 */
+  selection: SelectionMask | null;
+  /** 是否来自剪切（源像素已清除并独立记撤销） */
+  cut: boolean;
+  /** 写入系统剪贴板时附带的标记；空串表示系统剪贴板不可写，仅软件内可用 */
+  marker: string;
 }
 
 /** PS 式面板拖动状态：index 为停靠列插入位置，null 表示松手将脱离（D-025） */
@@ -131,6 +140,7 @@ interface ImportQueueItem {
   visualHeight: number;
   destination?: PasteDestination; // 无则导入为新参考图图层
   scale?: number;
+  centerWorld?: { x: number; y: number }; // 外部粘贴无坐标时的落点（视口中心）
 }
 import { ContextMenu, ModalDialog, type ContextMenuItem } from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
@@ -185,6 +195,12 @@ export default function App() {
   const [renderTick, setRenderTick] = useState(0);
   const [status, setStatus] = useState('就绪');
   const [editorView, setEditorView] = useState<ViewTransform>({ scale: 2, offsetX: 80, offsetY: 80 });
+  const viewportRef = useRef({ view: editorView, width: 800, height: 600 });
+  /** 当前视口中心对应的画布世界坐标（无坐标的外部粘贴落点） */
+  const viewCenterWorld = (): { x: number; y: number } => {
+    const { view, width, height } = viewportRef.current;
+    return { x: (width / 2 - view.offsetX) / view.scale, y: (height / 2 - view.offsetY) / view.scale };
+  };
   const [hoverInfo, setHoverInfo] = useState<HoverInfo>({ worldX: null, worldY: null, pixelX: null, pixelY: null });
   const [viewCommand, setViewCommand] = useState<ViewCommand | undefined>(undefined);
   const [transform, setTransform] = useState<TransformSession | null>(null);
@@ -211,6 +227,9 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importQueueRef = useRef<ImportQueueItem[]>([]);
   const internalClipboardRef = useRef<ClipboardPixels | null>(null);
+  const clipboardWriteRef = useRef<Promise<void> | null>(null);
+  const clipboardSeqRef = useRef(0);
+  const pasteInPlaceGuardRef = useRef(0);
   const toolBeforeTransformRef = useRef<EditorTool>('select');
   const commandSeq = useRef(0);
   const historyRef = useRef(new History<CanvasDocument>(100));
@@ -675,20 +694,27 @@ export default function App() {
     setTransform((prev) => (prev ? { ...prev, matrix } : null));
   }
 
-  function startImportTransform(targetDoc: CanvasDocument, source: TransformSource, scale: number, name: string) {
+  function startImportTransform(
+    targetDoc: CanvasDocument, source: TransformSource, scale: number, name: string,
+    centerWorld?: { x: number; y: number },
+  ) {
     const layer = createReferenceLayer(targetDoc, scale, name.replace(/\.[^.]+$/, '').slice(0, 40) || '参考图');
     const fit = Math.min(targetDoc.width / source.width, targetDoc.height / source.height, 1);
     const w = source.width * fit;
     const h = source.height * fit;
     setTransform({
       source,
-      matrix: { a: w, b: 0, c: 0, d: h, e: (targetDoc.width - w) / 2, f: (targetDoc.height - h) / 2 },
+      matrix: {
+        a: w, b: 0, c: 0, d: h,
+        e: centerWorld ? centerWorld.x - w / 2 : (targetDoc.width - w) / 2,
+        f: centerWorld ? centerWorld.y - h / 2 : (targetDoc.height - h) / 2,
+      },
       targetLayerId: layer.id,
       replace: true,
       beforeDoc: cloneDocument(targetDoc),
       newLayer: layer,
     });
-    sendViewCommand('fit');
+    if (!centerWorld) sendViewCommand('fit');
     setStatus(`已导入 ${source.width}×${source.height}，调整后按 ${keyLabel('transform.commit')} 栅格化到 ${scale}× 参考图图层`);
   }
 
@@ -724,19 +750,24 @@ export default function App() {
   function startPasteSession(
     targetDoc: CanvasDocument, source: TransformSource,
     visualWidth: number, visualHeight: number, dest: PasteDestination, name = '图片',
+    centerWorld?: { x: number; y: number },
   ) {
     const fit = Math.min(dest.width / visualWidth, dest.height / visualHeight, 1);
     const w = visualWidth * fit;
     const h = visualHeight * fit;
     setTransform({
       source,
-      matrix: { a: w, b: 0, c: 0, d: h, e: dest.originX + (dest.width - w) / 2, f: dest.originY + (dest.height - h) / 2 },
+      matrix: {
+        a: w, b: 0, c: 0, d: h,
+        e: centerWorld ? centerWorld.x - w / 2 : dest.originX + (dest.width - w) / 2,
+        f: centerWorld ? centerWorld.y - h / 2 : dest.originY + (dest.height - h) / 2,
+      },
       targetLayerId: dest.kind === 'canvas' ? dest.layerId : '',
       targetTile: dest.kind === 'tile' ? { tileId: dest.tileId!, layerId: dest.layerId } : undefined,
       replace: false,
       beforeDoc: cloneDocument(targetDoc),
     });
-    sendViewCommand('fit');
+    if (!centerWorld) sendViewCommand('fit');
     setStatus(`已粘贴 ${name} 到「${dest.label}」：调整后按 ${keyLabel('transform.commit')} 栅格化，${keyLabel('transform.cancel')} 取消`);
   }
 
@@ -797,9 +828,9 @@ export default function App() {
     const queued = importQueueRef.current.shift();
     if (queued) {
       if (queued.destination) {
-        startPasteSession(next, queued.source, queued.visualWidth, queued.visualHeight, queued.destination, queued.name);
+        startPasteSession(next, queued.source, queued.visualWidth, queued.visualHeight, queued.destination, queued.name, queued.centerWorld);
       } else if (!t.targetTile) {
-        startImportTransform(next, queued.source, queued.scale ?? t.newLayer?.resolutionScale ?? 2, queued.name);
+        startImportTransform(next, queued.source, queued.scale ?? t.newLayer?.resolutionScale ?? 2, queued.name, queued.centerWorld);
       }
     } else {
       setStatus(`已栅格化到「${targetLabel}」（${targetScale}×）`);
@@ -862,11 +893,12 @@ export default function App() {
 
   /** Delete：清除当前激活图层（或激活 Tile 实例内部图层）在选区内的像素 */
   function handleDeleteSelectionPixels() {
-    // 悬浮期间 Delete 丢弃悬浮像素，选区留在当前位置（D-032）；移动时即删除被剪切的内容
+    // 悬浮期间 Delete 直接删除悬浮像素及其选区（D-032）；移动时即删除被剪切的内容
     if (floatingRef.current) {
       const cut = floatingRef.current.cut;
       discardFloating(false);
-      setStatus(cut ? '已丢弃移动的像素' : '已丢弃悬浮像素');
+      updateSelection(EMPTY_SELECTION);
+      setStatus(cut ? '已删除移动的像素' : '已删除悬浮像素');
       return;
     }
     const current = docRef.current;
@@ -942,8 +974,8 @@ export default function App() {
     return decoded;
   }
 
-  /** 通用粘贴：写入当前激活的可编辑像素层或 Tile 内部层，无目标时才新建参考图图层 */
-  async function importImageFiles(files: File[]) {
+  /** 通用粘贴：写入当前激活的可编辑像素层或 Tile 内部层，无目标时才新建参考图图层；centerWorld 为空时按画布居中 */
+  async function importImageFiles(files: File[], centerWorld?: { x: number; y: number }) {
     const current = docRef.current;
     if (!current || !files.length) return;
     const decoded = await decodeImageFiles(files);
@@ -953,48 +985,18 @@ export default function App() {
     toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
     if (dest) {
       importQueueRef.current = decoded.slice(1).map((d) => ({
-        ...d, visualWidth: d.source.width, visualHeight: d.source.height, destination: dest,
+        ...d, visualWidth: d.source.width, visualHeight: d.source.height, destination: dest, centerWorld,
       }));
-      startPasteSession(current, decoded[0].source, decoded[0].source.width, decoded[0].source.height, dest, decoded[0].name);
+      startPasteSession(current, decoded[0].source, decoded[0].source.width, decoded[0].source.height, dest, decoded[0].name, centerWorld);
     } else {
       importQueueRef.current = decoded.slice(1).map((d) => ({
-        ...d, visualWidth: d.source.width, visualHeight: d.source.height, scale,
+        ...d, visualWidth: d.source.width, visualHeight: d.source.height, scale, centerWorld,
       }));
-      startImportTransform(current, decoded[0].source, scale, decoded[0].name);
+      startImportTransform(current, decoded[0].source, scale, decoded[0].name, centerWorld);
     }
   }
 
-  function pasteInternalSource(clip: ClipboardPixels) {
-    const current = docRef.current;
-    if (!current) return;
-    if (isTileLayerActive(current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
-    const dest = getPasteDestination(current);
-    const scale = dest ? dest.scale : Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
-    const dstWidth = Math.max(1, Math.round(clip.width * scale / clip.scale));
-    const dstHeight = Math.max(1, Math.round(clip.height * scale / clip.scale));
-    const rgba = resampleRgba(clip.rgba, clip.width, clip.height, dstWidth, dstHeight);
-    const source: TransformSource = { rgba, width: dstWidth, height: dstHeight };
-    const visualWidth = clip.width / clip.scale;
-    const visualHeight = clip.height / clip.scale;
-    toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
-    if (dest) {
-      startPasteSession(current, source, visualWidth, visualHeight, dest, '图层像素');
-    } else {
-      const layer = createReferenceLayer(current, scale, `参考图 ${scale}×`);
-      const fit = Math.min(current.width / visualWidth, current.height / visualHeight, 1);
-      setTransform({
-        source,
-        matrix: { a: visualWidth * fit, b: 0, c: 0, d: visualHeight * fit, e: (current.width - visualWidth * fit) / 2, f: (current.height - visualHeight * fit) / 2 },
-        targetLayerId: layer.id,
-        replace: true,
-        beforeDoc: cloneDocument(current), newLayer: layer,
-      });
-      sendViewCommand('fit');
-      setStatus(`已粘贴到 ${scale}× 参考图图层：按 ${keyLabel('transform.commit')} 栅格化，${keyLabel('transform.cancel')} 取消`);
-    }
-  }
-
-  /** 粘贴快捷键非 Ctrl+V 时：主动读取系统剪贴板图片，读不到或不支持时回退内部剪贴板（D-033） */
+  /** 粘贴快捷键非 Ctrl+V 时：主动读取系统剪贴板图片（WebView 不支持 Clipboard API 时仅能走 Ctrl+V 原生 paste 事件） */
   async function pasteFromSystemClipboard() {
     if (isTileLayerActive(docRef.current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
     const files: File[] = [];
@@ -1004,38 +1006,166 @@ export default function App() {
         if (type) files.push(new File([await item.getType(type)], 'clipboard', { type }));
       }
     } catch {
-      /* WebView 未授权或不支持 Clipboard API 时回退内部剪贴板 */
+      /* WebView 未授权或不支持 Clipboard API */
     }
-    if (files.length) { void importImageFiles(files); return; }
-    if (internalClipboardRef.current && docRef.current) pasteInternalSource(internalClipboardRef.current);
-    else setStatus('剪贴板中没有可粘贴的图片');
+    if (files.length) { void importImageFiles(files, viewCenterWorld()); return; }
+    setStatus('剪贴板中没有可粘贴的图片');
   }
 
-  function handleCopyLayer() {
+  /** 复制 / 剪切当前可编辑图层选区内像素到内部剪贴板；无选区时回退整层（cut=true 时清除源像素并记一次撤销） */
+  function handleCopySelection(cut: boolean) {
     commitFloating();
     const current = docRef.current;
     if (!current) return;
     let layer: PixelLayer | undefined;
     let label = '';
+    let target: FloatingPixels['target'] | null = null;
     const active = isolatedTileRef.current ? undefined : findCanvasLayerById(current.layers, activeLayerId);
     if (active?.type === 'pixel') {
       layer = active;
       label = active.name;
+      target = { kind: 'canvas', layerId: active.id };
     } else {
-      const target = resolveTileTarget(current);
-      if (target) { layer = target.layer; label = `${target.tile.name} · ${target.layer.name}`; }
+      const resolved = resolveTileTarget(current);
+      if (resolved) {
+        layer = resolved.layer;
+        label = `${resolved.tile.name} · ${resolved.layer.name}`;
+        target = { kind: 'tile', tileId: resolved.tile.id, layerId: resolved.layer.id };
+      }
     }
-    if (!layer) {
+    if (!layer || !target) {
       setStatus('请选中像素图层或 Tile 实例后复制');
       return;
     }
+    const loc = locateFloatingTarget(current, target);
+    if (!loc) return;
+    const n = layer.resolutionScale || 1;
+    const sel = selectionRef.current;
+    const worldSelection = sel
+      ? clipSelection(sel, loc.originX, loc.originY, loc.originX + layer.width / n, loc.originY + layer.height / n)
+      : selectionFromRect({ x: loc.originX, y: loc.originY, width: layer.width / n, height: layer.height / n });
+    if (!worldSelection) { setStatus('选区不在当前图层范围内'); return; }
+    const { x: bx0, y: by0, width: bw, height: bh } = worldSelection;
+    const rgba = new Uint8ClampedArray(bw * n * bh * n * 4);
+    let any = false;
+    for (let wy = by0; wy < by0 + bh; wy++) {
+      for (let wx = bx0; wx < bx0 + bw; wx++) {
+        if (!inSelection(worldSelection, wx, wy)) continue;
+        for (let j = 0; j < n; j++) {
+          for (let i = 0; i < n; i++) {
+            const sx = (wx - loc.originX) * n + i;
+            const sy = (wy - loc.originY) * n + j;
+            const si = (sy * layer.width + sx) * 4;
+            const di = (((wy - by0) * n + j) * bw * n + (wx - bx0) * n + i) * 4;
+            rgba[di] = layer.rgba[si];
+            rgba[di + 1] = layer.rgba[si + 1];
+            rgba[di + 2] = layer.rgba[si + 2];
+            rgba[di + 3] = layer.rgba[si + 3];
+            if (layer.rgba[si + 3]) any = true;
+          }
+        }
+      }
+    }
+    if (!any) { setStatus('选区内没有可复制的像素'); return; }
+    clipboardSeqRef.current += 1;
+    const marker = `tilingo-${Date.now()}-${clipboardSeqRef.current}`;
     internalClipboardRef.current = {
-      rgba: new Uint8ClampedArray(layer.rgba),
-      width: layer.width,
-      height: layer.height,
-      scale: layer.resolutionScale || 1,
+      rgba, width: bw * n, height: bh * n, scale: n,
+      originX: bx0, originY: by0, selection: sel ? worldSelection : null, cut, marker,
     };
-    setStatus(`已复制「${label}」像素，按 ${keyLabel('edit.paste')} 粘贴`);
+    // 同步写入系统剪贴板（CF_DIB + 标记）：外部复制会覆盖它，粘贴时据标记判定来源
+    clipboardWriteRef.current = writeClipboardPixels(rgba, bw * n, bh * n, marker).catch(() => {
+      if (internalClipboardRef.current?.marker === marker) {
+        internalClipboardRef.current = { ...internalClipboardRef.current, marker: '' };
+        setStatus('无法写入系统剪贴板，仅软件内可用');
+      }
+    });
+    if (cut) {
+      const next = cloneDocument(current);
+      const locNext = locateFloatingTarget(next, target);
+      if (!locNext) return;
+      clearPixels(locNext.layer, selectionMask(worldSelection, locNext.originX, locNext.originY, locNext.layer.resolutionScale || 1));
+      commit(next);
+      broadcastTiles(next, locNext.tileId ?? activeTileId);
+    }
+    setStatus(`${cut ? '已剪切' : '已复制'}「${label}」${sel ? '选区' : '整层'}像素，按 ${keyLabel('edit.paste')} 粘贴`);
+  }
+
+  /** 把内部剪贴板像素按原位置偏移（dx, dy）粘贴为带选区的悬浮像素，复用 Alt 拖拽的 FloatingPixels 语义（D-032） */
+  function pasteInternalPixelsAsFloating(clip: ClipboardPixels, dx: number, dy: number, placement: 'origin' | 'center' = 'origin') {
+    const current = docRef.current;
+    if (!current) return;
+    if (isTileLayerActive(current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
+    commitFloating();
+    const dest = getPasteDestination(current);
+    if (!dest) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
+    const n = dest.scale;
+    const bw = Math.max(1, Math.round(clip.width * n / clip.scale));
+    const bh = Math.max(1, Math.round(clip.height * n / clip.scale));
+    const rgba = resampleRgba(clip.rgba, clip.width, clip.height, bw, bh);
+    const bx = clip.originX + dx;
+    const by = clip.originY + dy;
+    const pasteSelection = clip.selection
+      ? translateSelection(clip.selection, dx, dy)
+      : selectionFromRect({ x: bx, y: by, width: bw / n, height: bh / n });
+    if (!pasteSelection) return;
+    const inBounds = clipSelection(
+      pasteSelection, dest.originX, dest.originY, dest.originX + dest.width, dest.originY + dest.height,
+    );
+    if (!inBounds) { setStatus('粘贴位置不在当前图层范围内'); return; }
+    const target: FloatingPixels['target'] = dest.kind === 'tile'
+      ? { kind: 'tile', tileId: dest.tileId!, layerId: dest.layerId }
+      : { kind: 'canvas', layerId: dest.layerId };
+    const loc = locateFloatingTarget(current, target);
+    if (!loc) return;
+    const f: FloatingPixels = {
+      docId: current.id, target, scale: n, smooth: isReferenceLayer(loc.layer),
+      bx, by, bw: bw / n, bh: bh / n, rgba, baseSelection: pasteSelection, dx: 0, dy: 0, cut: false,
+    };
+    floatingRef.current = f;
+    setFloating(f);
+    updateSelection(pasteSelection);
+    setStatus(placement === 'center'
+      ? '已粘贴到视图中心为悬浮像素：拖动调整 · 取消选择或创建新选区时写入 · Delete 删除'
+      : '已原地粘贴为悬浮像素：拖动调整 · 取消选择或创建新选区时写入 · Delete 删除');
+  }
+
+  /** 校验内部剪贴板是否仍是系统剪贴板当前内容；外部复制会清空标记，使内部副本失效 */
+  async function validInternalClipboard(): Promise<ClipboardPixels | null> {
+    const clip = internalClipboardRef.current;
+    if (!clip) return null;
+    if (!clip.marker) return clip; // 系统剪贴板不可写时的软件内回退
+    if (clipboardWriteRef.current) await clipboardWriteRef.current;
+    if (internalClipboardRef.current?.marker !== clip.marker) return null;
+    let marker = '';
+    try { marker = await readClipboardMarker(); } catch { return clip; }
+    if (marker !== clip.marker) {
+      internalClipboardRef.current = null;
+      return null;
+    }
+    return clip;
+  }
+
+  /** 以系统剪贴板为准粘贴：标记匹配则按选区悬浮粘贴，否则粘贴系统剪贴板图片（D-019 / D-024 / D-033） */
+  async function pasteFromClipboard(inPlace = false, files?: File[]) {
+    if (isTileLayerActive(docRef.current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
+    const clip = await validInternalClipboard();
+    if (clip && docRef.current) {
+      if (inPlace) {
+        pasteInternalPixelsAsFloating(clip, 0, 0, 'origin');
+      } else {
+        // Ctrl+V 统一粘贴到视图中心；只有 Ctrl+Shift+V 回到复制时的原坐标
+        const center = viewCenterWorld();
+        const dx = Math.round(center.x - clip.width / clip.scale / 2) - clip.originX;
+        const dy = Math.round(center.y - clip.height / clip.scale / 2) - clip.originY;
+        pasteInternalPixelsAsFloating(clip, dx, dy, 'center');
+      }
+      return;
+    }
+    // 外部内容没有原坐标：无论 Ctrl+V 还是原地粘贴，都放到当前视口中心
+    if (files?.length) { void importImageFiles(files, viewCenterWorld()); return; }
+    if (inPlace) { setStatus('系统剪贴板中没有可粘贴的 Tilingo 像素'); return; }
+    await pasteFromSystemClipboard();
   }
 
   function handleMoveLayerStart() {
@@ -1716,6 +1846,7 @@ export default function App() {
         const toolHit = toolKeys.find(([id]) => is(id));
         if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
         else if (is('transform.cancel') || is('edit.undo')) { e.preventDefault(); cancelTransform(); }
+        else if (is('edit.deletePixels')) { e.preventDefault(); dropTransform(); setStatus('已删除浮动内容'); }
         else if (toolHit) { e.preventDefault(); handleSelectTool(toolHit[1]); }
         return;
       }
@@ -1730,12 +1861,14 @@ export default function App() {
       let handled = true;
       let keepTempSelect = false;
       if (is('tool.transform')) beginLayerTransform();
-      else if (is('edit.copy')) handleCopyLayer();
+      else if (is('edit.copy')) handleCopySelection(false);
+      else if (is('edit.cut')) handleCopySelection(true);
       else if (is('edit.paste')) {
         // 默认 Ctrl+V 由系统 paste 事件处理（可直接拿到剪贴板图片）；改键后由程序主动读取剪贴板
         if (cmd === 'Ctrl+V') handled = false;
-        else void pasteFromSystemClipboard();
+        else pasteFromClipboard();
       }
+      else if (is('edit.pasteInPlace')) { pasteInPlaceGuardRef.current = Date.now(); pasteFromClipboard(true); }
       else if (is('edit.undo')) { handleUndo(); keepTempSelect = true; }
       else if (is('edit.redo')) { handleRedo(); keepTempSelect = true; }
       else if (is('edit.save')) { void handleSave(); keepTempSelect = true; }
@@ -1790,7 +1923,9 @@ export default function App() {
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
       // 粘贴快捷键被改为非 Ctrl+V 时，系统 Ctrl+V 粘贴事件不再生效（D-033）
       if (shortcutsRef.current['edit.paste'] !== 'Ctrl+V') return;
-      if (isTileLayerActive(docRef.current)) { e.preventDefault(); showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
+      // Ctrl+Shift+V 已由 keydown 处理为原地粘贴，避免系统 paste 事件再触发一次偏移粘贴
+      if (Date.now() - pasteInPlaceGuardRef.current < 200) return;
+      // 同步取出系统剪贴板图片（事件结束后 clipboardData 失效），再异步校验内部标记决定来源
       const files: File[] = [];
       for (const item of Array.from(e.clipboardData?.items ?? [])) {
         if (item.type.startsWith('image/')) {
@@ -1798,13 +1933,8 @@ export default function App() {
           if (file) files.push(file);
         }
       }
-      if (files.length) {
-        e.preventDefault();
-        void importImageFiles(files);
-      } else if (internalClipboardRef.current && docRef.current) {
-        e.preventDefault();
-        pasteInternalSource(internalClipboardRef.current);
-      }
+      e.preventDefault();
+      void pasteFromClipboard(false, files);
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
@@ -1965,8 +2095,10 @@ export default function App() {
         { label: `取消选择  ${keyLabel('edit.deselect')} / ${keyLabel('edit.escape')}`, action: handleDeselect, disabled: !selection },
         { label: 'divider', divider: true },
         { label: `自由变换  ${keyLabel('tool.transform')}`, action: beginLayerTransform, disabled: !doc || !!transform || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
-        { label: `复制图层像素  ${keyLabel('edit.copy')}`, action: handleCopyLayer, disabled: !doc || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
-        { label: `粘贴  ${keyLabel('edit.paste')}`, action: () => internalClipboardRef.current && pasteInternalSource(internalClipboardRef.current), disabled: !doc || !internalClipboardRef.current },
+        { label: `复制  ${keyLabel('edit.copy')}`, action: () => handleCopySelection(false), disabled: !doc || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
+        { label: `剪切  ${keyLabel('edit.cut')}`, action: () => handleCopySelection(true), disabled: !doc || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
+        { label: `粘贴  ${keyLabel('edit.paste')}`, action: () => void pasteFromClipboard(), disabled: !doc },
+        { label: `原地粘贴  ${keyLabel('edit.pasteInPlace')}`, action: () => void pasteFromClipboard(true), disabled: !doc || !internalClipboardRef.current },
         { label: 'divider', divider: true },
         { label: '复制 Tile', action: handleCloneTile, disabled: !activeTile },
         { label: '删除 Tile', action: handleDeleteTile, disabled: !activeTile },
@@ -2129,6 +2261,7 @@ export default function App() {
               onPickColor={(color, target) => (target === 'background' ? setBackground : setForeground)(color)}
               onStatus={showNotice}
               onViewChange={setEditorView}
+              onViewportChange={(view, width, height) => { viewportRef.current = { view, width, height }; }}
               onHoverInfo={setHoverInfo}
               onTransformMatrixChange={handleTransformMatrixChange}
               onTransformCommit={commitTransform}
