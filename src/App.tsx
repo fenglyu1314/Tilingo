@@ -1,20 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { EditorPanel, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
+import { EditorPanel, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
 import { isTauri, loadDocument, saveDocument } from './ipc/commands';
 import {
   bytesToBase64,
-  emitTileOpen,
   emitTilesUpdated,
   openPreviewWindow,
   openSettingsWindow,
-  openTileEditorWindow,
   emitSettingsSync,
+  emitShortcutsSync,
   setMainTitle,
   type SerializedTileAsset,
   type SettingsUpdatePayload,
+  type ShortcutsPayload,
 } from './ipc/events';
+import {
+  applyShortcuts,
+  commandBindingFromEvent,
+  DEFAULT_SHORTCUTS,
+  diffShortcuts,
+  holdBindingFromEvent,
+  isModifierHeld,
+  isModifierName,
+  loadShortcuts,
+  resolveShortcuts,
+  saveShortcuts,
+  type ShortcutId,
+  type ShortcutMap,
+} from './ipc/shortcuts';
 import {
   closePanelWindow,
   DEFAULT_DOCK_ORDER,
@@ -40,9 +54,10 @@ import type { ThemeTokens } from './theme/tokens';
 import {
   MAX_RESOLUTION_SCALE,
   allTiles,
+  blendLayer,
   cloneDocument,
   clonePixelLayer,
-  cloneTileInstance,
+  duplicateTileInstance,
   clearPixels,
   compositeCanvas,
   compositeCanvasDocument,
@@ -70,8 +85,8 @@ import {
 import { History } from './model/history';
 import { deserializeDocument, serializeDocument } from './model/serialize';
 import {
-  type AffineMatrix, type BrushShape, type CanvasDocument, type EditorTool, type Id,
-  type PixelLayer, type RGBA, type SelectionMode, type SelectionRect,
+  type AffineMatrix, type BrushShape, type CanvasDocument, type CanvasLayer, type EditorTool, type FloatingPixels, type Id,
+  type PixelLayer, type RGBA, type SelectionMode, type SelectionRect, type TileInstance,
   type TransformSampling, type TransformSession, type TransformSource, type ViewTransform,
 } from './types';
 
@@ -99,6 +114,8 @@ interface PasteDestination {
   tileId?: Id;
   width: number; // 可编辑可视区域：画布 W×H 或 Tile 宽高
   height: number;
+  originX: number; // 可编辑区域在画布世界坐标中的左上角（Tile 为其位置）
+  originY: number;
   scale: number; // 目标缓冲倍率
   smooth: boolean;
   label: string;
@@ -132,6 +149,20 @@ export default function App() {
   const [bucketTolerance, setBucketTolerance] = useState(0);
   const [bucketContiguous, setBucketContiguous] = useState(true);
   const [tempSelect, setTempSelect] = useState(false);
+  const [tempPicker, setTempPicker] = useState(false);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(DEFAULT_SHORTCUTS);
+  const shortcutsRef = useRef(shortcuts);
+  shortcutsRef.current = shortcuts;
+  /** 提示文案中的按键名，随快捷键配置变化（D-033） */
+  const keyLabel = (id: ShortcutId) => shortcutsRef.current[id] ?? '未设置';
+  /** 选择工具 Alt 拖动复制出的悬浮像素（D-032），叠加写入前不进入文档 */
+  const [floating, setFloating] = useState<FloatingPixels | null>(null);
+  /** 非阻塞提示浮层（D-034）：尝试在 Tile 图层直接写入像素时显示 */
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const lastNoticeAtRef = useRef(0);
+  const floatingRef = useRef(floating);
+  floatingRef.current = floating;
   const [foreground, setForeground] = useState<RGBA>([240, 220, 130, 255]);
   const [background, setBackground] = useState<RGBA>([29, 43, 83, 255]);
   const [themeId, setThemeId] = useState<string>('dark');
@@ -146,6 +177,8 @@ export default function App() {
   const [activeLayerId, setActiveLayerId] = useState<Id | null>(null);
   const [activeTileId, setActiveTileId] = useState<Id | null>(null);
   const [activeTileLayerId, setActiveTileLayerId] = useState<Id | null>(null);
+  /** Tile 单独编辑模式（D-030）：非空时视口只编辑该 Tile，父画布淡化为背景 */
+  const [isolatedTileId, setIsolatedTileId] = useState<Id | null>(null);
   const [renderTick, setRenderTick] = useState(0);
   const [status, setStatus] = useState('就绪');
   const [editorView, setEditorView] = useState<ViewTransform>({ scale: 2, offsetX: 80, offsetY: 80 });
@@ -231,11 +264,33 @@ export default function App() {
 
   const activeLayer = doc ? findCanvasLayerById(doc.layers, activeLayerId) : undefined;
   const activeTile = doc ? getTileById(doc, activeTileId) : undefined;
-  const canPaint = !!doc && !isReferenceLayer(activeLayer);
+  const isolatedTile = doc ? getTileById(doc, isolatedTileId) : undefined;
+  const isolatedTileRef = useRef(isolatedTile);
+  isolatedTileRef.current = isolatedTile;
+  /** 单独编辑时图层面板的当前图层：Tile 内部激活图层（D-031） */
+  const activeTileLayer = isolatedTile
+    ? (isolatedTile.layers.find((l) => l.id === activeTileLayerId) ?? isolatedTile.layers[isolatedTile.layers.length - 1])
+    : undefined;
+  const canPaint = !!doc && (isolatedTile ? !isReferenceLayer(activeTileLayer) : !isReferenceLayer(activeLayer));
   const transformRef = useRef(transform);
   transformRef.current = transform;
   const canPaintRef = useRef(canPaint);
   canPaintRef.current = canPaint;
+
+  /** 弹出提示：短时显示并写到状态栏；连续尝试时 1.2s 内只弹一次，避免刷屏 */
+  const showNotice = (text: string) => {
+    const now = Date.now();
+    setStatus(text);
+    if (now - lastNoticeAtRef.current < 1200) return;
+    lastNoticeAtRef.current = now;
+    setNotice(text);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2600);
+  };
+
+  /** 主画布是否激活 Tile 图层（此时 Tile 内部像素不可直接写入，D-034） */
+  const isTileLayerActive = (current: CanvasDocument | null): boolean =>
+    !!current && !isolatedTileRef.current && findCanvasLayerById(current.layers, activeLayerId)?.type === 'tile';
 
   const sendViewCommand = useCallback((kind: ViewCommand['kind']) => {
     commandSeq.current += 1;
@@ -268,31 +323,13 @@ export default function App() {
     if (target) setActiveTileLayerId(target.layers[target.layers.length - 1]?.id ?? null);
   }, []);
 
-  // 接收独立编辑窗口回传的像素增量
+  // 单独编辑的 Tile 不复存在（被删除、撤销到创建前、切换 / 关闭画布）时自动退出
   useEffect(() => {
-    if (!isTauri()) return;
-    let unlisten: (() => void) | null = null;
-    void listen<{ tileId: Id; layerId: Id; x: number; y: number; color: RGBA; erase: boolean; size: number; shape: BrushShape }>(
-      'tile://stroke',
-      (event) => {
-        const current = docRef.current;
-        if (!current) return;
-        const next = cloneDocument(current);
-        const tile = getTileById(next, event.payload.tileId);
-        const layer = tile ? findLayerById(tile.layers, event.payload.layerId) : undefined;
-        if (!layer) return;
-        const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
-        drawLine(layer, event.payload.x, event.payload.y, event.payload.x, event.payload.y, event.payload.color, event.payload.erase, event.payload.size, event.payload.shape, mask);
-        setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
-        docRef.current = next;
-        setRenderTick((t) => t + 1);
-        broadcastTiles(next, event.payload.tileId);
-      },
-    ).then((fn) => { unlisten = fn; });
-    return () => unlisten?.();
-  }, [broadcastTiles]);
+    if (isolatedTileId && !isolatedTile) setIsolatedTileId(null);
+  }, [isolatedTileId, isolatedTile]);
 
   function handleCreateCanvas() {
+    commitFloating();
     const w = Number(newCanvasWidth);
     const h = Number(newCanvasHeight);
     if (!Number.isInteger(w) || w < 1 || w > 8192 || !Number.isInteger(h) || h < 1 || h > 8192) {
@@ -315,6 +352,7 @@ export default function App() {
   }
 
   function handleCloseCanvas(id: Id) {
+    commitFloating();
     const remaining = documents.filter((d) => d.id !== id);
     setDocuments(remaining);
     setSelectionByDoc((prev) => {
@@ -365,7 +403,7 @@ export default function App() {
     const next = cloneDocument(doc);
     const layer = next.layers.find((l) => l.type === 'tile' && l.tiles.some((t) => t.id === activeTile.id));
     if (!layer || layer.type !== 'tile') return;
-    const copy = cloneTileInstance(activeTile);
+    const copy = duplicateTileInstance(activeTile);
     copy.name = `${activeTile.name} 副本`;
     copy.x += 8;
     copy.y += 8;
@@ -389,27 +427,29 @@ export default function App() {
     broadcastTiles(next);
   }
 
-  function handleOpenTileEditor(tileId: Id) {
-    const tile = doc ? getTileById(doc, tileId) : undefined;
-    if (!tile) return;
-    void openTileEditorWindow(tile.name);
-    void emitTileOpen({
-      tile: {
-        id: tile.id,
-        name: tile.name,
-        width: tile.width,
-        height: tile.height,
-        rgba: bytesToBase64(compositeCanvas(tile)),
-        gridSize: tile.gridSize,
-        showGrid: tile.showGrid,
-        layers: tile.layers.map((l) => ({
-          id: l.id, name: l.name, visible: l.visible, opacity: l.opacity,
-          width: l.width, height: l.height, rgba: bytesToBase64(l.rgba),
-        })),
-      },
-      tileLayerId: activeTileLayerId ?? tile.layers[tile.layers.length - 1]?.id ?? '',
-    });
-    setStatus(`已打开独立编辑窗口：${tile.name}`);
+  /** 进入 Tile 单独编辑模式（D-030）：激活其所在 Tile 图层与该 Tile，视口切换为隔离显示 */
+  function handleEnterTileIsolation(tileId: Id) {
+    const current = docRef.current;
+    const tile = current ? getTileById(current, tileId) : undefined;
+    if (!current || !tile) return;
+    if (transformRef.current) { setStatus('请先提交或取消自由变换'); return; }
+    const parent = current.layers.find((l) => l.type === 'tile' && l.tiles.some((t) => t.id === tileId));
+    if (parent) setActiveLayerId(parent.id);
+    selectTile(tileId);
+    setIsolatedTileId(tileId);
+    setStatus(`单独编辑 ${tile.name}（${tile.width}×${tile.height}）· ${keyLabel('edit.escape')} 返回父画布`);
+  }
+
+  /** Tile 集面板单击：单独编辑中则切换到该 Tile 的单独编辑，否则仅选中 */
+  function handlePanelSelectTile(tileId: Id) {
+    if (isolatedTileRef.current) handleEnterTileIsolation(tileId);
+    else selectTile(tileId);
+  }
+
+  function handleExitTileIsolation() {
+    if (!isolatedTileRef.current) return;
+    setIsolatedTileId(null);
+    setStatus('已返回父画布');
   }
 
   function handleOpenPreview() {
@@ -427,27 +467,90 @@ export default function App() {
     broadcastTiles(next, activeTileId);
   }
 
-  const handleAddPixelLayer = () => handleLayerChange((d) => d.layers.push(createPixelLayer(d.width, d.height, `图层 ${d.layers.length + 1}`)));
-  const handleAddTileLayer = () => handleLayerChange((d) => d.layers.push(createTileLayer(`Tile 图层 ${d.layers.filter((l) => l.type === 'tile').length + 1}`)));
-  const handleDeleteLayer = (id: Id) => handleLayerChange((d) => { if (d.layers.length > 1) d.layers = d.layers.filter((l) => l.id !== id); });
-  const handleToggleLayer = (id: Id) => handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.visible = !l.visible; });
+  /** 单独编辑模式下修改 Tile 内部图层栈（D-031）；nextActive 为修改后要选中的内部图层 */
+  function handleTileLayerChange(mutate: (tile: TileInstance) => void, nextActive?: Id) {
+    const iso = isolatedTileRef.current;
+    const current = docRef.current;
+    if (!iso || !current) return;
+    const next = cloneDocument(current);
+    const tile = getTileById(next, iso.id);
+    if (!tile) return;
+    mutate(tile);
+    commit(next);
+    const keep = nextActive ?? activeTileLayerId;
+    setActiveTileLayerId(keep && tile.layers.some((l) => l.id === keep) ? keep : tile.layers[tile.layers.length - 1]?.id ?? null);
+    broadcastTiles(next, iso.id);
+  }
+
+  /** 图层面板选中：单独编辑时选中 Tile 内部图层，否则选中文档图层 */
+  const handleSelectLayer = (id: Id) => (isolatedTileRef.current ? setActiveTileLayerId(id) : setActiveLayerId(id));
+  const handleAddPixelLayer = () => {
+    const iso = isolatedTileRef.current;
+    if (iso) {
+      const layer = createPixelLayer(iso.width, iso.height, `图层 ${iso.layers.length + 1}`);
+      handleTileLayerChange((t) => { t.layers.push(layer); }, layer.id);
+      return;
+    }
+    handleLayerChange((d) => d.layers.push(createPixelLayer(d.width, d.height, `图层 ${d.layers.length + 1}`)));
+  };
+  const handleAddTileLayer = () => {
+    if (isolatedTileRef.current) { setStatus('Tile 内部不允许新建 Tile 图层'); return; }
+    handleLayerChange((d) => d.layers.push(createTileLayer(`Tile 图层 ${d.layers.filter((l) => l.type === 'tile').length + 1}`)));
+  };
+  const handleDeleteLayer = (id: Id) => {
+    if (isolatedTileRef.current) {
+      handleTileLayerChange((t) => { if (t.layers.length > 1) t.layers = t.layers.filter((l) => l.id !== id); });
+      return;
+    }
+    handleLayerChange((d) => { if (d.layers.length > 1) d.layers = d.layers.filter((l) => l.id !== id); });
+  };
+  const handleToggleLayer = (id: Id) => {
+    if (isolatedTileRef.current) {
+      handleTileLayerChange((t) => { const l = findLayerById(t.layers, id); if (l) l.visible = !l.visible; });
+      return;
+    }
+    handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.visible = !l.visible; });
+  };
   /** 拖拽排序：把图层移到目标索引（0 = 最底层），并保持被拖图层为选中图层 */
   const handleReorderLayer = (id: Id, toIndex: number) => {
-    if (!doc) return;
-    const from = doc.layers.findIndex((l) => l.id === id);
-    const target = Math.max(0, Math.min(doc.layers.length - 1, toIndex));
+    const iso = isolatedTileRef.current;
+    const list: { id: Id }[] = iso ? iso.layers : doc?.layers ?? [];
+    const from = list.findIndex((l) => l.id === id);
+    const target = Math.max(0, Math.min(list.length - 1, toIndex));
     if (from < 0 || from === target) return;
+    if (iso) {
+      handleTileLayerChange((t) => {
+        const [layer] = t.layers.splice(from, 1);
+        t.layers.splice(target, 0, layer);
+      }, id);
+      return;
+    }
     handleLayerChange((d) => {
       const [layer] = d.layers.splice(from, 1);
       d.layers.splice(target, 0, layer);
     });
     setActiveLayerId(id);
   };
-  const handleOpacity = (id: Id, opacity: number) => handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.opacity = opacity; });
+  const handleOpacity = (id: Id, opacity: number) => {
+    if (isolatedTileRef.current) {
+      handleTileLayerChange((t) => { const l = findLayerById(t.layers, id); if (l) l.opacity = opacity; });
+      return;
+    }
+    handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.opacity = opacity; });
+  };
 
   function handleAddReferenceLayer() {
     if (!doc) return;
     const scale = Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
+    const iso = isolatedTileRef.current;
+    if (iso) {
+      // Tile 内参考图按 Tile 宽高取整数倍，只在单独编辑模式下渲染（D-031）
+      const layer = createReferenceLayer(iso, scale, `参考图 ${scale}×`);
+      handleTileLayerChange((t) => { t.layers.unshift(layer); }, layer.id);
+      setTool('select');
+      setStatus(`已在 ${iso.name} 内新增 ${scale}× 参考图图层（${layer.width}×${layer.height}），仅单独编辑时显示`);
+      return;
+    }
     const layer = createReferenceLayer(doc, scale, `参考图 ${scale}×`);
     const next = cloneDocument(doc);
     next.layers.unshift(layer); // 参考图置于底层，便于在像素画下方描画
@@ -458,26 +561,35 @@ export default function App() {
   }
 
   function beginLayerTransform() {
+    commitFloating();
     const current = docRef.current;
     if (!current) return;
-    const layer = findCanvasLayerById(current.layers, activeLayerId);
-    if (!layer || layer.type !== 'pixel') {
+    // 单独编辑时变换 Tile 内部激活图层（D-031）；矩阵统一用画布世界坐标，提交时再换算到 Tile 本地
+    const iso = isolatedTileRef.current;
+    const isoLayer = iso
+      ? findLayerById(iso.layers, activeTileLayerId ?? '') ?? iso.layers[iso.layers.length - 1]
+      : undefined;
+    const docLayer = iso ? undefined : findCanvasLayerById(current.layers, activeLayerId);
+    const layer = iso ? isoLayer : docLayer?.type === 'pixel' ? docLayer : undefined;
+    if (!layer) {
       setStatus('请选择像素图层或参考图图层后自由变换');
       return;
     }
+    const n = layer.resolutionScale || 1;
     const sampling: TransformSampling = isReferenceLayer(layer) ? 'smooth' : 'nearest';
     toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
     setTransformSampling(sampling);
     setTransform({
       source: { rgba: new Uint8ClampedArray(layer.rgba), width: layer.width, height: layer.height },
-      matrix: { a: layer.width / (layer.resolutionScale || 1), b: 0, c: 0, d: layer.height / (layer.resolutionScale || 1), e: 0, f: 0 },
-      targetLayerId: layer.id,
+      matrix: { a: layer.width / n, b: 0, c: 0, d: layer.height / n, e: iso?.x ?? 0, f: iso?.y ?? 0 },
+      targetLayerId: iso ? '' : layer.id,
+      targetTile: iso ? { tileId: iso.id, layerId: layer.id } : undefined,
       sampling,
       replace: true,
       beforeDoc: cloneDocument(current),
     });
     sendViewCommand('fit');
-    setStatus('自由变换：拖动 8 手柄缩放 / 框外旋转 / 框内移动，Enter 提交栅格化，Esc 取消');
+    setStatus(`自由变换：拖动 8 手柄缩放 / 框外旋转 / 框内移动，${keyLabel('transform.commit')} 提交栅格化，${keyLabel('transform.cancel')} 取消`);
   }
 
   function handleTransformMatrixChange(matrix: AffineMatrix) {
@@ -505,32 +617,35 @@ export default function App() {
       newLayer: layer,
     });
     sendViewCommand('fit');
-    setStatus(`已导入 ${source.width}×${source.height}，调整后按 Enter 栅格化到 ${scale}× 参考图图层`);
+    setStatus(`已导入 ${source.width}×${source.height}，调整后按 ${keyLabel('transform.commit')} 栅格化到 ${scale}× 参考图图层`);
   }
 
-  /** 当前唯一可编辑的粘贴目标：普通/参考像素层整画布，Tile 层仅激活 Tile 实例内部图层 */
+  /** 可写入 / 可删除像素的 Tile 内部图层：只在 Tile 单独编辑模式中存在（D-031 / D-034） */
+  function resolveTileTarget(current: CanvasDocument): { tile: TileInstance; layer: PixelLayer } | null {
+    const iso = isolatedTileRef.current;
+    const tile = iso ? getTileById(current, iso.id) : undefined;
+    if (!tile) return null;
+    const layer = findLayerById(tile.layers, activeTileLayerId ?? '') ?? tile.layers[tile.layers.length - 1];
+    return layer ? { tile, layer } : null;
+  }
+
+  /** 当前唯一可编辑的粘贴目标：主画布的普通/参考像素层，或单独编辑模式下 Tile 的当前内部图层（D-034） */
   function getPasteDestination(current: CanvasDocument): PasteDestination | null {
-    const active = findCanvasLayerById(current.layers, activeLayerId);
+    const active = isolatedTileRef.current ? undefined : findCanvasLayerById(current.layers, activeLayerId);
     if (active?.type === 'pixel') {
       const scale = active.resolutionScale || 1;
       return {
-        kind: 'canvas', layerId: active.id, width: current.width, height: current.height,
+        kind: 'canvas', layerId: active.id, width: current.width, height: current.height, originX: 0, originY: 0,
         scale, smooth: active.role === 'reference', label: active.name,
       };
     }
-    if (active?.type === 'tile') {
-      const tile = getTileById(current, activeTileId);
-      if (!tile) return null;
-      const layerId = activeTileLayerId && tile.layers.some((l) => l.id === activeTileLayerId)
-        ? activeTileLayerId
-        : tile.layers[tile.layers.length - 1]?.id;
-      if (!layerId) return null;
-      return {
-        kind: 'tile', layerId, tileId: tile.id, width: tile.width, height: tile.height,
-        scale: 1, smooth: false, label: `${tile.name} 内部图层`,
-      };
-    }
-    return null;
+    const target = resolveTileTarget(current);
+    if (!target) return null;
+    const { tile, layer } = target;
+    return {
+      kind: 'tile', layerId: layer.id, tileId: tile.id, width: tile.width, height: tile.height, originX: tile.x, originY: tile.y,
+      scale: layer.resolutionScale || 1, smooth: isReferenceLayer(layer), label: `${tile.name} · ${layer.name}`,
+    };
   }
 
   /** 粘贴到当前可编辑目标：Enter 提交时合成栅格化，不新建图层 */
@@ -545,7 +660,7 @@ export default function App() {
     setTransformSampling(sampling);
     setTransform({
       source,
-      matrix: { a: w, b: 0, c: 0, d: h, e: (dest.width - w) / 2, f: (dest.height - h) / 2 },
+      matrix: { a: w, b: 0, c: 0, d: h, e: dest.originX + (dest.width - w) / 2, f: dest.originY + (dest.height - h) / 2 },
       targetLayerId: dest.kind === 'canvas' ? dest.layerId : '',
       targetTile: dest.kind === 'tile' ? { tileId: dest.tileId!, layerId: dest.layerId } : undefined,
       sampling,
@@ -553,27 +668,32 @@ export default function App() {
       beforeDoc: cloneDocument(targetDoc),
     });
     sendViewCommand('fit');
-    setStatus(`已粘贴 ${name} 到「${dest.label}」：调整后按 Enter 栅格化，Esc 取消`);
+    setStatus(`已粘贴 ${name} 到「${dest.label}」：调整后按 ${keyLabel('transform.commit')} 栅格化，${keyLabel('transform.cancel')} 取消`);
   }
 
   function commitTransform() {
     const t = transformRef.current;
     if (!t) return;
     const next = cloneDocument(t.beforeDoc);
-    if (t.newLayer) next.layers.unshift(clonePixelLayer(t.newLayer));
     let targetLabel = '';
     let targetScale = 1;
     if (t.targetTile) {
       const tile = getTileById(next, t.targetTile.tileId);
+      if (tile && t.newLayer) tile.layers.unshift(clonePixelLayer(t.newLayer));
       const layer = tile ? findLayerById(tile.layers, t.targetTile.layerId) : undefined;
       if (!tile || !layer) { setTransform(null); return; }
-      const mask = selectionMask(selectionRef.current, tile.x, tile.y, layer.resolutionScale || 1);
+      targetScale = layer.resolutionScale || 1;
+      const mask = selectionMask(selectionRef.current, tile.x, tile.y, targetScale);
+      // 矩阵为画布世界坐标，换算到 Tile 本地坐标后按目标层倍率栅格化
+      const local = { ...t.matrix, e: t.matrix.e - tile.x, f: t.matrix.f - tile.y };
       rasterizeAffine(
-        layer.rgba, layer.width, layer.height, 1,
-        t.source.rgba, t.source.width, t.source.height, t.matrix, t.sampling, t.replace, mask,
+        layer.rgba, layer.width, layer.height, targetScale,
+        t.source.rgba, t.source.width, t.source.height, local, t.sampling, t.replace, mask,
       );
-      targetLabel = `${tile.name} 内部图层`;
+      targetLabel = `${tile.name} · ${layer.name}`;
+      if (isolatedTileRef.current?.id === tile.id) setActiveTileLayerId(layer.id);
     } else {
+      if (t.newLayer) next.layers.unshift(clonePixelLayer(t.newLayer));
       const layer = findCanvasLayerById(next.layers, t.targetLayerId);
       if (!layer || layer.type !== 'pixel') { setTransform(null); return; }
       targetScale = layer.resolutionScale || 1;
@@ -628,17 +748,25 @@ export default function App() {
   function handleSelectAll() {
     const current = docRef.current;
     if (!current) return;
+    const iso = isolatedTileRef.current;
+    if (iso) {
+      updateSelection([{ x: iso.x, y: iso.y, width: iso.width, height: iso.height }]);
+      setStatus(`已全选 Tile (${iso.width}×${iso.height})，仅选区内像素可编辑`);
+      return;
+    }
     updateSelection([{ x: 0, y: 0, width: current.width, height: current.height }]);
     setStatus(`已全选画布 (${current.width}×${current.height})，仅选区内像素可编辑`);
   }
 
   function handleDeselect() {
+    commitFloating();
     if (!selectionRef.current.length) return;
     updateSelection(EMPTY_SELECTION);
     setStatus('已取消选择');
   }
 
   function handleSelectionChange(rect: SelectionRect | null, mode: SelectionMode) {
+    commitFloating();
     if (!rect) {
       if (mode === 'replace') { updateSelection(EMPTY_SELECTION); setStatus('已取消选择'); }
       return;
@@ -650,34 +778,35 @@ export default function App() {
           : [rect];
     updateSelection(next);
     setStatus(next.length
-      ? `${mode === 'intersect' ? '相交选区' : '选区'} ${rect.width}×${rect.height} @ (${rect.x}, ${rect.y}) · 仅选区内像素可编辑 · Ctrl+D 取消`
+      ? `${mode === 'intersect' ? '相交选区' : '选区'} ${rect.width}×${rect.height} @ (${rect.x}, ${rect.y}) · 仅选区内像素可编辑 · ${keyLabel('edit.deselect')} 取消`
       : '相交选区：与原选区无交集，选区已清空');
   }
 
   /** Delete：清除当前激活图层（或激活 Tile 实例内部图层）在选区内的像素 */
   function handleDeleteSelectionPixels() {
+    // 悬浮期间 Delete 丢弃悬浮像素，选区留在当前位置（D-032）
+    if (floatingRef.current) { discardFloating(false); setStatus('已丢弃悬浮像素'); return; }
     const current = docRef.current;
     if (!current || !selectionRef.current.length) return;
     const next = cloneDocument(current);
-    const active = findCanvasLayerById(next.layers, activeLayerId);
+    const active = isolatedTileRef.current ? undefined : findCanvasLayerById(next.layers, activeLayerId);
     let layer: PixelLayer | undefined;
     let label = '';
     let originX = 0;
     let originY = 0;
     let tileId: Id | null = null;
-    if (active?.type === 'pixel' && !isReferenceLayer(active)) {
-      layer = active;
-      label = active.name;
-    } else if (active?.type === 'tile') {
-      const tile = active.tiles.find((t) => t.id === activeTileId);
-      const layerId = tile && activeTileLayerId && tile.layers.some((l) => l.id === activeTileLayerId)
-        ? activeTileLayerId
-        : tile?.layers[tile.layers.length - 1]?.id;
-      layer = tile ? findLayerById(tile.layers, layerId ?? '') : undefined;
-      if (tile) { originX = tile.x; originY = tile.y; tileId = tile.id; label = `${tile.name} 内部图层`; }
+    if (active?.type === 'pixel') {
+      if (!isReferenceLayer(active)) { layer = active; label = active.name; }
+    } else {
+      const target = resolveTileTarget(next);
+      if (target && !isReferenceLayer(target.layer)) {
+        layer = target.layer;
+        originX = target.tile.x; originY = target.tile.y; tileId = target.tile.id;
+        label = `${target.tile.name} · ${target.layer.name}`;
+      }
     }
     if (!layer) {
-      setStatus('清除选区像素：请先选中像素图层或激活 Tile 实例（参考图图层不可编辑）');
+      showNotice(TILE_DIRECT_WRITE_NOTICE);
       return;
     }
     const cleared = clearPixels(layer, selectionMask(selectionRef.current, originX, originY, layer.resolutionScale || 1));
@@ -688,7 +817,7 @@ export default function App() {
   }
 
   /** 油漆桶：填充当前激活层（或激活 Tile 内部层）的同色区域，选区外不改 */
-  function handleBucketFill(target: StrokeTarget, x: number, y: number) {
+  function handleBucketFill(target: StrokeTarget, x: number, y: number, source: StrokeColorSource) {
     const current = docRef.current;
     if (!current) return;
     const next = cloneDocument(current);
@@ -698,8 +827,10 @@ export default function App() {
       : next.layers.find((l): l is PixelLayer => l.id === target.layerId && l.type === 'pixel');
     if (!layer) return;
     const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
-    const changed = floodFill(layer, x, y, foregroundRef.current, bucketToleranceRef.current, bucketContiguousRef.current, mask);
-    if (!changed) { setStatus('油漆桶：该处已是前景色或位于选区外，无像素被修改'); return; }
+    const fillColor = source === 'background' ? backgroundRef.current : foregroundRef.current;
+    const colorName = source === 'background' ? '背景色' : '前景色';
+    const changed = floodFill(layer, x, y, fillColor, bucketToleranceRef.current, bucketContiguousRef.current, mask);
+    if (!changed) { setStatus(`油漆桶：该处已是${colorName}或位于选区外，无像素被修改`); return; }
     commit(next);
     broadcastTiles(next, tile?.id ?? activeTileId);
     setStatus(`油漆桶已填充${selectionRef.current.length ? '（仅限选区内）' : ''}`);
@@ -753,6 +884,7 @@ export default function App() {
   function pasteInternalSource(clip: ClipboardPixels) {
     const current = docRef.current;
     if (!current) return;
+    if (isTileLayerActive(current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
     const dest = getPasteDestination(current);
     const scale = dest ? dest.scale : Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
     const smooth = dest ? dest.smooth : true;
@@ -777,23 +909,40 @@ export default function App() {
         beforeDoc: cloneDocument(current), newLayer: layer,
       });
       sendViewCommand('fit');
-      setStatus(`已粘贴到 ${scale}× 参考图图层：按 Enter 栅格化，Esc 取消`);
+      setStatus(`已粘贴到 ${scale}× 参考图图层：按 ${keyLabel('transform.commit')} 栅格化，${keyLabel('transform.cancel')} 取消`);
     }
   }
 
+  /** 粘贴快捷键非 Ctrl+V 时：主动读取系统剪贴板图片，读不到或不支持时回退内部剪贴板（D-033） */
+  async function pasteFromSystemClipboard() {
+    if (isTileLayerActive(docRef.current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
+    const files: File[] = [];
+    try {
+      for (const item of await navigator.clipboard.read()) {
+        const type = item.types.find((t) => t.startsWith('image/'));
+        if (type) files.push(new File([await item.getType(type)], 'clipboard', { type }));
+      }
+    } catch {
+      /* WebView 未授权或不支持 Clipboard API 时回退内部剪贴板 */
+    }
+    if (files.length) { void importImageFiles(files); return; }
+    if (internalClipboardRef.current && docRef.current) pasteInternalSource(internalClipboardRef.current);
+    else setStatus('剪贴板中没有可粘贴的图片');
+  }
+
   function handleCopyLayer() {
+    commitFloating();
     const current = docRef.current;
     if (!current) return;
     let layer: PixelLayer | undefined;
     let label = '';
-    const active = findCanvasLayerById(current.layers, activeLayerId);
+    const active = isolatedTileRef.current ? undefined : findCanvasLayerById(current.layers, activeLayerId);
     if (active?.type === 'pixel') {
       layer = active;
       label = active.name;
-    } else if (active?.type === 'tile') {
-      const tile = getTileById(current, activeTileId);
-      const internal = tile ? findLayerById(tile.layers, activeTileLayerId ?? tile.layers[tile.layers.length - 1]?.id ?? '') : undefined;
-      if (tile && internal) { layer = internal; label = `${tile.name} 内部图层`; }
+    } else {
+      const target = resolveTileTarget(current);
+      if (target) { layer = target.layer; label = `${target.tile.name} · ${target.layer.name}`; }
     }
     if (!layer) {
       setStatus('请选中像素图层或 Tile 实例后复制');
@@ -805,7 +954,7 @@ export default function App() {
       height: layer.height,
       scale: layer.resolutionScale || 1,
     };
-    setStatus(`已复制「${label}」像素，按 Ctrl+V 粘贴`);
+    setStatus(`已复制「${label}」像素，按 ${keyLabel('edit.paste')} 粘贴`);
   }
 
   function handleMoveLayerStart() {
@@ -814,11 +963,14 @@ export default function App() {
     refreshHistory();
   }
 
-  function handleMoveLayerPixels(layerId: Id, dx: number, dy: number) {
+  /** 选择/移动工具平移参考图像素；tileId 非空时为 Tile 内部参考图（D-031） */
+  function handleMoveLayerPixels(layerId: Id, dx: number, dy: number, tileId?: Id) {
     if (!doc) return;
-    const layer = findCanvasLayerById(doc.layers, layerId);
+    const tile = tileId ? getTileById(doc, tileId) : undefined;
+    if (tileId && !tile) return;
+    const layer = tile ? findLayerById(tile.layers, layerId) : findCanvasLayerById(doc.layers, layerId);
     if (!layer || layer.type !== 'pixel') return;
-    translateLayer(layer, dx, dy, selectionMask(selectionRef.current, 0, 0, layer.resolutionScale || 1));
+    translateLayer(layer, dx, dy, selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1));
     setRenderTick((t) => t + 1);
   }
 
@@ -827,12 +979,151 @@ export default function App() {
     setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
   }
 
+  // ---- 悬浮像素（D-032）----
+
+  /** 在给定文档中定位悬浮像素的目标图层及其缓冲左上角（世界坐标） */
+  function locateFloatingTarget(d: CanvasDocument, target: FloatingPixels['target']): { layer: PixelLayer; originX: number; originY: number; tileId: Id | null } | null {
+    if (target.kind === 'tile') {
+      const tile = getTileById(d, target.tileId);
+      const layer = tile ? findLayerById(tile.layers, target.layerId) : undefined;
+      return tile && layer ? { layer, originX: tile.x, originY: tile.y, tileId: tile.id } : null;
+    }
+    const layer = findCanvasLayerById(d.layers, target.layerId);
+    return layer?.type === 'pixel' ? { layer, originX: 0, originY: 0, tileId: null } : null;
+  }
+
+  /** 把悬浮像素按 source-over 叠加写入目标图层，记一次撤销；文档已切换时丢弃 */
+  function commitFloating() {
+    const f = floatingRef.current;
+    if (!f) return;
+    floatingRef.current = null;
+    setFloating(null);
+    const current = docRef.current;
+    if (!current || current.id !== f.docId) return;
+    const next = cloneDocument(current);
+    const loc = locateFloatingTarget(next, f.target);
+    if (!loc) return;
+    const n = f.scale;
+    blendLayer(
+      loc.layer.rgba, loc.layer.width, loc.layer.height, f.rgba, f.bw * n, f.bh * n, 1,
+      (f.bx + f.dx - loc.originX) * n, (f.by + f.dy - loc.originY) * n,
+    );
+    commit(next);
+    broadcastTiles(next, loc.tileId ?? activeTileId);
+    setStatus('已写入悬浮像素');
+  }
+
+  /** 放弃悬浮像素；restoreSelection 为 true 时选区回到复制前的位置 */
+  function discardFloating(restoreSelection: boolean) {
+    const f = floatingRef.current;
+    if (!f) return;
+    floatingRef.current = null;
+    setFloating(null);
+    if (restoreSelection) updateSelection(f.baseRects);
+  }
+
+  /** 选择工具 Alt 拖动命中选区：把当前编辑图层选区内像素复制为悬浮像素；已有悬浮像素时先写入再复制 */
+  function handleBeginFloatingCopy(): boolean {
+    commitFloating();
+    const current = docRef.current;
+    const rects = selectionRef.current;
+    if (!current || !rects.length) return false;
+    let target: FloatingPixels['target'] | null = null;
+    const iso = isolatedTileRef.current;
+    const active = iso ? undefined : findCanvasLayerById(current.layers, activeLayerId);
+    if (active?.type === 'pixel') target = { kind: 'canvas', layerId: active.id };
+    else {
+      const t = resolveTileTarget(current);
+      if (t) target = { kind: 'tile', tileId: t.tile.id, layerId: t.layer.id };
+    }
+    const loc = target ? locateFloatingTarget(current, target) : null;
+    if (!target || !loc) { showNotice(TILE_DIRECT_WRITE_NOTICE); return false; }
+    const { layer, originX, originY } = loc;
+    const n = layer.resolutionScale || 1;
+    // 选区包围盒裁切到目标图层覆盖范围（世界坐标）
+    const lx0 = originX;
+    const ly0 = originY;
+    const lx1 = originX + layer.width / n;
+    const ly1 = originY + layer.height / n;
+    const bx0 = Math.max(lx0, Math.min(...rects.map((r) => r.x)));
+    const by0 = Math.max(ly0, Math.min(...rects.map((r) => r.y)));
+    const bx1 = Math.min(lx1, Math.max(...rects.map((r) => r.x + r.width)));
+    const by1 = Math.min(ly1, Math.max(...rects.map((r) => r.y + r.height)));
+    if (bx1 <= bx0 || by1 <= by0) { setStatus('选区不在当前图层范围内'); return false; }
+    const bw = bx1 - bx0;
+    const bh = by1 - by0;
+    const rgba = new Uint8ClampedArray(bw * n * bh * n * 4);
+    let any = false;
+    for (let wy = by0; wy < by1; wy++) {
+      for (let wx = bx0; wx < bx1; wx++) {
+        if (!inSelection(rects, wx, wy)) continue;
+        for (let j = 0; j < n; j++) {
+          for (let i = 0; i < n; i++) {
+            const sx = (wx - originX) * n + i;
+            const sy = (wy - originY) * n + j;
+            const si = (sy * layer.width + sx) * 4;
+            const di = (((wy - by0) * n + j) * bw * n + (wx - bx0) * n + i) * 4;
+            rgba[di] = layer.rgba[si];
+            rgba[di + 1] = layer.rgba[si + 1];
+            rgba[di + 2] = layer.rgba[si + 2];
+            rgba[di + 3] = layer.rgba[si + 3];
+            if (layer.rgba[si + 3]) any = true;
+          }
+        }
+      }
+    }
+    if (!any) { setStatus('选区内没有可复制的像素'); return false; }
+    const f: FloatingPixels = {
+      docId: current.id, target, scale: n, smooth: isReferenceLayer(layer),
+      bx: bx0, by: by0, bw, bh, rgba, baseRects: rects, dx: 0, dy: 0,
+    };
+    floatingRef.current = f;
+    setFloating(f);
+    setStatus('已复制为悬浮像素：拖动调整位置，取消选择或切换工具时写入');
+    return true;
+  }
+
+  /** 拖动悬浮像素：dx / dy 为相对复制位置的世界像素偏移，选区随之移动 */
+  function handleMoveFloating(dx: number, dy: number) {
+    const f = floatingRef.current;
+    if (!f || (f.dx === dx && f.dy === dy)) return;
+    const next = { ...f, dx, dy };
+    floatingRef.current = next;
+    setFloating(next);
+    updateSelection(f.baseRects.map((r) => ({ ...r, x: r.x + dx, y: r.y + dy })));
+  }
+
+  /** 选择工具 Alt 拖动 Tile：原位复制出新 Tile（新 ID）并返回其 ID，随后拖动副本 */
+  function handleDuplicateTileForDrag(tileId: Id): Id | null {
+    const current = docRef.current;
+    const tile = current ? getTileById(current, tileId) : undefined;
+    if (!current || !tile) return null;
+    const next = cloneDocument(current);
+    const layer = next.layers.find((l) => l.type === 'tile' && l.tiles.some((t) => t.id === tileId));
+    if (!layer || layer.type !== 'tile') return null;
+    const copy = duplicateTileInstance(tile);
+    copy.name = `${tile.name} 副本`;
+    layer.tiles.push(copy);
+    commit(next);
+    setActiveTileId(copy.id);
+    setActiveTileLayerId(copy.layers[copy.layers.length - 1]?.id ?? null);
+    broadcastTiles(next, copy.id);
+    setStatus(`已复制为 ${copy.name}（新 ID），拖动放置`);
+    return copy.id;
+  }
+
   const buildPanelSync = useCallback((panel: PanelId): PanelSyncPayload => {
     const current = docRef.current;
+    // 单独编辑时图层面板显示 Tile 内部图层（D-031）
+    const iso = isolatedTileRef.current;
+    const panelLayers: CanvasLayer[] = iso ? iso.layers : current?.layers ?? [];
+    const panelActiveId = iso
+      ? (findLayerById(iso.layers, activeTileLayerId ?? '') ?? iso.layers[iso.layers.length - 1])?.id ?? null
+      : activeLayerId;
     return {
       panel,
       disabled: !current,
-      layers: (current?.layers ?? []).map((l) => ({
+      layers: panelLayers.map((l) => ({
         id: l.id, name: l.name, type: l.type,
         role: l.type === 'pixel' ? l.role : undefined,
         resolutionScale: l.type === 'pixel' ? l.resolutionScale : undefined,
@@ -841,9 +1132,10 @@ export default function App() {
         width: l.type === 'pixel' ? l.width : undefined,
         height: l.type === 'pixel' ? l.height : undefined,
         tileCount: l.type === 'tile' ? l.tiles.length : undefined,
-        active: l.id === activeLayerId,
+        active: l.id === panelActiveId,
       })),
-      activeLayerId,
+      activeLayerId: panelActiveId,
+      allowTileLayer: !iso,
       tiles: current ? allTiles(current).map((t) => ({
         id: t.id, name: t.name, width: t.width, height: t.height,
         rgbaBase64: bytesToBase64(compositeCanvas(t)), active: t.id === activeTileId,
@@ -852,7 +1144,7 @@ export default function App() {
       foreground,
       background,
     };
-  }, [activeLayerId, activeTileId, foreground, background]);
+  }, [activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background]);
 
   // ---- PS 式模块化面板（D-025） ----
   const buildPanelSyncRef = useRef(buildPanelSync);
@@ -1156,6 +1448,8 @@ export default function App() {
   }
 
   function handleUndo() {
+    // 悬浮期间撤销即放弃本次复制，选区回到原位（D-032）
+    if (floatingRef.current) { discardFloating(true); setStatus('已撤销复制'); return; }
     if (!doc) return;
     const previous = historyRef.current.undo(doc);
     if (!previous) return;
@@ -1168,6 +1462,7 @@ export default function App() {
   }
 
   function handleRedo() {
+    discardFloating(true);
     if (!doc) return;
     const next = historyRef.current.redo(doc);
     if (!next) return;
@@ -1180,6 +1475,8 @@ export default function App() {
   }
 
   async function handleSave() {
+    commitFloating();
+    const doc = docRef.current;
     if (!doc) return;
     try {
       await saveDocument(doc.savePath, serializeDocument(doc));
@@ -1190,6 +1487,7 @@ export default function App() {
   }
 
   async function handleLoad() {
+    commitFloating();
     if (!doc) return;
     try {
       const json = await loadDocument(doc.savePath);
@@ -1211,6 +1509,8 @@ export default function App() {
   }
 
   async function handleExportPng() {
+    commitFloating();
+    const doc = docRef.current;
     if (!doc) return;
     const pixels = compositeCanvasDocument(doc);
     const canvas = document.createElement('canvas');
@@ -1233,40 +1533,72 @@ export default function App() {
   }
 
   useEffect(() => {
+    // 按住型临时键松开检测：绑定为修饰键时，事件里该修饰键不再按下即视为松开
+    const holdReleased = (binding: string | null, e: KeyboardEvent) =>
+      !!binding && (holdBindingFromEvent(e) === binding || (isModifierName(binding) && !isModifierHeld(binding, e)));
+
     const onKeyDown = (e: KeyboardEvent) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+      // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
+      if (e.key === 'Alt') e.preventDefault();
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
       if (!docRef.current) return;
+      const sc = shortcutsRef.current;
+      const cmd = commandBindingFromEvent(e);
+      const is = (id: ShortcutId) => !!cmd && cmd === sc[id];
       if (transformRef.current) {
-        if (key === 'enter') { e.preventDefault(); commitTransform(); }
-        else if (key === 'escape') { e.preventDefault(); cancelTransform(); }
+        if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
+        else if (is('transform.cancel')) { e.preventDefault(); cancelTransform(); }
         return;
       }
-      if (ctrl) setTempSelect(key !== 't' && key !== 'v' && key !== 'c' && key !== 'a' && key !== 'd');
-      if (ctrl && key === 't') { e.preventDefault(); beginLayerTransform(); }
-      else if (ctrl && key === 'c') { e.preventDefault(); handleCopyLayer(); }
-      else if (ctrl && key === 'v') { /* 由 paste 事件处理剪贴板图片与内部像素 */ }
-      else if (ctrl && key === 'z') { e.preventDefault(); handleUndo(); }
-      else if (ctrl && key === 'y') { e.preventDefault(); handleRedo(); }
-      else if (ctrl && key === 's') { e.preventDefault(); void handleSave(); }
-      else if (ctrl && key === 'a') { e.preventDefault(); handleSelectAll(); }
-      else if (ctrl && key === 'd') { e.preventDefault(); if (selectionRef.current.length) handleDeselect(); else handleCloneTile(); }
-      else if (!ctrl && key === 'escape') { if (selectionRef.current.length) { e.preventDefault(); handleDeselect(); } }
-      else if (!ctrl && key === 'delete') { e.preventDefault(); handleDeleteSelectionPixels(); }
-      else if (!ctrl && key === 'v') setTool('select');
-      else if (!ctrl && key === 'm') setTool('marquee');
-      else if (!ctrl && key === 'g' && canPaintRef.current) setTool('bucket');
-      else if (!ctrl && key === 'h') setTool('hand');
-      else if (!ctrl && key === 'b' && canPaintRef.current) setTool('brush');
-      else if (!ctrl && key === 'e' && canPaintRef.current) setTool('eraser');
-      else if (!ctrl && key === 'i' && canPaintRef.current) setTool('picker');
+      // 按住型临时键（D-033）：临时选择 / 画笔下临时吸管；临时抓手由画布视口处理
+      const hold = holdBindingFromEvent(e);
+      if (hold) {
+        if (hold === sc['hold.tempSelect']) { e.preventDefault(); setTempSelect(true); }
+        if (hold === sc['hold.tempPicker'] && toolRef.current === 'brush' && canPaintRef.current) { e.preventDefault(); setTempPicker(true); }
+      }
+      if (!cmd) return;
+      const paint = canPaintRef.current;
+      let handled = true;
+      let keepTempSelect = false;
+      if (is('tool.transform')) beginLayerTransform();
+      else if (is('edit.copy')) handleCopyLayer();
+      else if (is('edit.paste')) {
+        // 默认 Ctrl+V 由系统 paste 事件处理（可直接拿到剪贴板图片）；改键后由程序主动读取剪贴板
+        if (cmd === 'Ctrl+V') handled = false;
+        else void pasteFromSystemClipboard();
+      }
+      else if (is('edit.undo')) { handleUndo(); keepTempSelect = true; }
+      else if (is('edit.redo')) { handleRedo(); keepTempSelect = true; }
+      else if (is('edit.save')) { void handleSave(); keepTempSelect = true; }
+      else if (is('edit.selectAll')) handleSelectAll();
+      else if (is('edit.deselect')) handleDeselect();
+      else if (is('edit.escape')) {
+        if (selectionRef.current.length) handleDeselect();
+        else if (isolatedTileRef.current) handleExitTileIsolation();
+        else handled = false;
+      }
+      else if (is('edit.deletePixels')) handleDeleteSelectionPixels();
+      else if (is('tool.select')) setTool('select');
+      else if (is('tool.marquee')) setTool('marquee');
+      else if (is('tool.hand')) setTool('hand');
+      else if (is('tool.bucket') && paint) setTool('bucket');
+      else if (is('tool.brush') && paint) setTool('brush');
+      else if (is('tool.eraser') && paint) setTool('eraser');
+      else if (is('tool.picker') && paint) setTool('picker');
+      else handled = false;
+      if (handled) {
+        e.preventDefault();
+        if (!keepTempSelect) setTempSelect(false);
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Control' || e.key === 'Meta' || (!e.ctrlKey && !e.metaKey)) setTempSelect(false);
+      if (e.key === 'Alt') e.preventDefault();
+      const sc = shortcutsRef.current;
+      if (holdReleased(sc['hold.tempSelect'], e)) setTempSelect(false);
+      if (holdReleased(sc['hold.tempPicker'], e)) setTempPicker(false);
     };
-    const onBlur = () => setTempSelect(false);
+    const onBlur = () => { setTempSelect(false); setTempPicker(false); };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
@@ -1281,10 +1613,22 @@ export default function App() {
     if (!canPaint && (tool === 'brush' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) setTool('select');
   }, [canPaint, tool]);
 
+  // 悬浮像素：切换工具（含松开临时选择键）、切换图层、进入 / 退出 Tile 单独编辑时叠加写入（D-032）
+  const selectToolActive = tool === 'select' || tempSelect;
+  useEffect(() => {
+    if (!selectToolActive) commitFloating();
+  }, [selectToolActive]);
+  useEffect(() => {
+    commitFloating();
+  }, [activeLayerId, activeTileLayerId, isolatedTileId]);
+
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      // 粘贴快捷键被改为非 Ctrl+V 时，系统 Ctrl+V 粘贴事件不再生效（D-033）
+      if (shortcutsRef.current['edit.paste'] !== 'Ctrl+V') return;
+      if (isTileLayerActive(docRef.current)) { e.preventDefault(); showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
       const files: File[] = [];
       for (const item of Array.from(e.clipboardData?.items ?? [])) {
         if (item.type.startsWith('image/')) {
@@ -1308,7 +1652,7 @@ export default function App() {
     for (const panel of floatingPanels) {
       void emitPanelSync(panel, buildPanelSync(panel));
     }
-  }, [doc, activeLayerId, activeTileId, foreground, background, floatingPanels, buildPanelSync, renderTick]);
+  }, [doc, activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background, floatingPanels, buildPanelSync, renderTick]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -1325,15 +1669,15 @@ export default function App() {
           case 'toggle-layer': handleToggleLayer(a.id); break;
           case 'reorder-layer': handleReorderLayer(a.id, a.toIndex); break;
           case 'opacity': handleOpacity(a.id, a.opacity); break;
-          case 'select-layer': setActiveLayerId(a.id); break;
+          case 'select-layer': handleSelectLayer(a.id); break;
         }
       } else if (a.panel === 'tiles') {
         switch (a.action) {
-          case 'select-tile': selectTile(a.id); break;
+          case 'select-tile': handlePanelSelectTile(a.id); break;
           case 'new-tile': setDialogError(''); setDialog('new-tile'); break;
           case 'clone-tile': handleCloneTile(); break;
           case 'delete-tile': handleDeleteTile(); break;
-          case 'open-tile-editor': handleOpenTileEditor(a.id); break;
+          case 'isolate-tile': handleEnterTileIsolation(a.id); break;
         }
       } else if (a.panel === 'palette') {
         if (a.action === 'set-foreground') setForeground(a.color);
@@ -1396,17 +1740,45 @@ export default function App() {
     return () => { cancelled = true; };
   }, [applySettings]);
 
-  // 首选项窗口就绪时回推当前设置；收到修改时即时生效
+  // 首选项窗口就绪时回推当前设置与快捷键；收到修改时即时生效
   useEffect(() => {
     if (!isTauri()) return;
     let unlistenReady: (() => void) | null = null;
     let unlistenUpdate: (() => void) | null = null;
-    void listen('settings://ready', () => { void emitSettingsSync(settingsRef.current); }).then((fn) => { unlistenReady = fn; });
+    let unlistenShortcuts: (() => void) | null = null;
+    void listen('settings://ready', () => {
+      void emitSettingsSync(settingsRef.current);
+      void emitShortcutsSync(shortcutsRef.current);
+    }).then((fn) => { unlistenReady = fn; });
     void listen<SettingsUpdatePayload>('settings://update', (event) => {
       applySettings(event.payload.settings);
     }).then((fn) => { unlistenUpdate = fn; });
-    return () => { unlistenReady?.(); unlistenUpdate?.(); };
+    void listen<ShortcutsPayload>('shortcuts://update', (event) => {
+      setShortcuts(resolveShortcuts(event.payload.shortcuts));
+    }).then((fn) => { unlistenShortcuts = fn; });
+    return () => { unlistenReady?.(); unlistenUpdate?.(); unlistenShortcuts?.(); };
   }, [applySettings]);
+
+  // ---- 快捷键（D-033）：单独持久化到 shortcuts.json ----
+  const shortcutsLoadedRef = useRef(false);
+  useEffect(() => {
+    applyShortcuts(shortcuts);
+    if (!shortcutsLoadedRef.current) return;
+    void saveShortcuts(diffShortcuts(shortcuts)).catch((err) => setStatus(`保存快捷键失败：${String(err)}`));
+    void emitShortcutsSync(shortcuts);
+  }, [shortcuts]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadShortcuts()
+      .catch(() => null)
+      .then((overrides) => {
+        if (cancelled || !overrides) return;
+        setShortcuts(resolveShortcuts(overrides));
+      })
+      .finally(() => { if (!cancelled) shortcutsLoadedRef.current = true; });
+    return () => { cancelled = true; };
+  }, []);
 
   const menuGroups: MenuGroup[] = [
     {
@@ -1414,7 +1786,7 @@ export default function App() {
       items: [
         { label: '新建画布…', action: () => { setDialogError(''); setDialog('new-canvas'); } },
         { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
-        { label: '保存画布  Ctrl+S', action: () => void handleSave(), disabled: !doc },
+        { label: `保存画布  ${keyLabel('edit.save')}`, action: () => void handleSave(), disabled: !doc },
         { label: '加载画布', action: () => void handleLoad(), disabled: !doc },
         { label: '导出 PNG（按画布尺寸）', action: () => void handleExportPng(), disabled: !doc },
         { label: 'divider', divider: true },
@@ -1424,15 +1796,15 @@ export default function App() {
     {
       label: '编辑',
       items: [
-        { label: '撤销  Ctrl+Z', action: handleUndo, disabled: !historyStateRef.current.canUndo },
-        { label: '重做  Ctrl+Y', action: handleRedo, disabled: !historyStateRef.current.canRedo },
+        { label: `撤销  ${keyLabel('edit.undo')}`, action: handleUndo, disabled: !historyStateRef.current.canUndo },
+        { label: `重做  ${keyLabel('edit.redo')}`, action: handleRedo, disabled: !historyStateRef.current.canRedo },
         { label: 'divider', divider: true },
-        { label: '全选  Ctrl+A', action: handleSelectAll, disabled: !doc },
-        { label: '取消选择  Ctrl+D / Esc', action: handleDeselect, disabled: !selection.length },
+        { label: `全选  ${keyLabel('edit.selectAll')}`, action: handleSelectAll, disabled: !doc },
+        { label: `取消选择  ${keyLabel('edit.deselect')} / ${keyLabel('edit.escape')}`, action: handleDeselect, disabled: !selection.length },
         { label: 'divider', divider: true },
-        { label: '自由变换  Ctrl+T', action: beginLayerTransform, disabled: !doc || !activeLayer || activeLayer.type !== 'pixel' || !!transform },
-        { label: '复制图层像素  Ctrl+C', action: handleCopyLayer, disabled: !doc || !activeLayer || activeLayer.type !== 'pixel' },
-        { label: '粘贴  Ctrl+V', action: () => internalClipboardRef.current && pasteInternalSource(internalClipboardRef.current), disabled: !doc || !internalClipboardRef.current },
+        { label: `自由变换  ${keyLabel('tool.transform')}`, action: beginLayerTransform, disabled: !doc || !!transform || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
+        { label: `复制图层像素  ${keyLabel('edit.copy')}`, action: handleCopyLayer, disabled: !doc || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
+        { label: `粘贴  ${keyLabel('edit.paste')}`, action: () => internalClipboardRef.current && pasteInternalSource(internalClipboardRef.current), disabled: !doc || !internalClipboardRef.current },
         { label: 'divider', divider: true },
         { label: '复制 Tile', action: handleCloneTile, disabled: !activeTile },
         { label: '删除 Tile', action: handleDeleteTile, disabled: !activeTile },
@@ -1454,8 +1826,8 @@ export default function App() {
     {
       label: '图层',
       items: [
-        { label: '+ 像素图层', action: () => handleLayerChange((d) => d.layers.push(createPixelLayer(d.width, d.height, `图层 ${d.layers.length + 1}`))), disabled: !doc },
-        { label: '+ Tile 图层', action: () => handleLayerChange((d) => d.layers.push(createTileLayer(`Tile 图层 ${d.layers.filter((l) => l.type === 'tile').length + 1}`))), disabled: !doc },
+        { label: '+ 像素图层', action: handleAddPixelLayer, disabled: !doc },
+        { label: '+ Tile 图层', action: handleAddTileLayer, disabled: !doc || !!isolatedTile },
         { label: '+ 参考图图层…', action: () => { setDialogError(''); setDialog('new-reference'); }, disabled: !doc },
         { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
       ],
@@ -1464,14 +1836,15 @@ export default function App() {
       label: '瓦片',
       items: [
         { label: '新建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
-        { label: '进入独立编辑模式', action: () => activeTile && handleOpenTileEditor(activeTile.id), disabled: !activeTile },
+        isolatedTile
+          ? { label: '返回父画布', action: handleExitTileIsolation }
+          : { label: '单独编辑 Tile', action: () => activeTile && handleEnterTileIsolation(activeTile.id), disabled: !activeTile },
       ],
     },
     {
       label: '窗口',
       items: [
         { label: '打开独立预览窗口', action: handleOpenPreview, disabled: !doc },
-        { label: '打开 Tile 独立编辑窗口', action: () => activeTile && handleOpenTileEditor(activeTile.id), disabled: !activeTile },
         { label: 'divider', divider: true },
         ...PANEL_IDS.map((p) => ({
           label: `显示「${PANEL_TITLES[p]}」面板`,
@@ -1485,7 +1858,7 @@ export default function App() {
   ];
 
   const contextItems: ContextMenuItem[] = contextMenu ? [
-    { label: '进入独立编辑模式', action: () => handleOpenTileEditor(contextMenu.tileId) },
+    { label: '单独编辑 Tile', action: () => handleEnterTileIsolation(contextMenu.tileId), disabled: contextMenu.tileId === isolatedTileId },
     { label: 'divider', divider: true } as ContextMenuItem,
     { label: '复制 Tile', action: handleCloneTile },
     { label: '删除 Tile', action: handleDeleteTile },
@@ -1531,6 +1904,7 @@ export default function App() {
             {documents.map((d) => (
               <div key={d.id} className={`canvas-tab ${d.id === activeDocId ? 'active' : ''}`}>
                 <button type="button" className="tab-label" onClick={() => {
+                  commitFloating();
                   setActiveDocId(d.id);
                   setActiveLayerId(d.layers[d.layers.length - 1]?.id ?? null);
                   setActiveTileId(null);
@@ -1559,6 +1933,14 @@ export default function App() {
               brushShape={brushShape}
               selectionMode={selectionMode}
               tempSelect={tempSelect}
+              tempPicker={tempPicker}
+              isolatedTileId={isolatedTile?.id ?? null}
+              onEnterTileIsolation={handleEnterTileIsolation}
+              onExitTileIsolation={handleExitTileIsolation}
+              floating={floating}
+              onBeginFloatingCopy={handleBeginFloatingCopy}
+              onMoveFloating={handleMoveFloating}
+              onDuplicateTileForDrag={handleDuplicateTileForDrag}
               canPaint={canPaint}
               transform={transform}
               selection={selection}
@@ -1579,8 +1961,8 @@ export default function App() {
               onStrokeStart={handleStrokeStart}
               onStrokeMove={handleStrokeMove}
               onStrokeEnd={handleStrokeEnd}
-              onPickColor={setForeground}
-              onStatus={setStatus}
+              onPickColor={(color, target) => (target === 'background' ? setBackground : setForeground)(color)}
+              onStatus={showNotice}
               onViewChange={setEditorView}
               onHoverInfo={setHoverInfo}
               onTransformMatrixChange={handleTransformMatrixChange}
@@ -1630,16 +2012,17 @@ export default function App() {
             </DockPanel>
             );
             if (panel === 'layers') return (
-            <DockPanel key={panel} {...common} title="图层" actions={<span className="hint">{doc?.layers.length ?? 0} 层</span>}>
+            <DockPanel key={panel} {...common} title="图层" actions={<span className="hint">{isolatedTile ? `${isolatedTile.name} · ${isolatedTile.layers.length} 层` : `${doc?.layers.length ?? 0} 层`}</span>}>
               <LayerPanel
-                layers={doc?.layers ?? []}
-                activeLayerId={activeLayerId}
-                onSelectLayer={setActiveLayerId}
+                layers={isolatedTile ? isolatedTile.layers : doc?.layers ?? []}
+                activeLayerId={isolatedTile ? activeTileLayer?.id ?? null : activeLayerId}
+                allowTileLayer={!isolatedTile}
+                onSelectLayer={handleSelectLayer}
                 onAddPixelLayer={handleAddPixelLayer}
                 onAddTileLayer={handleAddTileLayer}
                 onAddReferenceLayer={() => { setDialogError(''); setDialog('new-reference'); }}
                 onImportReference={() => fileInputRef.current?.click()}
-                onDeleteLayer={() => activeLayer && handleDeleteLayer(activeLayer.id)}
+                onDeleteLayer={() => { const id = isolatedTile ? activeTileLayer?.id : activeLayer?.id; if (id) handleDeleteLayer(id); }}
                 onToggleLayer={handleToggleLayer}
                 onReorderLayer={handleReorderLayer}
                 onOpacity={handleOpacity}
@@ -1651,8 +2034,8 @@ export default function App() {
               <TileSetPanel
                 tiles={doc ? allTiles(doc) : []}
                 activeTileId={activeTileId}
-                onSelectTile={selectTile}
-                onEnterEdit={selectTile}
+                onSelectTile={handlePanelSelectTile}
+                onEnterEdit={handleEnterTileIsolation}
                 onAddTile={() => { setDialogError(''); setDialog('new-tile'); }}
                 onContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
               />
@@ -1761,6 +2144,7 @@ export default function App() {
         }}
       />
       {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onClose={() => setContextMenu(null)} />}
+      {notice && <div className="app-notice" role="alert" onClick={() => setNotice(null)}>{notice}</div>}
     </div>
   );
 }

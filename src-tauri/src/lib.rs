@@ -812,22 +812,6 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-async fn open_tile_editor_window(app: AppHandle, tile_name: String) -> Result<(), String> {
-    let title = format!("Tilingo - 独立编辑：{tile_name}");
-    if let Some(window) = app.get_webview_window("tile-editor") {
-        window.set_title(&title).map_err(|e| e.to_string())?;
-        window.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    WebviewWindowBuilder::new(&app, "tile-editor", WebviewUrl::App("tile-editor.html".into()))
-        .title(title)
-        .inner_size(640.0, 560.0)
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 // 浮动面板：无系统边框、自绘标题栏（D-025）。grab_x / grab_y 为光标在面板内的逻辑像素偏移，
 // 给定时窗口按当前光标（桌面物理坐标）定位，使拖出位置与松手位置一致。
 #[tauri::command]
@@ -898,6 +882,7 @@ async fn open_panel_window(
 
 const LAYOUT_FILE: &str = "layout.json";
 const SETTINGS_FILE: &str = "settings.json";
+const SHORTCUTS_FILE: &str = "shortcuts.json";
 
 /// 读取面板布局（D-026）。文件不存在时返回 None，由前端使用默认布局。
 #[tauri::command]
@@ -941,6 +926,28 @@ fn save_settings(app: AppHandle, content: String) -> Result<(), String> {
     let tmp = dir.join("settings.json.tmp");
     fs::write(&tmp, content).map_err(|e| format!("写入设置失败: {e}"))?;
     fs::rename(&tmp, dir.join(SETTINGS_FILE)).map_err(|e| format!("替换设置文件失败: {e}"))
+}
+
+/// 读取快捷键配置（D-033）。文件不存在时返回 None，由前端使用默认快捷键。
+#[tauri::command]
+fn load_shortcuts(app: AppHandle) -> Result<Option<String>, String> {
+    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(SHORTCUTS_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取快捷键配置失败: {e}")),
+    }
+}
+
+/// 写入快捷键配置：先校验为合法 JSON，再写临时文件后替换（与 settings.json 一致）。
+#[tauri::command]
+fn save_shortcuts(app: AppHandle, content: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| format!("快捷键配置不是合法 JSON: {e}"))?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let tmp = dir.join("shortcuts.json.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("写入快捷键配置失败: {e}"))?;
+    fs::rename(&tmp, dir.join(SHORTCUTS_FILE)).map_err(|e| format!("替换快捷键配置文件失败: {e}"))
 }
 
 #[derive(Clone, Serialize)]
@@ -1068,7 +1075,6 @@ pub fn run() {
             document_saved,
             pick_screen_color,
             open_preview_window,
-            open_tile_editor_window,
             open_settings_window,
             set_main_title,
             open_panel_window,
@@ -1078,7 +1084,9 @@ pub fn run() {
             load_layout,
             save_layout,
             load_settings,
-            save_settings
+            save_settings,
+            load_shortcuts,
+            save_shortcuts
         ])
         .run(tauri::generate_context!())
         .expect("Tilingo 应用启动失败");

@@ -24,10 +24,10 @@ export function createPixelLayer(width: number, height: number, name = '图层 1
   };
 }
 
-/** 参考图图层：画布 W×H 的整数倍分辨率像素层（D-019 / D-020） */
-export function createReferenceLayer(doc: CanvasDocument, scale = 2, name = '参考图图层'): PixelLayer {
+/** 参考图图层：所在画布（文档或 Tile 子画布，D-031）W×H 的整数倍分辨率像素层（D-019 / D-020） */
+export function createReferenceLayer(canvas: { width: number; height: number }, scale = 2, name = '参考图图层'): PixelLayer {
   const s = Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(scale)));
-  const layer = createPixelLayer(doc.width * s, doc.height * s, name);
+  const layer = createPixelLayer(canvas.width * s, canvas.height * s, name);
   layer.role = 'reference';
   layer.resolutionScale = s;
   return layer;
@@ -61,7 +61,7 @@ export function createEmptyDocument(name: string, width: number, height: number,
     height,
     gridSize,
     showGrid: true,
-    layers: [createTileLayer(), base],
+    layers: [base],
   };
 }
 
@@ -86,11 +86,18 @@ export function clonePixelLayer(layer: PixelLayer): PixelLayer {
   return { ...layer, rgba: new Uint8ClampedArray(layer.rgba) };
 }
 
+/** 原样深拷贝 Tile 实例（保留 id 与 createdAt），用于文档快照与撤销 */
 export function cloneTileInstance(tile: TileInstance): TileInstance {
+  return { ...tile, layers: tile.layers.map(clonePixelLayer) };
+}
+
+/** 复制出新的 Tile 实例：分配新 ID 与创建时间，内部图层与像素深拷贝并分配新图层 ID（D-005） */
+export function duplicateTileInstance(tile: TileInstance): TileInstance {
   return {
     ...tile,
+    id: newId(),
     createdAt: Date.now() + Math.random(),
-    layers: tile.layers.map(clonePixelLayer),
+    layers: tile.layers.map((l) => ({ ...clonePixelLayer(l), id: newId() })),
   };
 }
 
@@ -139,11 +146,11 @@ export function blendLayer(
   }
 }
 
-/** 合成任意像素画布（Tile 子画布复用） */
+/** 合成任意像素画布（Tile 子画布复用）；参考图图层不参与合成（D-023 / D-031），只在 Tile 单独编辑时由视口单独绘制 */
 export function compositeCanvas(canvas: CanvasBase<PixelLayer>): Uint8ClampedArray {
   const out = new Uint8ClampedArray(canvas.width * canvas.height * 4);
   for (const layer of canvas.layers) {
-    if (!layer.visible) continue;
+    if (!layer.visible || isReferenceLayer(layer)) continue;
     blendLayer(out, canvas.width, canvas.height, layer.rgba, layer.width, layer.height, layer.opacity);
   }
   return out;

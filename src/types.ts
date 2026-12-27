@@ -41,11 +41,27 @@ export interface TransformSession {
   source: TransformSource;
   matrix: AffineMatrix;
   targetLayerId: Id;
-  targetTile?: { tileId: Id; layerId: Id }; // 粘贴到 Tile 实例内部时指定目标子画布图层
+  targetTile?: { tileId: Id; layerId: Id }; // 目标为 Tile 内部图层时指定；matrix 仍为画布世界坐标，提交时换算到 Tile 本地
   sampling: TransformSampling;
   replace: boolean; // true：清空目标层后写入；false：source-over 合成到目标层
   beforeDoc: CanvasDocument; // 进入变换前的文档快照，用于提交时的撤销点
   newLayer?: PixelLayer; // 导入时新建的参考图图层，Enter 提交时才加入文档
+}
+
+/** 悬浮像素（D-032）：选择工具 Alt 拖动复制的选区像素；坐标为画布世界像素，rgba 为目标层倍率下的包围盒缓冲（选区外 alpha=0） */
+export interface FloatingPixels {
+  docId: Id;
+  target: { kind: 'tile'; tileId: Id; layerId: Id } | { kind: 'canvas'; layerId: Id };
+  scale: number;
+  smooth: boolean;
+  bx: number;
+  by: number;
+  bw: number;
+  bh: number;
+  rgba: Uint8ClampedArray;
+  baseRects: SelectionRect[];
+  dx: number;
+  dy: number;
 }
 
 /** 统一画布抽象：文档画布与 Tile 子画布共享尺寸、网格辅助线与图层栈 */

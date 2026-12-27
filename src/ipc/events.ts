@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo } from '@tauri-apps/api/event';
-import type { BrushShape, RGBA } from '../types';
 import { isTauri } from './commands';
 import type { AppSettings } from './settings';
+import type { ShortcutMap } from './shortcuts';
 
 export interface SerializedTileAsset {
   id: string;
@@ -15,36 +15,6 @@ export interface SerializedTileAsset {
 export interface TilesUpdatedPayload {
   tiles: SerializedTileAsset[];
   selectedTileId: string | null;
-}
-
-export interface SerializedPixelLayerAsset {
-  id: string;
-  name: string;
-  visible: boolean;
-  opacity: number;
-  width: number;
-  height: number;
-  rgba: string;
-}
-
-export interface TileOpenPayload {
-  tile: SerializedTileAsset & {
-    gridSize: number;
-    showGrid: boolean;
-    layers: SerializedPixelLayerAsset[];
-  };
-  tileLayerId: string;
-}
-
-export interface TileStrokePayload {
-  tileId: string;
-  layerId: string;
-  x: number;
-  y: number;
-  color: RGBA;
-  erase: boolean;
-  size: number;
-  shape: BrushShape;
 }
 
 export function bytesToBase64(bytes: Uint8ClampedArray): string {
@@ -93,23 +63,24 @@ export async function emitSettingsUpdate(settings: AppSettings): Promise<void> {
   if (isTauri()) await emitTo('main', 'settings://update', { settings });
 }
 
+/** 快捷键同步（D-033）：主窗口为权威，单独持久化到 shortcuts.json */
+export interface ShortcutsPayload {
+  shortcuts: ShortcutMap;
+}
+
+export async function emitShortcutsSync(shortcuts: ShortcutMap): Promise<void> {
+  if (isTauri()) await emitTo('settings', 'shortcuts://sync', { shortcuts });
+}
+
+export async function emitShortcutsUpdate(shortcuts: ShortcutMap): Promise<void> {
+  if (isTauri()) await emitTo('main', 'shortcuts://update', { shortcuts });
+}
+
 /** 首选项窗口就绪后通知主窗口，主窗口据此回推当前设置 */
 export async function emitSettingsReady(): Promise<void> {
   if (isTauri()) await emitTo('main', 'settings://ready');
 }
 
-export async function openTileEditorWindow(tileName: string): Promise<void> {
-  if (isTauri()) await invoke<void>('open_tile_editor_window', { tileName });
-}
-
 export async function emitTilesUpdated(payload: TilesUpdatedPayload): Promise<void> {
   if (isTauri()) await emitTo('preview', 'tiles://updated', payload);
-}
-
-export async function emitTileOpen(payload: TileOpenPayload): Promise<void> {
-  if (isTauri()) await emitTo('tile-editor', 'tile://open', payload);
-}
-
-export async function emitTileStroke(payload: TileStrokePayload): Promise<void> {
-  if (isTauri()) await emitTo('main', 'tile://stroke', payload);
 }

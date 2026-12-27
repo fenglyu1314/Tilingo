@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '../ipc/commands';
-import { emitSettingsReady, emitSettingsUpdate, type SettingsSyncPayload } from '../ipc/events';
+import { emitSettingsReady, emitSettingsUpdate, emitShortcutsUpdate, type SettingsSyncPayload, type ShortcutsPayload } from '../ipc/events';
+import {
+  commandBindingFromEvent, DEFAULT_SHORTCUTS, findConflicts, formatBinding, getAction, holdBindingFromEvent,
+  isModifierName, resolveShortcuts, SHORTCUT_ACTIONS, type ShortcutId, type ShortcutMap,
+} from '../ipc/shortcuts';
 import { CHECKER_SIZES, DEFAULT_SETTINGS, type AppSettings, type CheckerSize } from '../ipc/settings';
 import { ColorButton, parseHexColor, rgbaToHex } from '../ui/ColorPicker';
 import { BUILTIN_PRESETS, type ThemePreset } from '../theme/presets';
@@ -9,14 +13,18 @@ import { findPreset } from '../theme/store';
 import { PRIMARY_TOKEN_META, type ThemeToken, type ThemeTokens } from '../theme/tokens';
 import type { RGBA } from '../types';
 
-type SettingsCategory = 'general' | 'theme' | 'grid' | 'canvas';
+type SettingsCategory = 'general' | 'theme' | 'grid' | 'canvas' | 'shortcuts';
 
 const CATEGORIES: { id: SettingsCategory; label: string }[] = [
   { id: 'general', label: '通用' },
   { id: 'theme', label: '主题' },
   { id: 'grid', label: '网格' },
   { id: 'canvas', label: '画布' },
+  { id: 'shortcuts', label: '快捷键' },
 ];
+
+/** 快捷键分组（按动作表顺序） */
+const SHORTCUT_GROUPS = [...new Set(SHORTCUT_ACTIONS.map((a) => a.group))];
 
 const clampInt = (v: number, min: number, max: number) => Math.max(min, Math.min(max, Math.round(v)));
 
@@ -42,16 +50,73 @@ export function SettingsWindow() {
   const [category, setCategory] = useState<SettingsCategory>('general');
   const [naming, setNaming] = useState(false);
   const [presetName, setPresetName] = useState('');
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(DEFAULT_SHORTCUTS);
+  const [recording, setRecording] = useState<ShortcutId | null>(null);
+  const [shortcutNotice, setShortcutNotice] = useState('');
 
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | null = null;
+    let unlistenShortcuts: (() => void) | null = null;
     void listen<SettingsSyncPayload>('settings://sync', (event) => {
       setSettings(event.payload.settings);
     }).then((fn) => { unlisten = fn; });
+    void listen<ShortcutsPayload>('shortcuts://sync', (event) => {
+      setShortcuts(resolveShortcuts(event.payload.shortcuts));
+    }).then((fn) => { unlistenShortcuts = fn; });
     void emitSettingsReady();
-    return () => unlisten?.();
+    return () => { unlisten?.(); unlistenShortcuts?.(); };
   }, []);
+
+  // ---- 快捷键页（D-033）----
+  const updateShortcuts = (next: ShortcutMap) => {
+    setShortcuts(next);
+    void emitShortcutsUpdate(next);
+  };
+
+  /** 设置绑定；同一冲突范围内已占用该键的动作改为未设置 */
+  const assignShortcut = (id: ShortcutId, binding: string | null) => {
+    const next: ShortcutMap = { ...shortcuts, [id]: binding };
+    const conflicts = binding ? findConflicts(shortcuts, id, binding) : [];
+    for (const c of conflicts) next[c] = null;
+    updateShortcuts(next);
+    setShortcutNotice(conflicts.length
+      ? `「${binding}」原属于「${conflicts.map((c) => getAction(c).label).join('、')}」，已改为未设置`
+      : '');
+  };
+
+  // 录制按键：命令键需按下主键（可带修饰键）；按住键取单个物理键；拖动修饰键只接受 Ctrl / Alt / Shift
+  useEffect(() => {
+    if (!recording) return;
+    const kind = getAction(recording).kind;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      let binding: string | null = null;
+      if (kind === 'command') binding = commandBindingFromEvent(e);
+      else {
+        const name = holdBindingFromEvent(e);
+        if (kind === 'modifier' && name && !isModifierName(name)) {
+          setShortcutNotice('拖动修饰键只能是 Ctrl / Alt / Shift');
+          return;
+        }
+        binding = name;
+      }
+      if (!binding) return;
+      assignShortcut(recording, binding);
+      setRecording(null);
+    };
+    const onKeyUp = (e: KeyboardEvent) => { if (e.key === 'Alt') e.preventDefault(); };
+    const onBlur = () => setRecording(null);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  });
 
   const update = (patch: Partial<AppSettings>) => {
     setSettings((prev) => {
@@ -256,6 +321,41 @@ export function SettingsWindow() {
                     <option key={size} value={size}>{size} × {size} px</option>
                   ))}
                 </select>
+              </div>
+            </>
+          )}
+          {category === 'shortcuts' && (
+            <>
+              <div className="settings-shortcut-intro hint">
+                点击快捷键后按下新按键（再次点击取消录制）；拖动修饰键只能是 Ctrl / Alt / Shift；同一范围内冲突时，原动作改为未设置。
+              </div>
+              {SHORTCUT_GROUPS.map((group) => (
+                <div key={group} className="settings-theme-group">
+                  <div className="settings-theme-group-title">{group}</div>
+                  {SHORTCUT_ACTIONS.filter((a) => a.group === group).map((a) => {
+                    const id = a.id as ShortcutId;
+                    const value = shortcuts[id];
+                    return (
+                      <div key={a.id} className="settings-field settings-shortcut-row">
+                        <div className="settings-label"><span>{a.label}</span></div>
+                        <button
+                          type="button"
+                          className={`settings-shortcut-key mono ${recording === id ? 'recording' : ''} ${value ? '' : 'unset'}`}
+                          onClick={() => { setShortcutNotice(''); setRecording(recording === id ? null : id); }}
+                          title="点击后按下新按键"
+                        >
+                          {recording === id ? '请按下按键…' : formatBinding(value)}
+                        </button>
+                        <button type="button" onClick={() => assignShortcut(id, a.defaultBinding)} disabled={value === a.defaultBinding} title={`恢复默认（${a.defaultBinding}）`}>默认</button>
+                        <button type="button" onClick={() => assignShortcut(id, null)} disabled={!value} title="清除快捷键">清除</button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+              <div className="settings-theme-actions">
+                <button type="button" onClick={() => { updateShortcuts(DEFAULT_SHORTCUTS); setShortcutNotice('已恢复全部默认快捷键'); }}>全部恢复默认</button>
+                {shortcutNotice && <span className="hint">{shortcutNotice}</span>}
               </div>
             </>
           )}

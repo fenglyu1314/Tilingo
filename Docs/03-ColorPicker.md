@@ -1,6 +1,6 @@
 # 03 拾色器设计
 
-> 依据：当前代码实现（主要文件：`src/ui/ColorPicker.tsx`、`src/ui/Panels.tsx`、`src/ui/ToolRail.tsx`、`src/editor/EditorPanel.tsx`、`src/App.tsx`、`src/ipc/panels.ts`、`src-tauri/src/lib.rs`、`src/styles.css`）；相关决策见 `Docs/DecisionLog.md`（D-012、D-015、D-018、D-025、D-026、D-029）。
+> 依据：当前代码实现（主要文件：`src/ui/ColorPicker.tsx`、`src/ui/Panels.tsx`、`src/ui/ToolRail.tsx`、`src/editor/EditorPanel.tsx`、`src/App.tsx`、`src/ipc/panels.ts`、`src-tauri/src/lib.rs`、`src/styles.css`）；相关决策见 `Docs/DecisionLog.md`（D-012、D-015、D-018、D-025、D-026、D-029、D-030）。
 > 用途：记录现有拾色器的设计与代码边界，供后续维护对照；本文只描述已实现行为，不提出新方案。
 > 日期：2026-12-27
 
@@ -28,7 +28,7 @@
 ### 2.2 主窗口为颜色权威
 
 - `src/App.tsx` 持有 `foreground`（默认 `[240, 220, 130, 255]`）与 `background`（默认 `[29, 43, 83, 255]`），`swapColors()` 交换两者；颜色不属于 `CanvasDocument`，不进入撤销栈与文档序列化。
-- 绘制与填充取前景色：`foregroundRef` 供笔画、油漆桶使用；`EditorPanel` 的 `onPickColor={setForeground}` 把画布吸管结果写回前景色。
+- 画笔、油漆桶左键取 `foregroundRef`、右键取 `backgroundRef`（`StrokeColorSource`）；`EditorPanel` 的 `onPickColor` 按左 / 右键把画布吸管结果写回前景色 / 背景色。
 - 浮动面板按 D-012 / D-025 协议与主窗口保持一致：`PanelSyncPayload` 携带 `foreground` / `background` 经 `panel://sync` 下发；`PanelAction` 中 `color` 与 `palette` 面板的 `set-foreground` / `set-background`、`color` 的 `swap-colors`、两面板的 `activate-canvas-picker` 经 `panel://action` 回传主窗口（`src/ipc/panels.ts`、`src/panels/PanelWindow.tsx`）。
 
 ### 2.3 颜色入口一览
@@ -38,7 +38,6 @@
 | 工具箱前景 / 背景色块 | `ColorButton` 覆盖整个色块，点击弹出拾色器；`placement="right"`；旁边有交换按钮与前景 alpha 百分比 | `src/ui/ToolRail.tsx` |
 | 新建画布 / 新建 Tile 对话框 | 背景颜色字段用 `ColorButton` 与 `rgbaToHex` 文本（D-018） | `src/ui/Dialogs.tsx`、`src/App.tsx` |
 | 首选项「主题」「网格」页 | 主题主色覆盖、网格线颜色用 `ColorButton`，结果写为 HEX 字符串 | `src/settings/SettingsWindow.tsx` |
-| Tile 独立编辑工具条 | `ColorButton` 设置该窗口局部前景色 | `src/editor/TileEditorWindow.tsx` |
 | 调色板面板 | 32 色预设色板（左键前景 / 右键背景）+「拾色器」按钮 | `src/ui/Panels.tsx` 的 `PalettePanel` |
 | 颜色面板 | SV 方块、色相条、透明度滑条与 HEX 编辑当前目标色 | `src/ui/Panels.tsx` 的 `ColorPanel` |
 
@@ -85,8 +84,10 @@
 
 - 工具 `picker`（快捷键 `I`，`EditorTool` 之一）在可绘制时可用；`ColorButton`、调色板、颜色面板的 `onCanvasPick` 都指向 `handleSelectTool('picker')`，浮动面板经 `activate-canvas-picker` 动作回传。
 - `pickCanvasColor(wx, wy, hit)`（`src/editor/EditorPanel.tsx`）按画布世界坐标读取**当前激活图层**的真实 RGBA（含 alpha）：普通像素图层用 `readPixel(layer, px, py)`；命中 Tile 时先由 `strokeTargetAt` 定位目标，再换算 Tile 内局部坐标读取 Tile 内部图层。
-- 点击（`handlePointerDown`）仅在画布范围内且 `picked[3] > 0` 时调用 `onPickColor`，即完全透明像素不取色；取色不进入绘制分支、不产生撤销记录。
-- 悬停预览（`handlePointerMove`）：仅在 `picker` 工具、可绘制、无变换、无空格临时工具与无拖动时生效；预览经 `createPortal` 挂到 `body`，76×76 棋盘格底 + 颜色填充 + 中心十字 + HEX 文本，位置为 `(clientX - 88, clientY - 88)`（光标左上方）；颜色相同且光标位移小于 2px 时复用上一状态，避免重复渲染；指针离开、工具 / 可绘制状态 / 变换变化时清空。
+- 点击（`handlePointerDown`）在可编辑范围内（画布 W×H；Tile 单独编辑模式下为该 Tile 矩形，D-030）原样取 RGBA，完全透明像素同样取色；取色不进入绘制分支、不产生撤销记录。
+- 左键写入前景色、右键写入背景色（`onPickColor(color, 'foreground' | 'background')`）；画笔、油漆桶、吸管共用 `usesColorButtons()` 判定，三者右键均不弹出 Tile 上下文菜单。
+- 无悬停预览；吸管工具生效时画布光标为吸管图标（`PICKER_CURSOR`，SVG data URL，热点在尖端，回退 `crosshair`）。
+- 画笔工具下按住 Alt 临时切换为吸管（`App.tsx` 的 `tempPicker` → `EditorPanel` 的 `effectiveTool`），松开或窗口失焦恢复；Alt 按下 / 松开均 `preventDefault`，避免激活窗口菜单。
 
 ## 6. 全屏吸管（Windows）
 
@@ -183,9 +184,9 @@
 
 ### 7.6 浮层层级与画布吸管预览
 
-CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 101 → 面板拖动幽灵 200 → 拾色器弹层 300 → 画布吸管预览 400。弹层与预览都挂在 `body`，避免被停靠面板或画布视口的 `overflow: hidden` 裁切。
+CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 101 → 面板拖动幽灵 200 → 拾色器弹层 300。弹层挂在 `body`，避免被停靠面板或画布视口的 `overflow: hidden` 裁切。
 
-画布吸管预览 `.canvas-picker-preview` 为 76×76 固定定位、`pointer-events: none`，位于 `(clientX - 88, clientY - 88)`（光标左上方）；内部是棋盘格底 + 颜色填充 + 9×9 中心十字 + 底部 HEX 文本条。全屏吸管启动后由 Rust 原生置顶窗口覆盖整个虚拟桌面，不在上述 CSS 层级内；此时页面加 `.eyedropper-active` 强制十字光标。
+画布吸管不再有悬停预览，仅切换为吸管光标。全屏吸管启动后由 Rust 原生置顶窗口覆盖整个虚拟桌面，不在上述 CSS 层级内；此时页面加 `.eyedropper-active` 强制十字光标。
 
 ### 7.7 全屏吸管放大镜（Rust 自绘布局）
 
@@ -195,9 +196,9 @@ CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 10
 
 ## 8. 样式与实现约束
 
-`src/styles.css` 中与拾色器相关的类：`.alpha-checker`（透明棋盘格）、`.color-btn` / `.color-btn-fill` / `.color-btn-cover`、`.picker-trigger-*`、`.color-popover*`（`z-index: 300`）、`.rgba-*`（对比、SV、色相条、滑杆、HEX、模式切换、吸管按钮）、`.canvas-picker-preview*`（`z-index: 400`）、`.eyedropper-active`（强制十字光标）、`.palette-*`（预设色板）与 `.color-panel-*`（颜色面板，含 `.color-panel-sv`）。
+`src/styles.css` 中与拾色器相关的类：`.alpha-checker`（透明棋盘格）、`.color-btn` / `.color-btn-fill` / `.color-btn-cover`、`.picker-trigger-*`、`.color-popover*`（`z-index: 300`）、`.rgba-*`（对比、SV、色相条、滑杆、HEX、模式切换、吸管按钮）、`.eyedropper-active`（强制十字光标）、`.palette-*`（预设色板）与 `.color-panel-*`（颜色面板，含 `.color-panel-sv`）。
 
-拾色器弹层与画布吸管预览都用 `createPortal` 挂到 `document.body`，避免被停靠面板 / 画布视口的 `overflow: hidden` 裁切。颜色面板、调色板遵循 D-025 / D-026 的面板布局与持久化；主题色由 `src/theme/` 的语义 token 管理（D-029），拾色器只产出 RGBA / HEX，不直接改主题 token。
+拾色器弹层用 `createPortal` 挂到 `document.body`，避免被停靠面板 / 画布视口的 `overflow: hidden` 裁切。颜色面板、调色板遵循 D-025 / D-026 的面板布局与持久化；主题色由 `src/theme/` 的语义 token 管理（D-029），拾色器只产出 RGBA / HEX，不直接改主题 token。
 
 当前实现不含：CMYK / Lab 等其它颜色模型、色域警告与非 Web 安全色提示、颜色历史或自定义色板持久化、非 Windows 的全屏吸管。以上属代码事实而非方案取舍；是否需要补做 `[待定]`，性能与跨窗口同步开销无实测数据 `[待验证]`。
 
@@ -209,7 +210,7 @@ CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 10
 | 颜色工具、HSV 转换、拖动、滑杆、弹出式拾色器、全屏吸管前端入口 | `src/ui/ColorPicker.tsx` |
 | 颜色面板、调色板、图层 / Tile 集面板 | `src/ui/Panels.tsx` |
 | 工具箱色块与交换 | `src/ui/ToolRail.tsx` |
-| 画布吸管工具与悬停预览 | `src/editor/EditorPanel.tsx` |
+| 画布吸管工具、吸管光标与左右键取色 | `src/editor/EditorPanel.tsx` |
 | 颜色权威状态、菜单 / 工具 / 面板动作接线 | `src/App.tsx` |
 | 面板同步协议与动作类型 | `src/ipc/panels.ts`、`src/panels/PanelWindow.tsx` |
 | 全屏吸管 Rust 命令与 Win32 实现 | `src-tauri/src/lib.rs`（`pick_screen_color`、`screen_picker`） |

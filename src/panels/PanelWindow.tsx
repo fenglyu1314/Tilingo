@@ -140,6 +140,7 @@ export function PanelWindow() {
               onAddTileLayer={() => send({ panel: 'layers', action: 'add-tile-layer' })}
               onAddReferenceLayer={() => send({ panel: 'layers', action: 'add-reference-layer' })}
               onImportReference={() => send({ panel: 'layers', action: 'import-reference' })}
+              allowTileLayer={state?.allowTileLayer}
             />
           </>
         )}
@@ -152,8 +153,8 @@ export function PanelWindow() {
                   type="button"
                   className={`tile-slot ${t.active ? 'selected' : ''}`}
                   onClick={() => send({ panel: 'tiles', action: 'select-tile', id: t.id })}
-                  onDoubleClick={() => send({ panel: 'tiles', action: 'open-tile-editor', id: t.id })}
-                  title={`${t.name} (${t.width}×${t.height})\n双击进入独立编辑`}
+                  onDoubleClick={() => send({ panel: 'tiles', action: 'isolate-tile', id: t.id })}
+                  title={`${t.name} (${t.width}×${t.height})\n双击单独编辑`}
                 >
                   <canvas
                     ref={(node) => {
@@ -175,7 +176,7 @@ export function PanelWindow() {
               <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'clone-tile' })}>复制</button>
               <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'delete-tile' })}>删除</button>
             </div>
-            <div className="panel-hint">单击选中 · 双击打开独立编辑窗口</div>
+            <div className="panel-hint">单击选中 · 双击单独编辑</div>
           </>
         )}
         {panel === 'palette' && (

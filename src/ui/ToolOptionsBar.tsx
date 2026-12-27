@@ -1,10 +1,11 @@
 import type { BrushShape, EditorTool, SelectionMode, TransformSampling } from '../types';
 import { Icon, type IconName } from './icons';
+import { useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 
-const SELECTION_MODES: { mode: SelectionMode; icon: IconName; label: string; title: string }[] = [
+const SELECTION_MODES = (k: (id: ShortcutId) => string): { mode: SelectionMode; icon: IconName; label: string; title: string }[] => [
   { mode: 'replace', icon: 'selectionNew', label: '新选区', title: '新选区：拖拽范围替换当前选区' },
-  { mode: 'add', icon: 'selectionAdd', label: '加选', title: '加选：与当前选区取并集（Shift 拖拽可临时加选）' },
-  { mode: 'subtract', icon: 'selectionSubtract', label: '减选', title: '减选：从当前选区扣除拖拽范围（Alt 拖拽可临时减选）' },
+  { mode: 'add', icon: 'selectionAdd', label: '加选', title: `加选：与当前选区取并集（${k('mod.selectAdd')} 拖拽可临时加选）` },
+  { mode: 'subtract', icon: 'selectionSubtract', label: '减选', title: `减选：从当前选区扣除拖拽范围（${k('mod.selectSubtract')} 拖拽可临时减选）` },
   { mode: 'intersect', icon: 'selectionIntersect', label: '相交选区', title: '相交选区：仅保留与当前选区重叠的部分' },
 ];
 
@@ -36,19 +37,22 @@ export interface ToolOptionsBarProps {
 }
 
 export function ToolOptionsBar(props: ToolOptionsBarProps) {
+  // 选项文案中的按键随首选项「快捷键」配置变化（D-033）
+  const sc = useShortcuts();
+  const k = (id: ShortcutId) => sc[id] ?? '未设置';
   return (
     <div className={`tool-options-bar ${props.disabled ? 'disabled' : ''}`}>
       <label className="option-field">
         <span>工具</span>
         <select value={props.tool} disabled={props.disabled} onChange={(e) => props.onSelectTool(e.target.value as EditorTool)}>
-          <option value="select">选择/移动 (V)</option>
-          <option value="marquee">矩形选区 (M)</option>
-          <option value="transform">自由变换 (Ctrl+T)</option>
-          <option value="hand">抓手 (H)</option>
-          <option value="brush" disabled={!props.canPaint}>铅笔 (B)</option>
-          <option value="eraser" disabled={!props.canPaint}>橡皮 (E)</option>
-          <option value="bucket" disabled={!props.canPaint}>油漆桶 (G)</option>
-          <option value="picker" disabled={!props.canPaint}>拾色器 (I)</option>
+          <option value="select">选择/移动 ({k('tool.select')})</option>
+          <option value="marquee">矩形选区 ({k('tool.marquee')})</option>
+          <option value="transform">自由变换 ({k('tool.transform')})</option>
+          <option value="hand">抓手 ({k('tool.hand')})</option>
+          <option value="brush" disabled={!props.canPaint}>铅笔 ({k('tool.brush')})</option>
+          <option value="eraser" disabled={!props.canPaint}>橡皮 ({k('tool.eraser')})</option>
+          <option value="bucket" disabled={!props.canPaint}>油漆桶 ({k('tool.bucket')})</option>
+          <option value="picker" disabled={!props.canPaint}>吸管 ({k('tool.picker')})</option>
         </select>
       </label>
       <span className="option-sep" />
@@ -61,15 +65,15 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
               <option value="nearest">最近邻</option>
             </select>
           </label>
-          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCommit} title="提交并栅格化 (Enter)">提交 Enter</button>
-          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCancel} title="取消 (Esc)">取消 Esc</button>
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCommit} title={`提交并栅格化 (${k('transform.commit')})`}>提交 {k('transform.commit')}</button>
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCancel} title={`取消 (${k('transform.cancel')})`}>取消 {k('transform.cancel')}</button>
         </>
-      ) : props.tool === 'select' && <span className="option-hint">点选并拖动 Tile 实例或参考图图层；按住 Ctrl 可临时切换</span>}
+      ) : props.tool === 'select' && <span className="option-hint">点选并拖动 Tile 实例或参考图图层；按住 {k('hold.tempSelect')} 可临时切换；{k('mod.duplicate')}+拖动复制 Tile 或选区像素</span>}
       {props.tool === 'marquee' && (
         <>
           <span className="option-field">
             <span>模式</span>
-            {SELECTION_MODES.map((m) => (
+            {SELECTION_MODES(k).map((m) => (
               <button
                 key={m.mode}
                 type="button"
@@ -82,8 +86,8 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
               ><Icon name={m.icon} size={14} /></button>
             ))}
           </span>
-          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title="全选画布 (Ctrl+A)">全选</button>
-          <span className="option-hint">拖拽框选 · Shift 加选 · Alt 减选 · Ctrl+D / Esc 取消 · 仅选区内可编辑像素</span>
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title={`全选画布 (${k('edit.selectAll')})`}>全选</button>
+          <span className="option-hint">拖拽框选 · {k('mod.selectAdd')} 加选 · {k('mod.selectSubtract')} 减选 · {k('edit.deselect')} / {k('edit.escape')} 取消 · 仅选区内可编辑像素</span>
         </>
       )}
       {props.tool === 'bucket' && (
@@ -140,10 +144,10 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <button type="button" disabled={props.disabled} onClick={props.onZoom100}>100%</button>
         </>
       )}
-      {props.tool === 'picker' && <span className="option-hint">从当前 Tile 当前图层取样前景色</span>}
+      {props.tool === 'picker' && <span className="option-hint">从当前像素图层取色；Tile 内容需双击进入单独编辑模式</span>}
       {props.hasSelection && (
         <div className="option-right">
-          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onDeselect} title="取消选择 (Ctrl+D)">取消选择</button>
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onDeselect} title={`取消选择 (${k('edit.deselect')})`}>取消选择</button>
         </div>
       )}
     </div>

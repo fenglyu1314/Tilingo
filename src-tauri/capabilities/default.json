@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "默认能力集合",
-  "windows": ["main", "preview", "tile-editor", "settings", "panel-color", "panel-layers", "panel-tiles", "panel-palette"],
+  "windows": ["main", "preview", "settings", "panel-color", "panel-layers", "panel-tiles", "panel-palette"],
   "permissions": ["core:default", "core:event:allow-emit-to"]
 }

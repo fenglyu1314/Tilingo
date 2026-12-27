@@ -42,6 +42,8 @@ export interface PanelSyncPayload {
   disabled?: boolean;
   layers: PanelLayerSnapshot[];
   activeLayerId: Id | null;
+  /** 是否允许新建 Tile 图层；Tile 单独编辑时为 false（D-031） */
+  allowTileLayer?: boolean;
   tiles: PanelTileSnapshot[];
   activeTileId: Id | null;
   foreground: RGBA;
@@ -71,7 +73,7 @@ export type PanelAction =
   | { panel: 'tiles'; action: 'new-tile' }
   | { panel: 'tiles'; action: 'clone-tile' }
   | { panel: 'tiles'; action: 'delete-tile' }
-  | { panel: 'tiles'; action: 'open-tile-editor'; id: Id }
+  | { panel: 'tiles'; action: 'isolate-tile'; id: Id }
   | { panel: 'palette'; action: 'set-foreground' | 'set-background'; color: RGBA }
   | { panel: 'palette'; action: 'activate-canvas-picker' }
   | { panel: 'color'; action: 'set-foreground' | 'set-background'; color: RGBA }

@@ -290,6 +290,8 @@ export interface LayerFooterProps {
   onAddTileLayer: () => void;
   onAddReferenceLayer: () => void;
   onImportReference: () => void;
+  /** Tile 单独编辑时为 false：Tile 内部不允许新建 Tile 图层（D-031） */
+  allowTileLayer?: boolean;
 }
 
 /** 图层面板底部：单个「添加图层」下拉 + 删除当前选中图层 */
@@ -297,7 +299,7 @@ export function LayerFooter(props: LayerFooterProps) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const items: ContextMenuItem[] = [
     { label: '像素图层', action: props.onAddPixelLayer },
-    { label: 'Tile 图层', action: props.onAddTileLayer },
+    { label: 'Tile 图层', action: props.onAddTileLayer, disabled: props.allowTileLayer === false },
     { label: '参考图图层…', action: props.onAddReferenceLayer },
     { label: 'divider', divider: true },
     { label: '导入参考图…', action: props.onImportReference },
@@ -333,6 +335,7 @@ export interface LayerPanelProps {
   onToggleLayer: (id: Id) => void;
   onReorderLayer: (id: Id, toIndex: number) => void;
   onOpacity: (id: Id, opacity: number) => void;
+  allowTileLayer?: boolean;
 }
 
 export function LayerPanel(props: LayerPanelProps) {
@@ -380,6 +383,7 @@ export function LayerPanel(props: LayerPanelProps) {
         onAddTileLayer={props.onAddTileLayer}
         onAddReferenceLayer={props.onAddReferenceLayer}
         onImportReference={props.onImportReference}
+        allowTileLayer={props.allowTileLayer}
       />
     </div>
   );
@@ -417,7 +421,7 @@ export function TileSetPanel(props: TileSetPanelProps) {
           <Icon name="plus" size={18} />
         </button>
       </div>
-      <div className="panel-hint">单击选中 · 双击绘制 · 右键独立编辑</div>
+      <div className="panel-hint">单击选中 · 双击单独编辑 · 右键菜单</div>
     </div>
   );
 }
