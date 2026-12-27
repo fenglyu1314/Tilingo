@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { EditorPanel, type HoverInfo, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
+import { EditorPanel, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
 import { isTauri, loadDocument, saveDocument } from './ipc/commands';
 import {
   bytesToBase64,
@@ -113,7 +113,7 @@ interface ImportQueueItem {
 import { ContextMenu, ModalDialog, type ContextMenuItem } from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
 import { MenuBar, type MenuGroup } from './ui/MenuBar';
-import { LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
+import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
 import { StatusBar } from './ui/StatusBar';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
 import { ToolRail } from './ui/ToolRail';
@@ -180,6 +180,7 @@ export default function App() {
   const refreshHistory = () => forceHistoryState((v) => v + 1);
 
   const doc = documents.find((d) => d.id === activeDocId) ?? null;
+  const swapColors = () => { setForeground(background); setBackground(foreground); };
   const docRef = useRef(doc);
   docRef.current = doc;
   const docTitleName = doc?.name ?? null;
@@ -188,6 +189,10 @@ export default function App() {
   documentsRef.current = documents;
   const foregroundRef = useRef(foreground);
   foregroundRef.current = foreground;
+  const backgroundRef = useRef(background);
+  backgroundRef.current = background;
+  /** 当前笔画颜色：落笔时按键决定，整笔不随颜色面板变化 */
+  const strokeColorRef = useRef<RGBA>(foreground);
   const toolRef = useRef(tool);
   toolRef.current = tool;
   const selection = activeDocId ? (selectionByDoc[activeDocId] ?? EMPTY_SELECTION) : EMPTY_SELECTION;
@@ -1081,8 +1086,9 @@ export default function App() {
     broadcastTiles(doc, activeTileId);
   }
 
-  function handleStrokeStart() {
+  function handleStrokeStart(color: StrokeColorSource) {
     if (!doc) return;
+    strokeColorRef.current = color === 'background' ? backgroundRef.current : foregroundRef.current;
     historyRef.current.push(cloneDocument(doc));
     refreshHistory();
   }
@@ -1095,7 +1101,7 @@ export default function App() {
     if (!layer) return;
     const tile = target.kind === 'tile' ? getTileById(doc, target.tileId) : undefined;
     const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
-    drawLine(layer, x, y, x, y, foregroundRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, mask);
+    drawLine(layer, x, y, x, y, strokeColorRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, mask);
     setRenderTick((t) => t + 1);
   }
 
@@ -1288,6 +1294,11 @@ export default function App() {
         if (a.action === 'set-foreground') setForeground(a.color);
         else if (a.action === 'set-background') setBackground(a.color);
         else if (a.action === 'activate-canvas-picker') handleSelectTool('picker');
+      } else if (a.panel === 'color') {
+        if (a.action === 'set-foreground') setForeground(a.color);
+        else if (a.action === 'set-background') setBackground(a.color);
+        else if (a.action === 'swap-colors') swapColors();
+        else if (a.action === 'activate-canvas-picker') handleSelectTool('picker');
       }
     }).then((fn) => { unlisten = fn; });
     return () => unlisten?.();
@@ -1466,13 +1477,7 @@ export default function App() {
           tool={transform ? 'transform' : tool}
           disabled={!doc}
           canPaint={canPaint}
-          foreground={foreground}
-          background={background}
           onSelectTool={handleSelectTool}
-          onSetForeground={setForeground}
-          onSetBackground={setBackground}
-          onSwapColors={() => { setForeground(background); setBackground(foreground); }}
-          onCanvasPick={() => handleSelectTool('picker')}
         />
         <section className="center-area">
           <div className="doc-tabs">
@@ -1564,6 +1569,18 @@ export default function App() {
               onHeaderPointerDown: (e: React.PointerEvent<HTMLDivElement>) => handlePanelHeaderPointerDown(panel, e),
               onResizePointerDown: (e: React.PointerEvent<HTMLDivElement>) => handlePanelResizePointerDown(panel, e),
             };
+            if (panel === 'color') return (
+            <DockPanel key={panel} {...common} title="颜色">
+              <ColorPanel
+                foreground={foreground}
+                background={background}
+                onSetForeground={setForeground}
+                onSetBackground={setBackground}
+                onSwapColors={swapColors}
+                onCanvasPick={() => handleSelectTool('picker')}
+              />
+            </DockPanel>
+            );
             if (panel === 'layers') return (
             <DockPanel key={panel} {...common} title="图层" actions={<span className="hint">{doc?.layers.length ?? 0} 层</span>}>
               <LayerPanel
@@ -1593,11 +1610,12 @@ export default function App() {
               />
             </DockPanel>
             );
-            return (
+            if (panel === 'palette') return (
             <DockPanel key={panel} {...common} title="调色板">
               <PalettePanel foreground={foreground} onSetForeground={setForeground} onSetBackground={setBackground} onCanvasPick={() => handleSelectTool('picker')} />
             </DockPanel>
             );
+            return null;
           })}
           {dockDrag && dockDrag.index !== null && (() => {
             const others = dockOrder

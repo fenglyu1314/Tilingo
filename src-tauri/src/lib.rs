@@ -2,6 +2,13 @@ use std::fs;
 use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::webview::PageLoadEvent;
+
+/// 禁用 WebView2 默认右键菜单（返回 / 刷新 / 另存为 / 打印等）；应用自绘右键菜单不受影响。
+/// 依据：Tauri 官方答疑建议拦截 `contextmenu` 事件（https://github.com/tauri-apps/tauri/discussions/11808）；
+/// 本地 tauri 2.13.1 未暴露 wry 0.58.2 的 `with_default_context_menus`，故在页面加载完成后注入。
+const DISABLE_DEFAULT_CONTEXT_MENU: &str =
+    "document.addEventListener('contextmenu', (e) => e.preventDefault(), true);";
 
 #[tauri::command]
 fn save_document(path: String, content: String) -> Result<(), String> {
@@ -838,6 +845,7 @@ async fn open_panel_window(
 ) -> Result<(), String> {
     // WebviewUrl::App 接收路径部分（PathBuf），查询字符串会被转义，故使用独立静态入口。
     let html = match panel.as_str() {
+        "color" => "panel-color.html",
         "layers" => "panel-layers.html",
         "tiles" => "panel-tiles.html",
         "palette" => "panel-palette.html",
@@ -1025,6 +1033,12 @@ fn close_panel_window(app: AppHandle, panel: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 所有窗口（含运行时创建的浮动面板 / 预览 / 独立编辑 / 设置窗口）加载完成后注入拦截脚本
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), PageLoadEvent::Finished) {
+                let _ = webview.eval(DISABLE_DEFAULT_CONTEXT_MENU);
+            }
+        })
         .on_window_event(|window, event| {
             // 浮动面板窗口销毁时通知主窗口，由主窗口判定是已停靠还是被关闭（D-025）
             if let Some(panel) = window.label().strip_prefix("panel-") {

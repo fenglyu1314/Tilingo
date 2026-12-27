@@ -1,6 +1,10 @@
+import { useEffect, useRef, useState } from 'react';
 import { compositeCanvas } from '../model/document';
 import type { CanvasLayer, Id, RGBA, TileInstance } from '../types';
-import { ColorButton, parseHexColor, rgbaToCss, rgbaToHex, sameRgba } from './ColorPicker';
+import {
+  ColorButton, dragHandlers, hsvToRgb, parseHexColor, rgbToHsv,
+  rgbaToCss, rgbaToHex, sameRgba, SliderRow, type ColorTarget, type Hsv,
+} from './ColorPicker';
 import { Icon } from './icons';
 
 /** 预设色板：每项为完整 RGBA（#RRGGBBAA，含透明度） */
@@ -162,6 +166,115 @@ export function PalettePanel(props: PalettePanelProps) {
             <span className="color-btn-fill" style={{ background: rgbaToCss(props.foreground) }} />
           </span>
         </ColorButton>
+      </div>
+    </div>
+  );
+}
+
+const clamp255 = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+
+export interface ColorPanelProps {
+  foreground: RGBA;
+  background: RGBA;
+  onSetForeground: (color: RGBA) => void;
+  onSetBackground: (color: RGBA) => void;
+  onSwapColors: () => void;
+  onCanvasPick?: () => void;
+}
+
+/** PS 式颜色面板：前景/背景目标 + SV 方块 + 色相条 + 透明度滑条 + HEX；颜色仍为完整 RGBA */
+export function ColorPanel(props: ColorPanelProps) {
+  const [target, setTarget] = useState<ColorTarget>('foreground');
+  /** 与 target 同步，供同一事件内（setState 尚未生效）取色使用 */
+  const targetRef = useRef<ColorTarget>('foreground');
+  targetRef.current = target;
+  const [hsv, setHsv] = useState<Hsv>(() => rgbToHsv(props.foreground));
+  const [hexText, setHexText] = useState(() => rgbaToHex(props.foreground));
+  const hexFocused = useRef(false);
+  const value = target === 'foreground' ? props.foreground : props.background;
+
+  useEffect(() => {
+    setHsv((prev) => rgbToHsv(value, prev.h));
+    if (!hexFocused.current) setHexText(rgbaToHex(value));
+  }, [value, target]);
+
+  const colorOf = (t: ColorTarget): RGBA => (t === 'background' ? props.background : props.foreground);
+  const applyTarget = (t: ColorTarget) => { targetRef.current = t; setTarget(t); };
+  const emit = (c: RGBA, t: ColorTarget = targetRef.current) => (t === 'background' ? props.onSetBackground(c) : props.onSetForeground(c));
+  const emitHsv = (next: Hsv, t: ColorTarget) => { setHsv(next); emit([...hsvToRgb(next), colorOf(t)[3]], t); };
+  const emitRgba = (c: RGBA, t: ColorTarget = targetRef.current) => { setHsv((prev) => rgbToHsv(c, prev.h)); emit(c, t); };
+  const setAlpha = (v: number, t: ColorTarget = targetRef.current) => {
+    const [r0, g0, b0] = colorOf(t);
+    emitRgba([r0, g0, b0, v], t);
+  };
+  /** 以目标色的 HSV 为基准，避免切换目标的首帧沿用另一色的色相 / 饱和度 */
+  const hsvOf = (t: ColorTarget) => rgbToHsv(colorOf(t), hsv.h);
+  const commitNumber = (raw: string, convert: (n: number) => number, apply: (n: number) => void) => {
+    const n = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(n)) return;
+    apply(convert(n));
+  };
+
+  const [r, g, b] = value;
+  const alphaGradient = `linear-gradient(to right, rgba(${r}, ${g}, ${b}, 0), rgba(${r}, ${g}, ${b}, 1))`;
+
+  return (
+    <div className="color-panel-body">
+      <div className="color-panel-head">
+        <div className="color-panel-swatch-pair" onContextMenu={(e) => { e.preventDefault(); applyTarget('background'); }}>
+          <button
+            type="button" className={`color-target back alpha-checker ${target === 'background' ? 'active' : ''}`}
+            title={`背景色 ${rgbaToHex(props.background)} · 点击编辑背景色`}
+            onClick={() => setTarget('background')}
+          ><span className="color-btn-fill" style={{ background: rgbaToCss(props.background) }} /></button>
+          <button
+            type="button" className={`color-target front alpha-checker ${target === 'foreground' ? 'active' : ''}`}
+            title={`前景色 ${rgbaToHex(props.foreground)} · 点击编辑前景色`}
+            onClick={() => setTarget('foreground')}
+          ><span className="color-btn-fill" style={{ background: rgbaToCss(props.foreground) }} /></button>
+        </div>
+        <span className="color-panel-target mono">{rgbaToHex(value)}</span>
+        <button type="button" className="icon-btn" title="交换前景色与背景色" onClick={props.onSwapColors}>⇄</button>
+        {props.onCanvasPick && (
+          <button type="button" className="icon-btn" title="画布吸管" onClick={props.onCanvasPick}><Icon name="picker" size={13} /></button>
+        )}
+      </div>
+      <div
+        className="rgba-sv color-panel-sv" style={{ backgroundColor: `hsl(${hsv.h}, 100%, 50%)` }}
+        title="饱和度 / 明度 · 左键前景 / 右键背景"
+        {...dragHandlers((fx, fy, t) => { applyTarget(t); emitHsv({ ...hsvOf(t), s: fx, v: 1 - fy }, t); }, true)}
+      >
+        <div className="rgba-sv-thumb" style={{ left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%` }} />
+      </div>
+      <div
+        className="rgba-bar rgba-hue" title="色相 · 左键前景 / 右键背景"
+        {...dragHandlers((fx, _fy, t) => { applyTarget(t); emitHsv({ ...hsvOf(t), h: Math.min(fx * 360, 359.999) }, t); }, true)}
+      >
+        <div className="rgba-bar-thumb" style={{ left: `${(hsv.h / 360) * 100}%` }} />
+      </div>
+      <div className="color-panel-sliders rgba-sliders">
+        <SliderRow
+          label="A" value={value[3]} min={0} max={255} step={1}
+          display={String(value[3])} gradient={alphaGradient} alpha rangeHint="0–255"
+          onValue={setAlpha}
+          onText={(raw) => commitNumber(raw, clamp255, setAlpha)}
+          onDrag={(fx, t) => { applyTarget(t); setAlpha(Math.round(fx * 255), t); }}
+        />
+      </div>
+      <div className="color-panel-hex">
+        <span>#</span>
+        <input
+          type="text" className="mono" spellCheck={false} title="十六进制 #RRGGBBAA"
+          value={hexText.replace(/^#/, '')}
+          onFocus={() => { hexFocused.current = true; }}
+          onBlur={() => { hexFocused.current = false; setHexText(rgbaToHex(value)); }}
+          onChange={(e) => {
+            setHexText(e.target.value);
+            const c = parseHexColor(e.target.value);
+            if (c) emitRgba(c);
+          }}
+          onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+        />
       </div>
     </div>
   );

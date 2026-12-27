@@ -10,6 +10,8 @@ import { fitView, screenToWorld, zoomAt } from './view';
 export interface ViewCommand { kind: 'in' | 'out' | 'fit' | '100'; seq: number }
 export interface HoverInfo { worldX: number | null; worldY: number | null; pixelX: number | null; pixelY: number | null }
 export type StrokeTarget = { kind: 'tile'; tileId: Id; layerId: Id } | { kind: 'canvas'; layerId: Id };
+/** 一笔开始时的取色来源：左键前景色、画笔右键背景色；整笔固定 */
+export type StrokeColorSource = 'foreground' | 'background';
 
 export interface EditorPanelProps {
   doc: CanvasDocument;
@@ -41,7 +43,7 @@ export interface EditorPanelProps {
   onMoveLayerPixels: (layerId: Id, dx: number, dy: number) => void;
   onMoveLayerEnd: () => void;
   onOpenTileContextMenu: (tileId: Id, clientX: number, clientY: number) => void;
-  onStrokeStart: () => void;
+  onStrokeStart: (color: StrokeColorSource) => void;
   onStrokeMove: (target: StrokeTarget, x: number, y: number) => void;
   onStrokeEnd: () => void;
   onSelectionChange: (rect: SelectionRect | null, mode: SelectionMode) => void;
@@ -506,6 +508,8 @@ export function EditorPanel(props: EditorPanelProps) {
 
   function handleContextMenu(e: React.MouseEvent<HTMLCanvasElement>) {
     e.preventDefault();
+    // 画笔右键用于背景色落笔，此时不再弹出 Tile 上下文菜单
+    if (effectiveTool === 'brush' && canPaint && !transform && !spaceHeld) return;
     const { sx, sy } = localPoint(e);
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
     const hit = hitTile(doc, wx, wy);
@@ -525,7 +529,9 @@ export function EditorPanel(props: EditorPanelProps) {
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       return;
     }
-    if (e.button !== 0) return;
+    // 画笔工具右键以背景色落笔；其余工具右键沿用原有行为
+    const backgroundStroke = e.button === 2 && effectiveTool === 'brush' && canPaint && !transform;
+    if (e.button !== 0 && !backgroundStroke) return;
 
     if (transform) {
       const part = hitTransform(transform.matrix, wx, wy, view.scale);
@@ -595,7 +601,7 @@ export function EditorPanel(props: EditorPanelProps) {
       p.onBucketFill(target, px, py);
       return;
     }
-    p.onStrokeStart();
+    p.onStrokeStart(backgroundStroke ? 'background' : 'foreground');
     dragRef.current = { kind: 'stroke', target, lastX: px, lastY: py };
     p.onStrokeMove(target, px, py);
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }

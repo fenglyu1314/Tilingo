@@ -111,23 +111,16 @@ select:disabled { opacity: 0.6; }
 
 /* 左侧工具箱 */
 .tool-rail {
-  width: 44px; flex-shrink: 0; background: var(--bg-rail); border-right: 1px solid var(--border);
+  width: 55px; flex-shrink: 0; background: var(--bg-rail); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; align-items: center; padding: 6px 0;
 }
 .tool-group-rail { width: 100%; display: flex; flex-direction: column; align-items: center; }
-.rail-divider { width: 28px; height: 1px; background: var(--border); margin: 5px 0; }
-.rail-tool { width: 32px; height: 30px; padding: 0; position: relative; display: flex; align-items: center; justify-content: center; background: transparent; border-color: transparent; }
+.rail-divider { width: 35px; height: 1px; background: var(--border); margin: 6px 0; }
+.rail-tool { width: 40px; height: 40px; padding: 0; position: relative; display: flex; align-items: center; justify-content: center; background: transparent; border-color: transparent; }
 .rail-tool:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
 .rail-tool.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
-.rail-tool-key { position: absolute; right: 2px; bottom: 1px; font-size: 8px; color: var(--text-muted); }
-.rail-spacer { flex: 1; }
-.color-swatches { position: relative; width: 34px; height: 48px; margin-bottom: 6px; }
-.swatch-alpha { position: absolute; left: 0; right: 0; bottom: 0; text-align: center; font-size: 9px; color: var(--text-muted); }
+.rail-tool-key { position: absolute; right: 3px; bottom: 1px; font-size: 10px; color: var(--text-muted); }
 .brush-size-input { width: 54px; height: 22px; }
-.color-swatch-front, .color-swatch-back { position: absolute; width: 22px; height: 22px; border: 1px solid var(--text-muted); box-shadow: 0 1px 3px rgba(0,0,0,0.5); }
-.color-swatch-front { left: 0; top: 0; z-index: 2; }
-.color-swatch-back { right: 0; bottom: 0; }
-.swap-btn { position: absolute; right: -2px; top: -4px; width: 16px; height: 16px; padding: 0; display: flex; align-items: center; justify-content: center; z-index: 3; }
 
 /* 中央画布区 */
 .center-area { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -234,7 +227,8 @@ select:disabled { opacity: 0.6; }
 .dock-panel.sized > .dock-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .dock-panel.sized .layer-panel-body,
 .dock-panel.sized .tile-set-panel-body,
-.dock-panel.sized .palette-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.dock-panel.sized .palette-panel-body,
+.dock-panel.sized .color-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .dock-panel.sized .layer-rows { flex: 1; min-height: 0; max-height: none; }
 .dock-panel.sized .tile-grid { flex: 1; min-height: 0; overflow: auto; align-content: start; }
 .dock-resize-handle {
@@ -298,6 +292,29 @@ select:disabled { opacity: 0.6; }
 .palette-swatch.selected { outline: 2px solid var(--accent); outline-offset: 1px; z-index: 1; }
 .palette-picker { padding: 0 8px 8px; }
 
+/* 颜色面板（PS 式：目标色块 + SV 方块 + 色相条 + 透明度滑条 + HEX） */
+.color-panel-body { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
+.color-panel-head { display: flex; align-items: center; gap: 5px; }
+.color-panel-swatch-pair { position: relative; width: 38px; height: 32px; flex-shrink: 0; }
+.color-target {
+  position: absolute; width: 22px; height: 22px; padding: 0; overflow: hidden;
+  border: 1px solid var(--border-strong); border-radius: 2px; box-shadow: 0 1px 3px rgba(0,0,0,0.5);
+}
+.color-target.front { left: 0; top: 0; }
+.color-target.back { right: 0; bottom: 0; }
+.color-target:hover:not(:disabled) { border-color: var(--text-muted); }
+.color-target.active { outline: 2px solid var(--accent); outline-offset: 1px; z-index: 2; }
+.color-panel-target { flex: 1; min-width: 0; text-align: center; color: var(--text-muted); font-size: 10px; }
+.color-panel-head .icon-btn { flex-shrink: 0; }
+.color-panel-sliders { gap: 5px; }
+/* 面板被拖高时由 SV 方块吸收剩余高度 */
+.dock-panel.sized .color-panel-sv { flex: 1; min-height: 96px; }
+.color-panel-hex { display: flex; align-items: center; gap: 4px; padding-top: 6px; border-top: 1px solid var(--border); color: var(--text-muted); }
+.color-panel-hex input {
+  flex: 1; min-width: 0; height: 20px; padding: 1px 4px;
+  background: var(--bg-inset); border: 1px solid var(--border-strong); border-radius: 3px;
+}
+
 /* RGBA 拾色器（透明度是颜色的一部分） */
 .alpha-checker {
   background-color: var(--alpha-checker-a);
@@ -312,7 +329,6 @@ button.alpha-checker:hover:not(:disabled) {
 }
 .color-btn:hover:not(:disabled) { border-color: var(--text-muted); }
 .color-btn-fill { position: absolute; inset: 0; pointer-events: none; }
-.color-btn.color-btn-cover { position: absolute; inset: 0; width: 100%; height: 100%; border: none; border-radius: 0; }
 .picker-trigger-btn {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   width: 100%; padding: 4px 8px; font-size: 11px;

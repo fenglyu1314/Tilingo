@@ -14,7 +14,7 @@ import {
 } from '../ipc/panels';
 import type { RGBA } from '../types';
 import { Icon } from '../ui/icons';
-import { PalettePanel } from '../ui/Panels';
+import { ColorPanel, PalettePanel } from '../ui/Panels';
 
 function Thumb({ rgba, width, height, smooth = false }: { rgba: string; width: number; height: number; smooth?: boolean }) {
   return (
@@ -173,6 +173,16 @@ export function PanelWindow() {
             foreground={state?.foreground ?? [240, 220, 130, 255]}
             onSetForeground={setFg} onSetBackground={setBg}
             onCanvasPick={() => send({ panel: 'palette', action: 'activate-canvas-picker' })}
+          />
+        )}
+        {panel === 'color' && (
+          <ColorPanel
+            foreground={state?.foreground ?? [240, 220, 130, 255]}
+            background={state?.background ?? [29, 43, 83, 255]}
+            onSetForeground={(color) => send({ panel: 'color', action: 'set-foreground', color })}
+            onSetBackground={(color) => send({ panel: 'color', action: 'set-background', color })}
+            onSwapColors={() => send({ panel: 'color', action: 'swap-colors' })}
+            onCanvasPick={() => send({ panel: 'color', action: 'activate-canvas-picker' })}
           />
         )}
       </div>

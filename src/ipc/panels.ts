@@ -3,9 +3,10 @@ import { emitTo } from '@tauri-apps/api/event';
 import type { Id, LayerRole, RGBA } from '../types';
 import { isTauri } from './commands';
 
-export type PanelId = 'layers' | 'tiles' | 'palette';
+export type PanelId = 'color' | 'layers' | 'tiles' | 'palette';
 
 export const PANEL_TITLES: Record<PanelId, string> = {
+  color: '颜色',
   layers: '图层',
   tiles: 'Tile 集',
   palette: '调色板',
@@ -47,10 +48,10 @@ export interface PanelSyncPayload {
   background: RGBA;
 }
 
-export const PANEL_IDS: PanelId[] = ['layers', 'tiles', 'palette'];
+export const PANEL_IDS: PanelId[] = ['color', 'tiles', 'palette', 'layers'];
 
 /** 默认停靠顺序：图层在最下面并填满剩余高度（D-026） */
-export const DEFAULT_DOCK_ORDER: PanelId[] = ['tiles', 'palette', 'layers'];
+export const DEFAULT_DOCK_ORDER: PanelId[] = ['color', 'tiles', 'palette', 'layers'];
 
 /** 浮动面板拖动时由 Rust 换算的主窗口客户区逻辑坐标（D-025） */
 export interface PanelDragPayload {
@@ -72,7 +73,9 @@ export type PanelAction =
   | { panel: 'tiles'; action: 'delete-tile' }
   | { panel: 'tiles'; action: 'open-tile-editor'; id: Id }
   | { panel: 'palette'; action: 'set-foreground' | 'set-background'; color: RGBA }
-  | { panel: 'palette'; action: 'activate-canvas-picker' };
+  | { panel: 'palette'; action: 'activate-canvas-picker' }
+  | { panel: 'color'; action: 'set-foreground' | 'set-background'; color: RGBA }
+  | { panel: 'color'; action: 'swap-colors' | 'activate-canvas-picker' };
 
 export function panelWindowLabel(panel: PanelId): string {
   return `panel-${panel}`;
@@ -127,6 +130,15 @@ export function parseLayout(text: string): PersistedLayout | null {
       && [(g as PanelGeometry).x, (g as PanelGeometry).y, (g as PanelGeometry).width, (g as PanelGeometry).height].every(isNum));
   const floatingIds = new Set(floating.map((g) => g.panel));
   const dockOrder = uniq(o.dockOrder).filter((p) => !floatingIds.has(p));
+  // 兼容上一版升级把颜色面板追加到末尾的布局：[..., layers, color] → [..., color, layers]
+  if (dockOrder.length >= 2 && dockOrder[dockOrder.length - 1] === 'color' && dockOrder[dockOrder.length - 2] === 'layers') {
+    dockOrder.pop();
+    dockOrder.splice(dockOrder.length - 1, 0, 'color');
+  } else if (!dockOrder.includes('color') && !floatingIds.has('color')) {
+    // 新增面板的布局升级：补在图层之前，保持图层默认在最下面并填满剩余高度（D-026）
+    const layersIndex = dockOrder.indexOf('layers');
+    dockOrder.splice(layersIndex >= 0 ? layersIndex : dockOrder.length, 0, 'color');
+  }
   const heights: Partial<Record<PanelId, number>> = {};
   if (o.heights && typeof o.heights === 'object') {
     for (const [k, v] of Object.entries(o.heights as Record<string, unknown>)) {

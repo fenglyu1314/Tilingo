@@ -8,7 +8,7 @@ import { Icon } from './icons';
 
 /** 颜色统一以 RGBA 元组（各通道 0–255）作为单一数据结构，透明度是颜色的一部分 */
 
-type Hsv = { h: number; s: number; v: number }; // h: 0–360，s / v: 0–1
+export type Hsv = { h: number; s: number; v: number }; // h: 0–360，s / v: 0–1
 
 const clamp255 = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
 const clamp01 = (n: number) => Math.max(0, Math.min(1, n));
@@ -42,7 +42,7 @@ export function sameRgba(a: RGBA, b: RGBA): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
-function rgbToHsv(c: RGBA, fallbackHue = 0): Hsv {
+export function rgbToHsv(c: RGBA, fallbackHue = 0): Hsv {
   const r = c[0] / 255, g = c[1] / 255, b = c[2] / 255;
   const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
   let h = fallbackHue;
@@ -55,7 +55,7 @@ function rgbToHsv(c: RGBA, fallbackHue = 0): Hsv {
   return { h, s: max === 0 ? 0 : d / max, v: max };
 }
 
-function hsvToRgb({ h, s, v }: Hsv): [number, number, number] {
+export function hsvToRgb({ h, s, v }: Hsv): [number, number, number] {
   const f = (n: number) => {
     const k = (n + h / 60) % 6;
     return clamp255((v - v * s * Math.max(0, Math.min(k, 4 - k, 1))) * 255);
@@ -63,21 +63,26 @@ function hsvToRgb({ h, s, v }: Hsv): [number, number, number] {
   return [f(5), f(3), f(1)];
 }
 
-/** 指针拖动：按下即捕获，返回元素内归一化坐标 */
-function dragHandlers(onMove: (fx: number, fy: number) => void) {
+export type ColorTarget = 'foreground' | 'background';
+
+/** 指针拖动：按下即捕获，返回元素内归一化坐标与本次拖动的颜色目标（左键前景 / 右键背景） */
+export function dragHandlers(onMove: (fx: number, fy: number, target: ColorTarget) => void, allowBackground = false) {
   const handle = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
-    onMove(clamp01((e.clientX - r.left) / r.width), clamp01((e.clientY - r.top) / r.height));
+    // 由 buttons 判定而非闭包变量：重渲染会重建本函数，拖动过程须保持按下时的目标
+    const target: ColorTarget = allowBackground && (e.buttons & 2) ? 'background' : 'foreground';
+    onMove(clamp01((e.clientX - r.left) / r.width), clamp01((e.clientY - r.top) / r.height), target);
   };
   return {
     onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 && !(allowBackground && e.button === 2)) return;
       e.currentTarget.setPointerCapture(e.pointerId);
       handle(e);
     },
     onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) handle(e);
     },
+    ...(allowBackground ? { onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => e.preventDefault() } : {}),
   };
 }
 
@@ -93,20 +98,25 @@ interface SliderRowProps {
   alpha?: boolean;
   onValue: (v: number) => void;
   onText: (raw: string) => void;
+  /** 提供时轨道自行处理指针拖动（含右键），滑杆仅保留键盘输入 */
+  onDrag?: (fx: number, target: ColorTarget) => void;
 }
 
 /** 通用滑杆 + 数值输入（RGBA、HSV 共用） */
-function SliderRow({ label, value, min, max, step, display, gradient, rangeHint, alpha, onValue, onText }: SliderRowProps) {
+export function SliderRow({ label, value, min, max, step, display, gradient, rangeHint, alpha, onValue, onText, onDrag }: SliderRowProps) {
   const [draft, setDraft] = useState<string | null>(null);
   useEffect(() => setDraft(null), [rangeHint]);
   return (
     <div className="rgba-channel-row">
       <span className="rgba-channel-label" title={`${label}（${rangeHint}）`}>{label}</span>
-      <div className={`rgba-channel-track ${alpha ? 'alpha-checker' : ''}`}>
+      <div
+        className={`rgba-channel-track ${alpha ? 'alpha-checker' : ''}`}
+        {...(onDrag ? dragHandlers((fx, _fy, target) => onDrag(fx, target), true) : {})}
+      >
         <input
           type="range" className="rgba-channel-range" aria-label={`${label} 滑杆`}
           min={min} max={max} step={step} value={value}
-          style={{ background: gradient }}
+          style={{ background: gradient, pointerEvents: onDrag ? 'none' : undefined }}
           onChange={(e) => onValue(Number(e.target.value))}
         />
       </div>

@@ -27,6 +27,7 @@ export default defineConfig(({ command }) => ({
         panelLayers: resolve(root, 'panel-layers.html'),
         panelTiles: resolve(root, 'panel-tiles.html'),
         panelPalette: resolve(root, 'panel-palette.html'),
+        panelColor: resolve(root, 'panel-color.html'),
       },
       output: {
         manualChunks(id) {

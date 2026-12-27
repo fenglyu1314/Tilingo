@@ -1,5 +1,4 @@
-import type { EditorTool, RGBA } from '../types';
-import { ColorButton } from './ColorPicker';
+import type { EditorTool } from '../types';
 import { Icon, type IconName } from './icons';
 
 export interface ToolRailProps {
@@ -7,13 +6,7 @@ export interface ToolRailProps {
   /** 无画布时整条工具栏禁用（灰色不可使用） */
   disabled?: boolean;
   canPaint: boolean;
-  foreground: RGBA;
-  background: RGBA;
   onSelectTool: (tool: EditorTool) => void;
-  onSetForeground: (color: RGBA) => void;
-  onSetBackground: (color: RGBA) => void;
-  onSwapColors: () => void;
-  onCanvasPick?: () => void;
 }
 
 const GROUPS: { id: EditorTool; name: string; key: string; icon: IconName; title: string; paint?: boolean }[][] = [
@@ -24,7 +17,7 @@ const GROUPS: { id: EditorTool; name: string; key: string; icon: IconName; title
     { id: 'hand', name: '抓手', key: 'H', icon: 'hand', title: '抓手 (H)：拖动平移画布，或按住空格临时平移' },
   ],
   [
-    { id: 'brush', name: '画笔', key: 'B', icon: 'brush', title: '画笔 (B)：在像素图层落笔', paint: true },
+    { id: 'brush', name: '画笔', key: 'B', icon: 'brush', title: '画笔 (B)：在像素图层落笔；左键前景色 / 右键背景色', paint: true },
     { id: 'eraser', name: '橡皮', key: 'E', icon: 'eraser', title: '橡皮 (E)：擦除当前像素图层', paint: true },
     { id: 'bucket', name: '油漆桶', key: 'G', icon: 'bucket', title: '油漆桶 (G)：用前景色填充同色区域；容差与「连续」在工具选项栏设置；有选区时仅限选区内', paint: true },
   ],
@@ -46,25 +39,12 @@ export function ToolRail(props: ToolRailProps) {
               onClick={() => props.onSelectTool(t.id)}
               title={props.disabled ? `${t.title}（需先新建画布）` : t.paint && !props.canPaint ? `${t.title}（参考图图层不可用）` : t.title}
             >
-              <Icon name={t.icon} size={17} />
+              <Icon name={t.icon} size={21} />
               <span className="rail-tool-key">{t.key}</span>
             </button>
           ))}
         </div>
       ))}
-      <div className="rail-spacer" />
-      <div className="color-swatches">
-        <div className="color-swatch-front">
-          <ColorButton className="color-btn-cover" placement="right" value={props.foreground} disabled={props.disabled} onChange={props.onSetForeground} onCanvasPick={props.onCanvasPick} title="前景色" />
-        </div>
-        <div className="color-swatch-back">
-          <ColorButton className="color-btn-cover" placement="right" value={props.background} disabled={props.disabled} onChange={props.onSetBackground} onCanvasPick={props.onCanvasPick} title="背景色" />
-        </div>
-        <button type="button" className="swap-btn" disabled={props.disabled} onClick={props.onSwapColors} title="交换前景色与背景色">
-          <Icon name="swap" size={12} />
-        </button>
-        <span className="swatch-alpha mono">{Math.round((props.foreground[3] / 255) * 100)}%</span>
-      </div>
     </aside>
   );
 }
