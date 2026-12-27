@@ -43,6 +43,7 @@ import {
   cloneDocument,
   clonePixelLayer,
   cloneTileInstance,
+  clearPixels,
   compositeCanvas,
   compositeCanvasDocument,
   createEmptyDocument,
@@ -57,6 +58,7 @@ import {
   floodFill,
   getTileById,
   inSelection,
+  intersectSelectionRect,
   isReferenceLayer,
   rasterizeAffine,
   resampleRgba,
@@ -124,6 +126,7 @@ export default function App() {
   const [tool, setTool] = useState<EditorTool>('brush');
   const [brushSize, setBrushSize] = useState(1);
   const [brushShape, setBrushShape] = useState<BrushShape>('circle');
+  const [selectionMode, setSelectionMode] = useState<SelectionMode>('replace');
   /** 选区按画布分别保存，不进入文档、序列化与撤销栈 */
   const [selectionByDoc, setSelectionByDoc] = useState<Record<Id, SelectionRect[]>>({});
   const [bucketTolerance, setBucketTolerance] = useState(0);
@@ -640,12 +643,48 @@ export default function App() {
       if (mode === 'replace') { updateSelection(EMPTY_SELECTION); setStatus('已取消选择'); }
       return;
     }
-    updateSelection((prev) => {
-      if (mode === 'add') return addSelectionRect(prev, rect);
-      if (mode === 'subtract') return subtractSelectionRect(prev, rect);
-      return [rect];
-    });
-    setStatus(`选区 ${rect.width}×${rect.height} @ (${rect.x}, ${rect.y}) · 仅选区内像素可编辑 · Ctrl+D 取消`);
+    const prev = selectionRef.current;
+    const next = mode === 'add' ? addSelectionRect(prev, rect)
+      : mode === 'subtract' ? subtractSelectionRect(prev, rect)
+        : mode === 'intersect' ? intersectSelectionRect(prev, rect)
+          : [rect];
+    updateSelection(next);
+    setStatus(next.length
+      ? `${mode === 'intersect' ? '相交选区' : '选区'} ${rect.width}×${rect.height} @ (${rect.x}, ${rect.y}) · 仅选区内像素可编辑 · Ctrl+D 取消`
+      : '相交选区：与原选区无交集，选区已清空');
+  }
+
+  /** Delete：清除当前激活图层（或激活 Tile 实例内部图层）在选区内的像素 */
+  function handleDeleteSelectionPixels() {
+    const current = docRef.current;
+    if (!current || !selectionRef.current.length) return;
+    const next = cloneDocument(current);
+    const active = findCanvasLayerById(next.layers, activeLayerId);
+    let layer: PixelLayer | undefined;
+    let label = '';
+    let originX = 0;
+    let originY = 0;
+    let tileId: Id | null = null;
+    if (active?.type === 'pixel' && !isReferenceLayer(active)) {
+      layer = active;
+      label = active.name;
+    } else if (active?.type === 'tile') {
+      const tile = active.tiles.find((t) => t.id === activeTileId);
+      const layerId = tile && activeTileLayerId && tile.layers.some((l) => l.id === activeTileLayerId)
+        ? activeTileLayerId
+        : tile?.layers[tile.layers.length - 1]?.id;
+      layer = tile ? findLayerById(tile.layers, layerId ?? '') : undefined;
+      if (tile) { originX = tile.x; originY = tile.y; tileId = tile.id; label = `${tile.name} 内部图层`; }
+    }
+    if (!layer) {
+      setStatus('清除选区像素：请先选中像素图层或激活 Tile 实例（参考图图层不可编辑）');
+      return;
+    }
+    const cleared = clearPixels(layer, selectionMask(selectionRef.current, originX, originY, layer.resolutionScale || 1));
+    if (!cleared) { setStatus('选区内没有可清除的像素'); return; }
+    commit(next);
+    broadcastTiles(next, tileId ?? activeTileId);
+    setStatus(`已清除「${label}」选区内 ${cleared} 个像素`);
   }
 
   /** 油漆桶：填充当前激活层（或激活 Tile 内部层）的同色区域，选区外不改 */
@@ -1215,6 +1254,7 @@ export default function App() {
       else if (ctrl && key === 'a') { e.preventDefault(); handleSelectAll(); }
       else if (ctrl && key === 'd') { e.preventDefault(); if (selectionRef.current.length) handleDeselect(); else handleCloneTile(); }
       else if (!ctrl && key === 'escape') { if (selectionRef.current.length) { e.preventDefault(); handleDeselect(); } }
+      else if (!ctrl && key === 'delete') { e.preventDefault(); handleDeleteSelectionPixels(); }
       else if (!ctrl && key === 'v') setTool('select');
       else if (!ctrl && key === 'm') setTool('marquee');
       else if (!ctrl && key === 'g' && canPaintRef.current) setTool('bucket');
@@ -1461,6 +1501,7 @@ export default function App() {
         brushSize={brushSize}
         brushShape={brushShape}
         transformSampling={transformSampling}
+        selectionMode={selectionMode}
         hasSelection={selection.length > 0}
         bucketTolerance={bucketTolerance}
         bucketContiguous={bucketContiguous}
@@ -1473,6 +1514,7 @@ export default function App() {
         onTransformCancel={cancelTransform}
         onBrushSizeChange={setBrushSize}
         onBrushShapeChange={setBrushShape}
+        onSelectionModeChange={setSelectionMode}
         onFit={() => sendViewCommand('fit')}
         onZoom100={() => sendViewCommand('100')}
         onSelectTool={handleSelectTool}
@@ -1515,6 +1557,7 @@ export default function App() {
               showGrid={doc.showGrid}
               brushSize={brushSize}
               brushShape={brushShape}
+              selectionMode={selectionMode}
               tempSelect={tempSelect}
               canPaint={canPaint}
               transform={transform}

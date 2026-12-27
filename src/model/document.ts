@@ -207,6 +207,19 @@ export function subtractSelectionRect(rects: SelectionRect[], rect: SelectionRec
   return out;
 }
 
+/** 相交选区：并集与原矩形相交，逐块保留交集部分，无交集时得到空选区 */
+export function intersectSelectionRect(rects: SelectionRect[], rect: SelectionRect): SelectionRect[] {
+  const out: SelectionRect[] = [];
+  for (const r of rects) {
+    const x0 = Math.max(r.x, rect.x);
+    const y0 = Math.max(r.y, rect.y);
+    const x1 = Math.min(r.x + r.width, rect.x + rect.width);
+    const y1 = Math.min(r.y + r.height, rect.y + rect.height);
+    if (x0 < x1 && y0 < y1) out.push({ x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+  }
+  return out;
+}
+
 /** 像素缓冲写入掩码（缓冲像素坐标），选区为空时返回 undefined 表示不限制 */
 export type PixelWriteMask = (x: number, y: number) => boolean;
 
@@ -254,6 +267,25 @@ export function brushMask(shape: BrushShape, size: number): { dx: number; dy: nu
     for (let dx = 0; dx < size; dx++) cells.push({ dx: x0 + dx, dy: y0 + dy });
   }
   return cells;
+}
+
+/** 清除 mask 允许的非透明像素（等同落笔 erase），返回实际改变的像素数 */
+export function clearPixels(layer: PixelLayer, mask?: PixelWriteMask): number {
+  let changed = 0;
+  const { rgba, width, height } = layer;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (mask && !mask(x, y)) continue;
+      const i = (y * width + x) * 4;
+      if (rgba[i] === 0 && rgba[i + 1] === 0 && rgba[i + 2] === 0 && rgba[i + 3] === 0) continue;
+      rgba[i] = 0;
+      rgba[i + 1] = 0;
+      rgba[i + 2] = 0;
+      rgba[i + 3] = 0;
+      changed++;
+    }
+  }
+  return changed;
 }
 
 /** 按像素 mask 直接覆盖目标像素 RGBA（含 alpha） */

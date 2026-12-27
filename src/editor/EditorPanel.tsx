@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { affineCorners, brushMask, compositeCanvas, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints } from '../model/document';
+import { addSelectionRect, affineCorners, compositeCanvas, findLayerById, hitTile, inSelection, intersectSelectionRect, isReferenceLayer, readPixel, selectionRectFromPoints, subtractSelectionRect } from '../model/document';
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, Id, PixelLayer, RGBA, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { rgbaToCss, rgbaToHex, sameRgba } from '../ui/ColorPicker';
 import { Ruler } from '../ui/Ruler';
 import { useTheme } from '../theme/store';
-import { fitView, screenToWorld, zoomAt } from './view';
+import { brushOutlineEdges, fitView, screenToWorld, selectionOutlinePath, zoomAt } from './view';
 
 export interface ViewCommand { kind: 'in' | 'out' | 'fit' | '100'; seq: number }
 export interface HoverInfo { worldX: number | null; worldY: number | null; pixelX: number | null; pixelY: number | null }
@@ -24,6 +24,8 @@ export interface EditorPanelProps {
   showGrid: boolean;
   brushSize: number;
   brushShape: BrushShape;
+  /** 选区工具的当前模式；Shift / Alt 在落笔时临时覆盖为加选 / 减选 */
+  selectionMode: SelectionMode;
   tempSelect: boolean;
   canPaint: boolean;
   transform: TransformSession | null;
@@ -62,7 +64,7 @@ type DragState =
   | { kind: 'move'; tileId: Id; offsetX: number; offsetY: number }
   | { kind: 'move-layer'; layerId: Id; scale: number; startWx: number; startWy: number; appliedDx: number; appliedDy: number }
   | { kind: 'stroke'; target: StrokeTarget; lastX: number; lastY: number }
-  | { kind: 'marquee'; startWx: number; startWy: number; mode: SelectionMode }
+  | { kind: 'marquee'; startWx: number; startWy: number; startSx: number; startSy: number; mode: SelectionMode; moved: boolean }
   | { kind: 'transform'; handle: number | 'move'; startWx: number; startWy: number; startMatrix: AffineMatrix }
   | { kind: 'transform-rotate'; centerX: number; centerY: number; startAngle: number; startMatrix: AffineMatrix };
 
@@ -198,7 +200,7 @@ function rotateMatrix(start: AffineMatrix, centerX: number, centerY: number, del
 }
 
 export function EditorPanel(props: EditorPanelProps) {
-  const { doc, tool, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, tempSelect, canPaint, transform } = props;
+  const { doc, tool, foreground, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, tempSelect, canPaint, transform } = props;
   const theme = useTheme();
   const effectiveTool: EditorTool = tempSelect || tool === 'select' ? 'select' : tool;
   const containerRef = useRef<HTMLDivElement>(null);
@@ -213,6 +215,7 @@ export function EditorPanel(props: EditorPanelProps) {
   const [hover, setHover] = useState<{ wx: number; wy: number; tile: TileInstance | null } | null>(null);
   const [pickerPreview, setPickerPreview] = useState<{ color: RGBA; clientX: number; clientY: number } | null>(null);
   const [marqueeDraft, setMarqueeDraft] = useState<SelectionRect | null>(null);
+  const [marqueeMode, setMarqueeMode] = useState<SelectionMode>('replace');
   useEffect(() => { setPickerPreview(null); }, [tool, canPaint, transform]);
 
   useEffect(() => {
@@ -458,22 +461,24 @@ export function EditorPanel(props: EditorPanelProps) {
       if (activeLayer.type === 'pixel' || tile) {
         const cx = Math.floor(hover.wx);
         const cy = Math.floor(hover.wy);
-        ctx.fillStyle = theme['brush-hover'];
-        ctx.strokeStyle = theme['brush-hover-stroke'];
+        // 只描外轮廓，使用前景色（不透明），避免白色画布上看不见半透明白色描边
+        const edges = brushOutlineEdges(brushShape, brushSize, (dx, dy) => {
+          const wx = cx + dx;
+          const wy = cy + dy;
+          if (wx < 0 || wy < 0 || wx >= doc.width || wy >= doc.height) return false;
+          return !props.selection.length || inSelection(props.selection, wx, wy);
+        });
+        ctx.strokeStyle = `rgb(${foreground[0]}, ${foreground[1]}, ${foreground[2]})`;
         ctx.lineWidth = 1;
-        for (const cell of brushMask(brushShape, brushSize)) {
-          const wx = cx + cell.dx;
-          const wy = cy + cell.dy;
-          if (wx < 0 || wy < 0 || wx >= doc.width || wy >= doc.height) continue;
-          if (props.selection.length && !inSelection(props.selection, wx, wy)) continue;
-          const x = ox + wx * s + 0.5;
-          const y = oy + wy * s + 0.5;
-          ctx.fillRect(x, y, s - 1, s - 1);
-          ctx.strokeRect(x, y, s - 1, s - 1);
+        ctx.beginPath();
+        for (const e of edges) {
+          ctx.moveTo(ox + (cx + e.x1) * s + 0.5, oy + (cy + e.y1) * s + 0.5);
+          ctx.lineTo(ox + (cx + e.x2) * s + 0.5, oy + (cy + e.y2) * s + 0.5);
         }
+        ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, theme]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, theme]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -573,11 +578,16 @@ export function EditorPanel(props: EditorPanelProps) {
     }
 
     if (effectiveTool === 'marquee') {
+      const mode = e.shiftKey ? 'add' : e.altKey ? 'subtract' : p.selectionMode;
       dragRef.current = {
-        kind: 'marquee', startWx: wx, startWy: wy,
-        mode: e.shiftKey ? 'add' : e.altKey ? 'subtract' : 'replace',
+        kind: 'marquee', startWx: wx, startWy: wy, startSx: sx, startSy: sy,
+        mode,
+        moved: false,
       };
+      setMarqueeMode(mode);
       setMarqueeDraft(null);
+      // 新选区模式：按下左键即清除旧选区，不必等拖动结束
+      if (mode === 'replace') p.onSelectionChange(null, 'replace');
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       return;
     }
@@ -648,7 +658,8 @@ export function EditorPanel(props: EditorPanelProps) {
       if (e.shiftKey) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12);
       p.onTransformMatrixChange(rotateMatrix(drag.startMatrix, drag.centerX, drag.centerY, delta));
     } else if (drag.kind === 'marquee') {
-      setMarqueeDraft(selectionRectFromPoints(drag.startWx, drag.startWy, wx, wy, doc.width, doc.height));
+      if (!drag.moved && (Math.abs(sx - drag.startSx) > 1 || Math.abs(sy - drag.startSy) > 1)) drag.moved = true;
+      setMarqueeDraft(drag.moved ? selectionRectFromPoints(drag.startWx, drag.startWy, wx, wy, doc.width, doc.height) : null);
     } else if (drag.kind === 'stroke') {
       const tile = drag.target.kind === 'tile' ? activeTileOf(doc, drag.target.tileId) : undefined;
       const x1 = Math.floor(wx - (tile?.x ?? 0));
@@ -678,7 +689,12 @@ export function EditorPanel(props: EditorPanelProps) {
     if (drag.kind === 'marquee') {
       const { sx, sy } = localPoint(e);
       const { x: wx, y: wy } = screenToWorld(view, sx, sy);
-      propsRef.current.onSelectionChange(selectionRectFromPoints(drag.startWx, drag.startWy, wx, wy, doc.width, doc.height), drag.mode);
+      // 未拖动（允许 1px 抖动）视为点击：不框选；replace 模式按既有约定取消选择
+      const moved = drag.moved || Math.abs(sx - drag.startSx) > 1 || Math.abs(sy - drag.startSy) > 1;
+      propsRef.current.onSelectionChange(
+        moved ? selectionRectFromPoints(drag.startWx, drag.startWy, wx, wy, doc.width, doc.height) : null,
+        drag.mode,
+      );
       setMarqueeDraft(null);
     } else if (drag.kind === 'move') propsRef.current.onMoveTileEnd();
     else if (drag.kind === 'move-layer') propsRef.current.onMoveLayerEnd();
@@ -686,6 +702,20 @@ export function EditorPanel(props: EditorPanelProps) {
     dragRef.current = null;
     try { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
   }
+
+  // 选区只显示并集的外轮廓（含孔洞边界）；拖动预览按当前模式提前算出结果
+  const outlinePath = useMemo(() => {
+    let rects = props.selection;
+    if (marqueeDraft) {
+      if (marqueeMode === 'add') rects = addSelectionRect(rects, marqueeDraft);
+      else if (marqueeMode === 'subtract') rects = subtractSelectionRect(rects, marqueeDraft);
+      else if (marqueeMode === 'intersect') rects = intersectSelectionRect(rects, marqueeDraft);
+      else rects = [marqueeDraft];
+    }
+    return selectionOutlinePath(rects);
+  }, [props.selection, marqueeDraft, marqueeMode]);
+  // 1px 描边落在物理像素中心，避免半像素抗锯齿把蚂蚁线冲淡成灰线
+  const selectionTransform = `translate(${Math.round(view.offsetX) + 0.5} ${Math.round(view.offsetY) + 0.5}) scale(${view.scale})`;
 
   const cursor = transform
     ? (dragRef.current?.kind === 'transform-rotate' ? 'grabbing' : 'move')
@@ -713,18 +743,12 @@ export function EditorPanel(props: EditorPanelProps) {
           onContextMenu={handleContextMenu}
           onPointerLeave={() => { setHover(null); setPickerPreview(null); }}
         />
-        {[...props.selection, ...(marqueeDraft ? [marqueeDraft] : [])].map((r, i) => (
-          <div
-            key={i}
-            className="selection-march"
-            style={{
-              left: view.offsetX + r.x * view.scale,
-              top: view.offsetY + r.y * view.scale,
-              width: r.width * view.scale,
-              height: r.height * view.scale,
-            }}
-          />
-        ))}
+        {outlinePath && (
+          <svg className="selection-outline" aria-hidden="true">
+            <path className="selection-outline-dark" d={outlinePath} transform={selectionTransform} vectorEffect="non-scaling-stroke" shapeRendering="crispEdges" />
+            <path className="selection-outline-light" d={outlinePath} transform={selectionTransform} vectorEffect="non-scaling-stroke" shapeRendering="crispEdges" />
+          </svg>
+        )}
         <div className="viewport-hint">
           {transform ? '自由变换：拖动 8 手柄缩放 · 框外旋转 · 框内移动 · Shift 切换比例/15° · Enter 提交 · Esc 取消 · '
             : tempSelect ? 'Ctrl 临时选择/移动 · ' : ''}

@@ -2,13 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '../ipc/commands';
 import { emitTileStroke, base64ToBytes, type TileOpenPayload } from '../ipc/events';
-import { brushMask, compositeCanvas, drawLine, readPixel } from '../model/document';
+import { compositeCanvas, drawLine, readPixel } from '../model/document';
 import type { BrushShape, EditorTool, Id, PixelLayer, RGBA, ViewTransform } from '../types';
 import { ColorButton } from '../ui/ColorPicker';
 import { Icon } from '../ui/icons';
 import { Ruler } from '../ui/Ruler';
 import { useGridSize, useTheme } from '../theme/store';
-import { fitView, screenToWorld, zoomAt } from './view';
+import { brushOutlineEdges, fitView, screenToWorld, zoomAt } from './view';
 
 interface EditableTile extends Omit<TileOpenPayload['tile'], 'layers'> {
   layers: PixelLayer[];
@@ -149,20 +149,22 @@ export function TileEditorWindow() {
     ctx.lineWidth = 2;
     ctx.strokeRect(ox + 1, oy + 1, w - 2, h - 2);
     if (hoverCell && tool !== 'hand' && !spaceHeld) {
-      ctx.fillStyle = theme['brush-hover'];
-      ctx.strokeStyle = theme['brush-hover-stroke'];
+      // 只描外轮廓，使用前景色（不透明），避免白色画布上看不见半透明白色描边
+      const edges = brushOutlineEdges(brushShape, brushSize, (dx, dy) => {
+        const px = hoverCell.x + dx;
+        const py = hoverCell.y + dy;
+        return px >= 0 && py >= 0 && px < tile.width && py < tile.height;
+      });
+      ctx.strokeStyle = `rgb(${foreground[0]}, ${foreground[1]}, ${foreground[2]})`;
       ctx.lineWidth = 1;
-      for (const cell of brushMask(brushShape, brushSize)) {
-        const px = hoverCell.x + cell.dx;
-        const py = hoverCell.y + cell.dy;
-        if (px < 0 || py < 0 || px >= tile.width || py >= tile.height) continue;
-        const x = ox + px * s + 0.5;
-        const y = oy + py * s + 0.5;
-        ctx.fillRect(x, y, s - 1, s - 1);
-        ctx.strokeRect(x, y, s - 1, s - 1);
+      ctx.beginPath();
+      for (const e of edges) {
+        ctx.moveTo(ox + (hoverCell.x + e.x1) * s + 0.5, oy + (hoverCell.y + e.y1) * s + 0.5);
+        ctx.lineTo(ox + (hoverCell.x + e.x2) * s + 0.5, oy + (hoverCell.y + e.y2) * s + 0.5);
       }
+      ctx.stroke();
     }
-  }, [tile, view, size, renderTick, hoverCell, brushShape, brushSize, tool, spaceHeld, theme, gridSize]);
+  }, [tile, view, size, renderTick, hoverCell, brushShape, brushSize, foreground, tool, spaceHeld, theme, gridSize]);
 
   function localPoint(e: React.PointerEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();

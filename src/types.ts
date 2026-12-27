@@ -94,4 +94,4 @@ export interface SelectionRect {
   height: number;
 }
 
-export type SelectionMode = 'replace' | 'add' | 'subtract';
+export type SelectionMode = 'replace' | 'add' | 'subtract' | 'intersect';

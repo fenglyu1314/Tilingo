@@ -1,4 +1,12 @@
-import type { BrushShape, EditorTool, TransformSampling } from '../types';
+import type { BrushShape, EditorTool, SelectionMode, TransformSampling } from '../types';
+import { Icon, type IconName } from './icons';
+
+const SELECTION_MODES: { mode: SelectionMode; icon: IconName; label: string; title: string }[] = [
+  { mode: 'replace', icon: 'selectionNew', label: '新选区', title: '新选区：拖拽范围替换当前选区' },
+  { mode: 'add', icon: 'selectionAdd', label: '加选', title: '加选：与当前选区取并集（Shift 拖拽可临时加选）' },
+  { mode: 'subtract', icon: 'selectionSubtract', label: '减选', title: '减选：从当前选区扣除拖拽范围（Alt 拖拽可临时减选）' },
+  { mode: 'intersect', icon: 'selectionIntersect', label: '相交选区', title: '相交选区：仅保留与当前选区重叠的部分' },
+];
 
 export interface ToolOptionsBarProps {
   tool: EditorTool;
@@ -8,6 +16,7 @@ export interface ToolOptionsBarProps {
   brushSize: number;
   brushShape: BrushShape;
   transformSampling: TransformSampling;
+  selectionMode: SelectionMode;
   hasSelection: boolean;
   bucketTolerance: number;
   bucketContiguous: boolean;
@@ -20,6 +29,7 @@ export interface ToolOptionsBarProps {
   onTransformCancel: () => void;
   onBrushSizeChange: (size: number) => void;
   onBrushShapeChange: (shape: BrushShape) => void;
+  onSelectionModeChange: (mode: SelectionMode) => void;
   onFit: () => void;
   onZoom100: () => void;
   onSelectTool: (tool: EditorTool) => void;
@@ -57,6 +67,21 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
       ) : props.tool === 'select' && <span className="option-hint">点选并拖动 Tile 实例或参考图图层；按住 Ctrl 可临时切换</span>}
       {props.tool === 'marquee' && (
         <>
+          <span className="option-field">
+            <span>模式</span>
+            {SELECTION_MODES.map((m) => (
+              <button
+                key={m.mode}
+                type="button"
+                className={`icon-btn ${props.selectionMode === m.mode ? 'active' : ''}`}
+                disabled={props.disabled}
+                onClick={() => props.onSelectionModeChange(m.mode)}
+                title={m.title}
+                aria-label={m.label}
+                aria-pressed={props.selectionMode === m.mode}
+              ><Icon name={m.icon} size={14} /></button>
+            ))}
+          </span>
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title="全选画布 (Ctrl+A)">全选</button>
           <span className="option-hint">拖拽框选 · Shift 加选 · Alt 减选 · Ctrl+D / Esc 取消 · 仅选区内可编辑像素</span>
         </>
