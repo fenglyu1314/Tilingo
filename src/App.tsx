@@ -1340,6 +1340,27 @@ export default function App() {
   return (
     <div className="app">
       <MenuBar groups={menuGroups} />
+      <ToolOptionsBar
+        tool={transform ? 'transform' : tool}
+        disabled={!doc}
+        canPaint={canPaint}
+        scale={editorView.scale}
+        showGrid={doc?.showGrid ?? true}
+        brushSize={brushSize}
+        brushShape={brushShape}
+        transformSampling={transformSampling}
+        onTransformSamplingChange={handleTransformSamplingChange}
+        onTransformCommit={commitTransform}
+        onTransformCancel={cancelTransform}
+        onBrushSizeChange={setBrushSize}
+        onBrushShapeChange={setBrushShape}
+        onToggleGrid={() => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; })}
+        onZoomIn={() => sendViewCommand('in')}
+        onZoomOut={() => sendViewCommand('out')}
+        onFit={() => sendViewCommand('fit')}
+        onZoom100={() => sendViewCommand('100')}
+        onSelectTool={handleSelectTool}
+      />
       <main className="main-layout">
         <ToolRail
           tool={transform ? 'transform' : tool}
@@ -1354,27 +1375,6 @@ export default function App() {
           onCanvasPick={() => handleSelectTool('picker')}
         />
         <section className="center-area">
-          <ToolOptionsBar
-            tool={transform ? 'transform' : tool}
-            disabled={!doc}
-            canPaint={canPaint}
-            scale={editorView.scale}
-            showGrid={doc?.showGrid ?? true}
-            brushSize={brushSize}
-            brushShape={brushShape}
-            transformSampling={transformSampling}
-            onTransformSamplingChange={handleTransformSamplingChange}
-            onTransformCommit={commitTransform}
-            onTransformCancel={cancelTransform}
-            onBrushSizeChange={setBrushSize}
-            onBrushShapeChange={setBrushShape}
-            onToggleGrid={() => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; })}
-            onZoomIn={() => sendViewCommand('in')}
-            onZoomOut={() => sendViewCommand('out')}
-            onFit={() => sendViewCommand('fit')}
-            onZoom100={() => sendViewCommand('100')}
-            onSelectTool={handleSelectTool}
-          />
           <div className="doc-tabs">
             {documents.map((d) => (
               <div key={d.id} className={`canvas-tab ${d.id === activeDocId ? 'active' : ''}`}>

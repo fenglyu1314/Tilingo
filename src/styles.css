@@ -88,7 +88,7 @@ select:disabled { opacity: 0.6; }
 .menu-dropdown button:hover:not(:disabled) { background: var(--hover); }
 .menu-divider { height: 1px; background: var(--border); margin: 4px 2px; }
 
-/* 工具选项栏（位于中央文档区顶部，文档标签栏之上） */
+/* 工具选项栏（横跨全窗口，位于菜单栏与三区主体之间） */
 .tool-options-bar {
   height: 32px; flex-shrink: 0; min-width: 0; overflow: hidden; white-space: nowrap;
   display: flex; align-items: center; gap: 10px;
