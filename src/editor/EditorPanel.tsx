@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { affineCorners, clipSelection, combineSelection, compositeCanvas, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
+import { affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { getShortcuts, holdBindingFromEvent, isModifierHeld, isModifierName, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 import { Ruler } from '../ui/Ruler';
@@ -13,7 +13,16 @@ export type StrokeTarget = { kind: 'tile'; tileId: Id; layerId: Id } | { kind: '
 export type StrokeColorSource = 'foreground' | 'background';
 
 function usesColorButtons(tool: EditorTool): boolean {
-  return tool === 'brush' || tool === 'bucket' || tool === 'picker';
+  return tool === 'brush' || tool === 'line' || tool === 'bucket' || tool === 'picker';
+}
+
+/** 上色工具（画笔 / 直线 / 油漆桶）按住 hold.tempPicker 可临时切换为吸管；橡皮只写透明像素，不需要取色 */
+export function supportsTempPicker(tool: EditorTool): boolean {
+  return tool === 'brush' || tool === 'line' || tool === 'bucket';
+}
+
+function sameStrokeTarget(a: StrokeTarget, b: StrokeTarget): boolean {
+  return a.kind === b.kind && a.layerId === b.layerId && (a.kind !== 'tile' || (b.kind === 'tile' && a.tileId === b.tileId));
 }
 
 export interface EditorPanelProps {
@@ -30,7 +39,7 @@ export interface EditorPanelProps {
   /** 选区工具的当前模式；Shift / Alt 在落笔时临时覆盖为加选 / 减选 */
   selectionMode: SelectionMode;
   tempSelect: boolean;
-  /** 画笔工具下按住 Alt：临时切换为画布吸管 */
+  /** 上色工具下按住 hold.tempPicker（默认 Alt）：临时切换为画布吸管，见 supportsTempPicker */
   tempPicker: boolean;
   /** Tile 单独编辑模式（D-030）：只编辑该 Tile，父画布淡化为背景 */
   isolatedTileId: Id | null;
@@ -66,6 +75,8 @@ export interface EditorPanelProps {
   onOpenTileContextMenu: (tileId: Id, clientX: number, clientY: number) => void;
   onStrokeStart: (color: StrokeColorSource) => void;
   onStrokeMove: (target: StrokeTarget, x: number, y: number) => void;
+  /** 直线预览 / 写入：在 onStrokeStart 与 onStrokeEnd 之间可反复调用，每次以落笔前像素为底重画整条直线 */
+  onStrokeLine: (target: StrokeTarget, x0: number, y0: number, x1: number, y1: number) => void;
   onStrokeEnd: () => void;
   onSelectionChange: (rect: SelectionRect | null, mode: SelectionMode) => void;
   onBucketFill: (target: StrokeTarget, x: number, y: number, color: StrokeColorSource) => void;
@@ -83,6 +94,7 @@ type DragState =
   | { kind: 'move'; tileId: Id; offsetX: number; offsetY: number }
   | { kind: 'move-layer'; layerId: Id; tileId?: Id; scale: number; startWx: number; startWy: number; appliedDx: number; appliedDy: number }
   | { kind: 'stroke'; target: StrokeTarget; lastX: number; lastY: number }
+  | { kind: 'line'; target: StrokeTarget; startX: number; startY: number; lastX: number; lastY: number }
   | { kind: 'float'; startWx: number; startWy: number; baseDx: number; baseDy: number }
   | { kind: 'marquee'; startWx: number; startWy: number; startSx: number; startSy: number; mode: SelectionMode; moved: boolean }
   | { kind: 'transform'; part: TransformPart; startWx: number; startWy: number; startMatrix: AffineMatrix }
@@ -349,7 +361,7 @@ export function EditorPanel(props: EditorPanelProps) {
   const sc = useShortcuts();
   const key = (id: ShortcutId) => sc[id] ?? '未设置';
   const effectiveTool: EditorTool = tempSelect || tool === 'select' ? 'select'
-    : tempPicker && tool === 'brush' ? 'picker'
+    : tempPicker && supportsTempPicker(tool) ? 'picker'
       : tool;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -365,10 +377,15 @@ export function EditorPanel(props: EditorPanelProps) {
   /** 自由变换预览的剪切底图缓存（见 transformPreview）：按会话选区与目标层缓冲判定是否失效 */
   const cutPreviewRef = useRef<{ session: TransformSession['selection']; source: Uint8ClampedArray; rgba: Uint8ClampedArray } | null>(null);
   const [marqueeMode, setMarqueeMode] = useState<SelectionMode>('replace');
+  /** 上一笔最后落点（目标层本地像素坐标）：画笔按住 mod.brushLine 点击时从这里拉直线（参考 Aseprite） */
+  const lastPointRef = useRef<{ target: StrokeTarget; x: number; y: number } | null>(null);
+  /** mod.brushLine 是否按下：用于画笔下显示「从上一笔拉直线」的引导线 */
+  const [lineModHeld, setLineModHeld] = useState(false);
 
   // 切换画布：清掉进行中的拖动、框选草稿与变换预览缓存，避免旧画布的交互状态带到新画布
   useEffect(() => {
     dragRef.current = null;
+    lastPointRef.current = null;
     setMarqueeDraft(null);
     cutPreviewRef.current = null;
   }, [doc.id]);
@@ -481,14 +498,18 @@ export function EditorPanel(props: EditorPanelProps) {
     const down = (e: KeyboardEvent) => {
       const pan = getShortcuts()['hold.pan'];
       if (pan && holdBindingFromEvent(e) === pan && !isInput(e.target)) { e.preventDefault(); setSpaceHeld(true); }
+      setLineModHeld(isModifierHeld(getShortcuts()['mod.brushLine'], e));
     };
     const up = (e: KeyboardEvent) => {
       const pan = getShortcuts()['hold.pan'];
       if (pan && (holdBindingFromEvent(e) === pan || (isModifierName(pan) && !isModifierHeld(pan, e)))) setSpaceHeld(false);
+      setLineModHeld(isModifierHeld(getShortcuts()['mod.brushLine'], e));
     };
+    const blur = () => setLineModHeld(false);
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
-    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+    window.addEventListener('blur', blur);
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', blur); };
   }, []);
 
   useEffect(() => { props.onViewChange(view); }, [view]);
@@ -741,6 +762,54 @@ export function EditorPanel(props: EditorPanelProps) {
       }
     }
 
+    // 画笔按住 mod.brushLine：按实际写入像素预览从上一笔落点到悬停像素的直线（同一目标层才显示；按下后由直线本身写入图层代替）
+    const last = lastPointRef.current;
+    if (effectiveTool === 'brush' && lineModHeld && hover && last && !dragRef.current && canPaint && !transform) {
+      const target = strokeTargetAt(tileAt(hover.wx, hover.wy));
+      if (target && sameStrokeTarget(target, last.target)) {
+        const tile = target.kind === 'tile' ? activeTileOf(doc, target.tileId) : undefined;
+        const tx = tile?.x ?? 0;
+        const ty = tile?.y ?? 0;
+        const ax = tx + last.x;
+        const ay = ty + last.y;
+        const bx = Math.floor(hover.wx);
+        const by = Math.floor(hover.wy);
+        const cells = brushMask(brushShape, brushSize);
+        const r = brushSize;
+        const left = Math.min(ax, bx) - r;
+        const top = Math.min(ay, by) - r;
+        const bw = Math.abs(bx - ax) + 2 * r + 1;
+        const bh = Math.abs(by - ay) + 2 * r + 1;
+        const buf = new Uint8ClampedArray(bw * bh * 4);
+        const [cr, cg, cb, ca] = foreground;
+        const plot = (x: number, y: number) => {
+          for (const c of cells) {
+            const wx = x + c.dx;
+            const wy = y + c.dy;
+            const i = ((wy - top) * bw + (wx - left)) * 4;
+            if (buf[i + 3] || !inEditBounds(wx, wy)) continue;
+            if (props.selection && !inSelection(props.selection, wx, wy)) continue;
+            buf[i] = cr; buf[i + 1] = cg; buf[i + 2] = cb; buf[i + 3] = Math.max(ca, 1);
+          }
+        };
+        const dx = Math.abs(bx - ax);
+        const dy = Math.abs(by - ay);
+        const sxStep = ax < bx ? 1 : -1;
+        const syStep = ay < by ? 1 : -1;
+        let err = dx - dy;
+        let x = ax;
+        let y = ay;
+        for (;;) {
+          plot(x, y);
+          if (x === bx && y === by) break;
+          const e2 = 2 * err;
+          if (e2 > -dy) { err -= dy; x += sxStep; }
+          if (e2 < dx) { err += dx; y += syStep; }
+        }
+        ctx.drawImage(tileCanvas(off, buf, bw, bh), ox + left * s, oy + top * s, bw * s, bh * s);
+      }
+    }
+
     // 悬停像素框（世界坐标，裁切到可编辑范围）
     const activeLayer = doc.layers.find((l) => l.id === activeLayerId);
     if (hover && (isoTile || activeLayer?.visible) && canPaint && !transform
@@ -768,7 +837,7 @@ export function EditorPanel(props: EditorPanelProps) {
         ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -943,7 +1012,7 @@ export function EditorPanel(props: EditorPanelProps) {
     if (!target) {
       // 主画布激活 Tile 图层时，写入类工具给出明确提示（D-034）
       if (!isoTile && doc.layers.find((l) => l.id === activeLayerId)?.type === 'tile'
-        && (effectiveTool === 'brush' || effectiveTool === 'eraser' || effectiveTool === 'bucket')) {
+        && (effectiveTool === 'brush' || effectiveTool === 'line' || effectiveTool === 'eraser' || effectiveTool === 'bucket')) {
         p.onStatus(TILE_DIRECT_WRITE_NOTICE);
       }
       return;
@@ -954,6 +1023,18 @@ export function EditorPanel(props: EditorPanelProps) {
     if (effectiveTool === 'bucket') {
       if (px < 0 || py < 0 || px >= (tileForTarget?.width ?? doc.width) || py >= (tileForTarget?.height ?? doc.height)) return;
       p.onBucketFill(target, px, py, colorSource);
+      return;
+    }
+    // 直线工具：按下处为起点；画笔按住 mod.brushLine 且同一目标层有上一笔落点：从上一笔落点起（Aseprite 语义），无落点时按普通落笔
+    const last = lastPointRef.current;
+    const fromLast = effectiveTool === 'brush' && isModifierHeld(sc['mod.brushLine'], e) && !!last && sameStrokeTarget(last.target, target);
+    if (effectiveTool === 'line' || fromLast) {
+      const startX = fromLast ? last!.x : px;
+      const startY = fromLast ? last!.y : py;
+      p.onStrokeStart(colorSource);
+      dragRef.current = { kind: 'line', target, startX, startY, lastX: px, lastY: py };
+      p.onStrokeLine(target, startX, startY, px, py);
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       return;
     }
     p.onStrokeStart(colorSource);
@@ -967,11 +1048,21 @@ export function EditorPanel(props: EditorPanelProps) {
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
     const hit = tileAt(wx, wy) ?? null;
     setHover({ wx, wy, tile: hit });
+    setLineModHeld(isModifierHeld(sc['mod.brushLine'], e));
 
     const drag = dragRef.current;
     if (!drag) return;
     const p = propsRef.current;
-    if (drag.kind === 'pan') {
+    if (drag.kind === 'line') {
+      const tile = drag.target.kind === 'tile' ? activeTileOf(doc, drag.target.tileId) : undefined;
+      const x1 = Math.floor(wx - (tile?.x ?? 0));
+      const y1 = Math.floor(wy - (tile?.y ?? 0));
+      if (x1 !== drag.lastX || y1 !== drag.lastY) {
+        drag.lastX = x1;
+        drag.lastY = y1;
+        p.onStrokeLine(drag.target, drag.startX, drag.startY, x1, y1);
+      }
+    } else if (drag.kind === 'pan') {
       setView((v) => ({ ...v, offsetX: drag.originX + sx - drag.startX, offsetY: drag.originY + sy - drag.startY }));
     } else if (drag.kind === 'float') {
       p.onMoveFloating(drag.baseDx + Math.round(wx - drag.startWx), drag.baseDy + Math.round(wy - drag.startWy));
@@ -1037,7 +1128,10 @@ export function EditorPanel(props: EditorPanelProps) {
       setMarqueeDraft(null);
     } else if (drag.kind === 'move') propsRef.current.onMoveTileEnd();
     else if (drag.kind === 'move-layer') propsRef.current.onMoveLayerEnd();
-    else if (drag.kind === 'stroke') propsRef.current.onStrokeEnd();
+    else if (drag.kind === 'stroke' || drag.kind === 'line') {
+      lastPointRef.current = { target: drag.target, x: drag.lastX, y: drag.lastY };
+      propsRef.current.onStrokeEnd();
+    }
     dragRef.current = null;
     try { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
   }
@@ -1109,7 +1203,7 @@ export function EditorPanel(props: EditorPanelProps) {
         <div className="viewport-hint">
           {transform ? `自由变换${transform.selection ? '（选区内容 · 选区随变换）' : ''}：角锚点缩放 · 边锚点单向缩放 · 边锚点外斜切 · 其余框外旋转 · 框内移动 · ${key('mod.transformConstrain')} 切换等比/15° · ${key('mod.transformCenter')} 以中心 · ${key('transform.commit')} 提交 · ${key('transform.cancel')} 取消 · `
             : tempSelect ? `${key('hold.tempSelect')} 临时选择/移动 · `
-              : effectiveTool === 'picker' && tool === 'brush' ? `${key('hold.tempPicker')} 临时吸管 · ` : ''}
+              : effectiveTool === 'picker' && supportsTempPicker(tool) ? `${key('hold.tempPicker')} 临时吸管 · ` : ''}
           {props.floating ? `${props.floating.cut ? '移动选区像素' : '悬浮像素'}：拖动调整 · 取消选择或创建新选区时写入 · ${key('edit.deletePixels')} 丢弃 · ` : ''}
           {props.selection ? `仅选区内像素可编辑 · ${key('edit.deselect')} / ${key('edit.escape')} 取消选择 · ` : ''}
           {isoTile ? `Tile 单独编辑 · 双击 Tile 外或 ${key('edit.escape')} 返回父画布 · ` : ''}

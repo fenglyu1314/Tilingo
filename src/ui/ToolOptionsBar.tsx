@@ -48,6 +48,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <option value="transform">自由变换 ({k('tool.transform')})</option>
           <option value="hand">抓手 ({k('tool.hand')})</option>
           <option value="brush" disabled={!props.canPaint}>铅笔 ({k('tool.brush')})</option>
+          <option value="line" disabled={!props.canPaint}>直线 ({k('tool.line')})</option>
           <option value="eraser" disabled={!props.canPaint}>橡皮 ({k('tool.eraser')})</option>
           <option value="bucket" disabled={!props.canPaint}>油漆桶 ({k('tool.bucket')})</option>
           <option value="picker" disabled={!props.canPaint}>吸管 ({k('tool.picker')})</option>
@@ -103,7 +104,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <span className="option-hint">前景色填充同色区域{props.hasSelection ? ' · 仅限选区内' : ''}</span>
         </>
       )}
-      {(props.tool === 'brush' || props.tool === 'eraser') && (
+      {(props.tool === 'brush' || props.tool === 'line' || props.tool === 'eraser') && (
         <>
           <label className="option-field">
             <span>形状</span>
@@ -127,6 +128,8 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
             />
             <span className="hint">px</span>
           </label>
+          {props.tool === 'brush' && <span className="option-hint">按住 {k('mod.brushLine')} 点击：从上一笔位置拉出直线</span>}
+          {props.tool === 'line' && <span className="option-hint">按住拖动拉出直线，松开写入</span>}
         </>
       )}
       {props.tool === 'hand' && (

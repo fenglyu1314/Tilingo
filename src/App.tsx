@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { EditorPanel, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
+import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
 import { isTauri, loadDocument, saveDocument } from './ipc/commands';
 import {
   bytesToBase64,
@@ -231,6 +231,8 @@ export default function App() {
   backgroundRef.current = background;
   /** 当前笔画颜色：落笔时按键决定，整笔不随颜色面板变化 */
   const strokeColorRef = useRef<RGBA>(foreground);
+  /** 直线预览底图：直线拖动中目标层的落笔前像素，每次移动先按上次脏矩形恢复再重画；笔画结束清空 */
+  const lineBaseRef = useRef<{ layer: PixelLayer; rgba: Uint8ClampedArray; dirty: { x0: number; y0: number; x1: number; y1: number } | null } | null>(null);
   const toolRef = useRef(tool);
   toolRef.current = tool;
   const selection = activeDocId ? (selectionByDoc[activeDocId] ?? EMPTY_SELECTION) : EMPTY_SELECTION;
@@ -1534,19 +1536,56 @@ export default function App() {
     refreshHistory();
   }
 
-  function handleStrokeMove(target: StrokeTarget, x: number, y: number) {
-    if (!doc) return;
+  function strokeLayerOf(target: StrokeTarget): { layer: PixelLayer; mask: ReturnType<typeof selectionMask> } | null {
+    if (!doc) return null;
     const layer: PixelLayer | undefined = target.kind === 'tile'
       ? findLayerById(getTileById(doc, target.tileId)?.layers ?? [], target.layerId)
       : doc.layers.find((l): l is PixelLayer => l.id === target.layerId && l.type === 'pixel');
-    if (!layer) return;
+    if (!layer) return null;
     const tile = target.kind === 'tile' ? getTileById(doc, target.tileId) : undefined;
-    const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
-    drawLine(layer, x, y, x, y, strokeColorRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, mask);
+    return { layer, mask: selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1) };
+  }
+
+  function handleStrokeMove(target: StrokeTarget, x: number, y: number) {
+    const hit = strokeLayerOf(target);
+    if (!hit) return;
+    drawLine(hit.layer, x, y, x, y, strokeColorRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, hit.mask);
+    setRenderTick((t) => t + 1);
+  }
+
+  /** 直线（直线工具 / 画笔 Shift 从上一笔拉直线）：拖动中反复调用，恢复落笔前像素后重画 (x0,y0)→(x1,y1)，所见即松手结果 */
+  function handleStrokeLine(target: StrokeTarget, x0: number, y0: number, x1: number, y1: number) {
+    const hit = strokeLayerOf(target);
+    if (!hit) return;
+    const { layer } = hit;
+    let base = lineBaseRef.current;
+    if (!base || base.layer !== layer) {
+      base = { layer, rgba: new Uint8ClampedArray(layer.rgba), dirty: null };
+      lineBaseRef.current = base;
+    }
+    const w = layer.width;
+    if (base.dirty) {
+      const d = base.dirty;
+      for (let y = d.y0; y < d.y1; y++) {
+        const start = (y * w + d.x0) * 4;
+        const end = (y * w + d.x1) * 4;
+        layer.rgba.set(base.rgba.subarray(start, end), start);
+      }
+    }
+    // 笔刷模板相对中心的偏移不超过 size，脏矩形按端点外扩 size 并裁切到图层
+    const r = brushSizeRef.current;
+    base.dirty = {
+      x0: Math.max(0, Math.min(w, Math.min(x0, x1) - r)),
+      y0: Math.max(0, Math.min(layer.height, Math.min(y0, y1) - r)),
+      x1: Math.max(0, Math.min(w, Math.max(x0, x1) + r + 1)),
+      y1: Math.max(0, Math.min(layer.height, Math.max(y0, y1) + r + 1)),
+    };
+    drawLine(layer, x0, y0, x1, y1, strokeColorRef.current, false, r, brushShapeRef.current, hit.mask);
     setRenderTick((t) => t + 1);
   }
 
   function handleStrokeEnd() {
+    lineBaseRef.current = null;
     if (!doc) return;
     setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
     broadcastTiles(doc, activeTileId);
@@ -1672,7 +1711,7 @@ export default function App() {
         // 变换中只响应：提交、取消、撤销（= 取消）与切换工具（= 取消后切换）；其余命令一律忽略
         const toolKeys: [ShortcutId, EditorTool][] = [
           ['tool.select', 'select'], ['tool.marquee', 'marquee'], ['tool.hand', 'hand'], ['tool.bucket', 'bucket'],
-          ['tool.brush', 'brush'], ['tool.eraser', 'eraser'], ['tool.picker', 'picker'],
+          ['tool.brush', 'brush'], ['tool.line', 'line'], ['tool.eraser', 'eraser'], ['tool.picker', 'picker'],
         ];
         const toolHit = toolKeys.find(([id]) => is(id));
         if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
@@ -1680,11 +1719,11 @@ export default function App() {
         else if (toolHit) { e.preventDefault(); handleSelectTool(toolHit[1]); }
         return;
       }
-      // 按住型临时键（D-033）：临时选择 / 画笔下临时吸管；临时抓手由画布视口处理
+      // 按住型临时键（D-033）：临时选择 / 上色工具下临时吸管；临时抓手由画布视口处理
       const hold = holdBindingFromEvent(e);
       if (hold) {
         if (hold === sc['hold.tempSelect']) { e.preventDefault(); setTempSelect(true); }
-        if (hold === sc['hold.tempPicker'] && toolRef.current === 'brush' && canPaintRef.current) { e.preventDefault(); setTempPicker(true); }
+        if (hold === sc['hold.tempPicker'] && supportsTempPicker(toolRef.current) && canPaintRef.current) { e.preventDefault(); setTempPicker(true); }
       }
       if (!cmd) return;
       const paint = canPaintRef.current;
@@ -1713,6 +1752,7 @@ export default function App() {
       else if (is('tool.hand')) setTool('hand');
       else if (is('tool.bucket') && paint) setTool('bucket');
       else if (is('tool.brush') && paint) setTool('brush');
+      else if (is('tool.line') && paint) setTool('line');
       else if (is('tool.eraser') && paint) setTool('eraser');
       else if (is('tool.picker') && paint) setTool('picker');
       else handled = false;
@@ -1739,7 +1779,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (!canPaint && (tool === 'brush' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) setTool('select');
+    if (!canPaint && (tool === 'brush' || tool === 'line' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) setTool('select');
   }, [canPaint, tool]);
 
   // 悬浮像素随选区状态保持：切换工具 / 图层 / Tile 单独编辑不落下，只在取消选择、新建选区或文档级操作时写入
@@ -2084,6 +2124,7 @@ export default function App() {
               onOpenTileContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
               onStrokeStart={handleStrokeStart}
               onStrokeMove={handleStrokeMove}
+              onStrokeLine={handleStrokeLine}
               onStrokeEnd={handleStrokeEnd}
               onPickColor={(color, target) => (target === 'background' ? setBackground : setForeground)(color)}
               onStatus={showNotice}

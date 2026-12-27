@@ -21,9 +21,10 @@ const GROUPS = (sc: ShortcutMap): { id: EditorTool; name: string; key: string; i
       { id: 'hand', name: '抓手', key: k('tool.hand'), icon: 'hand', description: `拖动平移画布，或按住 ${k('hold.pan')} 临时平移` },
     ],
     [
-      { id: 'brush', name: '画笔', key: k('tool.brush'), icon: 'brush', description: `在像素图层落笔；左键前景色 / 右键背景色；按住 ${k('hold.tempPicker')} 临时吸管`, paint: true },
+      { id: 'brush', name: '画笔', key: k('tool.brush'), icon: 'brush', description: `在像素图层落笔；左键前景色 / 右键背景色；按住 ${k('hold.tempPicker')} 临时吸管；按住 ${k('mod.brushLine')} 点击从上一笔拉直线`, paint: true },
+      { id: 'line', name: '直线', key: k('tool.line'), icon: 'line', description: `按住拖动拉出一根直线，松开写入；左键前景色 / 右键背景色；使用当前笔刷形状与大小；按住 ${k('hold.tempPicker')} 临时吸管`, paint: true },
       { id: 'eraser', name: '橡皮', key: k('tool.eraser'), icon: 'eraser', description: '擦除当前像素图层', paint: true },
-      { id: 'bucket', name: '油漆桶', key: k('tool.bucket'), icon: 'bucket', description: '用前景色填充同色区域；容差与「连续」在工具选项栏设置；有选区时仅限选区内', paint: true },
+      { id: 'bucket', name: '油漆桶', key: k('tool.bucket'), icon: 'bucket', description: `用前景色填充同色区域；容差与「连续」在工具选项栏设置；有选区时仅限选区内；按住 ${k('hold.tempPicker')} 临时吸管`, paint: true },
     ],
     [{ id: 'picker', name: '吸管', key: k('tool.picker'), icon: 'picker', description: '从当前像素图层取色', paint: true }],
   ];

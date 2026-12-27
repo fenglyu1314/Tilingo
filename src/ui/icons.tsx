@@ -1,5 +1,5 @@
 export type IconName =
-  | 'cursor' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'eraser' | 'picker' | 'transform'
+  | 'cursor' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'line' | 'eraser' | 'picker' | 'transform'
   | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'up' | 'down' | 'swap' | 'chevron'
   | 'selectionNew' | 'selectionAdd' | 'selectionSubtract' | 'selectionIntersect';
 
@@ -37,6 +37,11 @@ const ICONS: Record<IconName, readonly IconPath[]> = {
   brush: [
     ['M8.4 4.1L9.5 3C11.9 .6 15.4 4.1 13 6.5L11.9 7.6Z', 'fill'],
     ['M2.4 12.4L2.9 10.1Q3 9.5 3.6 8.9L9.5 3C11.9 .6 15.4 4.1 13 6.5L7.1 12.4Q6.5 13 5.9 13.1L3.6 13.6Q2.1 13.9 2.4 12.4ZM8.4 4.1L11.9 7.6'],
+  ],
+  line: [
+    ['M4.2 11.8L11.8 4.2'],
+    [circle(3.2, 12.8, 1.4), 'both'],
+    [circle(12.8, 3.2, 1.4), 'both'],
   ],
   eraser: [
     ['M3 10.3Q1.6 8.9 3 7.5L7.5 3Q9 1.5 10.5 3L13 5.5Q14.5 7 13 8.5L8.6 12.9Q8 13.5 7.1 13.5Q6.2 13.5 5.6 12.9ZM5.2 5.3L10.7 10.8M7.1 13.5H13.6'],

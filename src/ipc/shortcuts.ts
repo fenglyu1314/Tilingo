@@ -12,7 +12,7 @@ import { isTauri } from './commands';
 export type ShortcutKind = 'command' | 'hold' | 'modifier';
 
 /** 冲突检测范围：同一范围内绑定不得重复（command 与 hold 合并检测，避免单键既是命令又是按住键） */
-type ConflictScope = 'global' | 'transform' | 'mod-move' | 'mod-marquee' | 'mod-transform';
+type ConflictScope = 'global' | 'transform' | 'mod-move' | 'mod-marquee' | 'mod-transform' | 'mod-brush';
 
 export interface ShortcutAction {
   id: string;
@@ -29,6 +29,7 @@ export const SHORTCUT_ACTIONS = [
   { id: 'tool.transform', label: '自由变换', group: '工具', kind: 'command', defaultBinding: 'Ctrl+T', scope: 'global' },
   { id: 'tool.hand', label: '抓手', group: '工具', kind: 'command', defaultBinding: 'H', scope: 'global' },
   { id: 'tool.brush', label: '画笔', group: '工具', kind: 'command', defaultBinding: 'B', scope: 'global' },
+  { id: 'tool.line', label: '直线', group: '工具', kind: 'command', defaultBinding: 'L', scope: 'global' },
   { id: 'tool.eraser', label: '橡皮', group: '工具', kind: 'command', defaultBinding: 'E', scope: 'global' },
   { id: 'tool.bucket', label: '油漆桶', group: '工具', kind: 'command', defaultBinding: 'G', scope: 'global' },
   { id: 'tool.picker', label: '吸管', group: '工具', kind: 'command', defaultBinding: 'I', scope: 'global' },
@@ -45,12 +46,13 @@ export const SHORTCUT_ACTIONS = [
   { id: 'transform.cancel', label: '取消变换', group: '自由变换', kind: 'command', defaultBinding: 'Esc', scope: 'transform' },
   { id: 'hold.pan', label: '临时抓手（平移）', group: '按住临时切换', kind: 'hold', defaultBinding: 'Space', scope: 'global' },
   { id: 'hold.tempSelect', label: '临时选择/移动', group: '按住临时切换', kind: 'hold', defaultBinding: 'Ctrl', scope: 'global' },
-  { id: 'hold.tempPicker', label: '画笔下临时吸管', group: '按住临时切换', kind: 'hold', defaultBinding: 'Alt', scope: 'global' },
+  { id: 'hold.tempPicker', label: '画笔 / 直线 / 油漆桶下临时吸管', group: '按住临时切换', kind: 'hold', defaultBinding: 'Alt', scope: 'global' },
   { id: 'mod.duplicate', label: '选择工具拖动复制', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Alt', scope: 'mod-move' },
   { id: 'mod.selectAdd', label: '框选时加选', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Shift', scope: 'mod-marquee' },
   { id: 'mod.selectSubtract', label: '框选时减选', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Alt', scope: 'mod-marquee' },
   { id: 'mod.transformConstrain', label: '变换时切换比例 / 15° 吸附', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Shift', scope: 'mod-transform' },
   { id: 'mod.transformCenter', label: '变换时以中心缩放 / 对称斜切', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Alt', scope: 'mod-transform' },
+  { id: 'mod.brushLine', label: '画笔从上一笔拉直线', group: '拖动修饰键', kind: 'modifier', defaultBinding: 'Shift', scope: 'mod-brush' },
 ] as const satisfies readonly ShortcutAction[];
 
 export type ShortcutId = (typeof SHORTCUT_ACTIONS)[number]['id'];

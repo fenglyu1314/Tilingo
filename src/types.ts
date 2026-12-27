@@ -103,7 +103,7 @@ export interface CanvasDocument extends CanvasBase<CanvasLayer> {
   savePath: string;
 }
 
-export type EditorTool = 'select' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'picker' | 'eraser' | 'transform';
+export type EditorTool = 'select' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'line' | 'picker' | 'eraser' | 'transform';
 export type BrushShape = 'circle' | 'square' | 'line';
 
 /** 矩形范围：画布世界像素坐标，范围 [x, x+width) × [y, y+height)；用于框选拖拽与包围盒 */
