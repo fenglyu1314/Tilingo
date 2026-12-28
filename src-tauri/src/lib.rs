@@ -883,6 +883,7 @@ async fn open_panel_window(
 const LAYOUT_FILE: &str = "layout.json";
 const SETTINGS_FILE: &str = "settings.json";
 const SHORTCUTS_FILE: &str = "shortcuts.json";
+const PALETTES_FILE: &str = "palettes.json";
 
 /// 读取面板布局（D-026）。文件不存在时返回 None，由前端使用默认布局。
 #[tauri::command]
@@ -948,6 +949,28 @@ fn save_shortcuts(app: AppHandle, content: String) -> Result<(), String> {
     let tmp = dir.join("shortcuts.json.tmp");
     fs::write(&tmp, content).map_err(|e| format!("写入快捷键配置失败: {e}"))?;
     fs::rename(&tmp, dir.join(SHORTCUTS_FILE)).map_err(|e| format!("替换快捷键配置文件失败: {e}"))
+}
+
+/// 读取调色板库（D-037）。文件不存在时返回 None，由前端使用默认色板。
+#[tauri::command]
+fn load_palettes(app: AppHandle) -> Result<Option<String>, String> {
+    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(PALETTES_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取调色板库失败: {e}")),
+    }
+}
+
+/// 写入调色板库：先校验 JSON，再写临时文件后替换（与 settings.json 一致）。
+#[tauri::command]
+fn save_palettes(app: AppHandle, content: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| format!("调色板库不是合法 JSON: {e}"))?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let tmp = dir.join("palettes.json.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("写入调色板库失败: {e}"))?;
+    fs::rename(&tmp, dir.join(PALETTES_FILE)).map_err(|e| format!("替换调色板库文件失败: {e}"))
 }
 
 #[derive(Clone, Serialize)]
@@ -1276,6 +1299,8 @@ pub fn run() {
             save_settings,
             load_shortcuts,
             save_shortcuts,
+            load_palettes,
+            save_palettes,
             write_clipboard_pixels,
             read_clipboard_marker
         ])

@@ -345,11 +345,19 @@ export interface ColorButtonProps {
   children?: ReactNode;
   /** 启用拾色器内的「画布吸管」入口 */
   onCanvasPick?: () => void;
+  /** 受控打开状态（可选）：供调色板色块就地编辑使用 */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /** 色块按钮（或自定义「拾色器」按钮）：点击弹出 RGBA 拾色器，记录打开时的原色用于新旧对比 */
 export function ColorButton(props: ColorButtonProps) {
-  const [open, setOpen] = useState(false);
+  const [innerOpen, setInnerOpen] = useState(false);
+  const open = props.open ?? innerOpen;
+  const setOpen = (next: boolean) => {
+    if (props.open === undefined) setInnerOpen(next);
+    props.onOpenChange?.(next);
+  };
   const [oldColor, setOldColor] = useState<RGBA>(props.value);
   const [draft, setDraft] = useState<RGBA>(props.value);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
@@ -401,7 +409,7 @@ export function ColorButton(props: ColorButtonProps) {
         className={props.children ? `picker-trigger-btn ${props.className ?? ''}` : `color-btn alpha-checker ${props.className ?? ''}`}
         disabled={props.disabled}
         title={props.title ? `${props.title} ${rgbaToHex(props.value)}` : rgbaToHex(props.value)}
-        onClick={() => { setOldColor(props.value); setDraft(props.value); setPos(null); setOpen((v) => !v); }}
+        onClick={() => { setOldColor(props.value); setDraft(props.value); setPos(null); setOpen(!open); }}
       >
         {props.children ?? <span className="color-btn-fill" style={{ background: rgbaToCss(props.value) }} />}
       </button>

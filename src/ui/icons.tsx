@@ -1,6 +1,7 @@
 export type IconName =
   | 'cursor' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'line' | 'eraser' | 'picker' | 'transform'
   | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'up' | 'down' | 'swap' | 'chevron' | 'reset'
+  | 'lock' | 'unlock' | 'image' | 'copy' | 'sort'
   | 'selectionNew' | 'selectionAdd' | 'selectionSubtract' | 'selectionIntersect';
 
 /** fill = 只填充；stroke = 只描边；both = 填充并描边。未指定 mode 的路径默认只描边。 */
@@ -84,6 +85,30 @@ const ICONS: Record<IconName, readonly IconPath[]> = {
     [selectionTop],
     [selectionBottom],
     ['M6.45 5.8H9.55Q10.2 5.8 10.2 6.45V9.55Q10.2 10.2 9.55 10.2H6.45Q5.8 10.2 5.8 9.55V6.45Q5.8 5.8 6.45 5.8Z', 'both'],
+  ],
+  lock: [
+    ['M5.2 7V5A2.8 2.8 0 0 1 10.8 5V7'],
+    ['M3.2 7H12.8V13.4H3.2Z', 'both'],
+    ['M8 9.7V11.2'],
+  ],
+  unlock: [
+    ['M5.2 7V5A2.8 2.8 0 0 1 10.8 3.1'],
+    ['M3.2 7H12.8V13.4H3.2Z', 'both'],
+    ['M8 9.7V11.2'],
+  ],
+  image: [
+    ['M2.3 3.3H13.7V12.7H2.3Z'],
+    ['M2.3 10.2L5.8 6.8L8.4 9.2L10.8 7L13.7 9.8'],
+    [circle(11.4, 5.6, 0.9), 'both'],
+  ],
+  copy: [
+    ['M5.5 5.5H13.5V13.5H5.5Z'],
+    ['M2.5 10.5V2.5H10.5'],
+  ],
+  sort: [
+    ['M2.5 4H11.5'],
+    ['M2.5 8H9'],
+    ['M2.5 12H6.5'],
   ],
 };
 

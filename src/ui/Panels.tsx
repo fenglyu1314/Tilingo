@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import type { PaletteActionPayload } from '../ipc/panels';
 import { compositeCanvas } from '../model/document';
+import { MAX_SWATCH_SIZE, MIN_SWATCH_SIZE, PALETTE_SORT_MODES, type PaletteSnapshot, type PaletteSortMode } from '../model/palette';
 import type { CanvasLayer, Id, RGBA, TileInstance } from '../types';
 import {
   ColorButton, dragHandlers, hsvToRgb, parseHexColor, rgbToHsv,
@@ -7,14 +10,6 @@ import {
 } from './ColorPicker';
 import { ContextMenu, type ContextMenuItem } from './Dialogs';
 import { Icon } from './icons';
-
-/** 预设色板：每项为完整 RGBA（#RRGGBBAA，含透明度） */
-const PALETTE: RGBA[] = [
-  '#000000FF', '#1D2B53FF', '#7E2553FF', '#008751FF', '#AB5236FF', '#5F574FFF', '#C2C3C7FF', '#FFF1E8FF',
-  '#FF004DFF', '#FFA300FF', '#FFEC27FF', '#00E436FF', '#29ADFFFF', '#83769CFF', '#FF77A8FF', '#FFCCAAFF',
-  '#291814FF', '#111D35FF', '#422136FF', '#125359FF', '#742F29FF', '#49333BFF', '#A28879FF', '#F3EF7DFF',
-  '#BE1250FF', '#FF8C72FF', '#18CC86FF', '#51C5BEFF', '#8168D8FF', '#B278BEFF', '#FF3D68FF', '#FFD478FF',
-].map((hex) => parseHexColor(hex)!);
 
 function Thumb({ pixels, width, height, size = 32, smooth = false }: { pixels: Uint8ClampedArray; width: number; height: number; size?: number; smooth?: boolean }) {
   return (
@@ -426,42 +421,475 @@ export function TileSetPanel(props: TileSetPanelProps) {
   );
 }
 
-export interface PalettePanelProps {
-  foreground: RGBA;
-  onSetForeground: (color: RGBA) => void;
-  onSetBackground: (color: RGBA) => void;
-  onCanvasPick?: () => void;
+const SWATCH_DRAG_MS = 160;
+
+interface SwatchDragSession {
+  source: HTMLElement;
+  container: HTMLElement;
+  cells: HTMLElement[];
+  fromIndex: number;
+  colorHex: string;
+  slotCount: number;
+  cols: number;
+  originX: number;
+  originY: number;
+  stepX: number;
+  stepY: number;
+  cellW: number;
+  cellH: number;
+  baseLefts: number[];
+  baseTops: number[];
+  grabX: number;
+  grabY: number;
+  downX: number;
+  downY: number;
+  ghost: HTMLElement | null;
+  slot: HTMLElement | null;
+  gap: number;
+  started: boolean;
+  ending: boolean;
+  ghostTimer: number | null;
+  settleTimer: number | null;
 }
 
-export function PalettePanel(props: PalettePanelProps) {
+/** 2D 网格中第 k 个槽位的视口左上角（参照 useLayerDrag 的 1D 缝隙中心） */
+const swatchSlotPos = (d: SwatchDragSession, k: number) => ({
+  left: d.originX + (k % d.cols) * d.stepX,
+  top: d.originY + Math.floor(k / d.cols) * d.stepY,
+});
+
+const moveSwatchGhost = (d: SwatchDragSession, x: number, y: number) => {
+  d.ghost?.style.setProperty('transform', `translate3d(${x}px, ${y}px, 0)`);
+};
+
+/** 让位动画：被拖色块从原数组移除后，其余色块按插入间隙平移填入新槽位 */
+const applySwatchGap = (d: SwatchDragSession, gap: number) => {
+  d.gap = gap;
+  d.cells.forEach((cell, i) => {
+    if (i === d.fromIndex) return;
+    const collapsed = i - (i > d.fromIndex ? 1 : 0);
+    const displayed = collapsed >= gap ? collapsed + 1 : collapsed;
+    const target = swatchSlotPos(d, displayed);
+    cell.style.transform = `translate3d(${target.left - d.baseLefts[i]}px, ${target.top - d.baseTops[i]}px, 0)`;
+  });
+  if (d.slot) {
+    const s = swatchSlotPos(d, gap);
+    d.slot.style.transform = `translate3d(${s.left}px, ${s.top}px, 0)`;
+  }
+};
+
+const swatchGapFromPointer = (d: SwatchDragSession, x: number, y: number): number => {
+  let best = 0;
+  let dist = Infinity;
+  for (let gap = 0; gap < d.slotCount; gap++) {
+    const s = swatchSlotPos(d, gap);
+    const delta = Math.hypot(x - (s.left + d.cellW / 2), y - (s.top + d.cellH / 2));
+    if (delta < dist) { dist = delta; best = gap; }
+  }
+  return best;
+};
+
+const cancelSwatchTimers = (d: SwatchDragSession) => {
+  if (d.ghostTimer !== null) window.clearTimeout(d.ghostTimer);
+  if (d.settleTimer !== null) window.clearTimeout(d.settleTimer);
+  d.ghostTimer = null;
+  d.settleTimer = null;
+};
+
+const clearSwatchLayout = (d: SwatchDragSession) => {
+  d.source.style.visibility = '';
+  for (const cell of d.container.querySelectorAll<HTMLElement>('.palette-swatch')) {
+    cell.style.transform = '';
+    cell.style.transition = '';
+  }
+  d.slot?.remove();
+  d.slot = null;
+};
+
+const abortSwatchDrag = (d: SwatchDragSession) => {
+  cancelSwatchTimers(d);
+  clearSwatchLayout(d);
+  d.ghost?.remove();
+  d.ghost = null;
+};
+
+const startSwatchDrag = (d: SwatchDragSession, e: PointerEvent): boolean => {
+  const cells = Array.from(d.container.querySelectorAll<HTMLElement>('.palette-swatch'));
+  const from = cells.indexOf(d.source);
+  if (from < 0 || cells.length < 2) return false;
+  const rects = cells.map((c) => c.getBoundingClientRect());
+  const cs = getComputedStyle(d.container);
+  const padL = parseFloat(cs.paddingLeft) || 0;
+  const padT = parseFloat(cs.paddingTop) || 0;
+  const padR = parseFloat(cs.paddingRight) || 0;
+  const gapX = parseFloat(cs.columnGap) || 0;
+  const gapY = parseFloat(cs.rowGap) || 0;
+  const cRect = d.container.getBoundingClientRect();
+  d.cells = cells;
+  d.fromIndex = from;
+  d.slotCount = cells.length - 1; // 去掉被拖色块后的颜色槽位数（末尾「+」不参与排序）
+  d.cellW = rects[0].width;
+  d.cellH = rects[0].height;
+  d.stepX = d.cellW + gapX;
+  d.stepY = d.cellH + gapY;
+  d.cols = Math.max(1, Math.floor((d.container.clientWidth - padL - padR + gapX + 0.5) / d.stepX));
+  d.originX = cRect.left + padL;
+  d.originY = cRect.top + padT - d.container.scrollTop;
+  d.baseLefts = rects.map((r) => r.left);
+  d.baseTops = rects.map((r) => r.top);
+
+  const ghost = d.source.cloneNode(true) as HTMLElement;
+  ghost.classList.remove('selected');
+  ghost.classList.add('palette-drag-ghost');
+  ghost.style.setProperty('--palette-swatch-size', `${d.cellW}px`);
+  ghost.style.width = `${d.cellW}px`;
+  ghost.style.height = `${d.cellH}px`;
+  document.body.appendChild(ghost);
+  d.ghost = ghost;
+  moveSwatchGhost(d, e.clientX - d.grabX, e.clientY - d.grabY);
+  d.source.style.visibility = 'hidden';
+
+  const initialGap = swatchGapFromPointer(d, e.clientX, e.clientY);
+  d.slot = document.createElement('div');
+  d.slot.className = 'palette-drop-slot';
+  d.slot.style.width = `${d.cellW}px`;
+  d.slot.style.height = `${d.cellH}px`;
+  d.slot.style.transition = 'none';
+  document.body.appendChild(d.slot);
+  cells.forEach((c) => { c.style.transition = 'none'; });
+  // 先补偿回原视觉位置，再开启过渡并让位到当前指针所在槽位（与图层拖拽一致的 FLIP）
+  d.cells.forEach((cell, i) => {
+    if (i === d.fromIndex) return;
+    const collapsed = i - (i > d.fromIndex ? 1 : 0);
+    const target = swatchSlotPos(d, collapsed);
+    cell.style.transform = `translate3d(${target.left - d.baseLefts[i]}px, ${target.top - d.baseTops[i]}px, 0)`;
+  });
+  const s0 = swatchSlotPos(d, initialGap);
+  d.slot.style.transform = `translate3d(${s0.left}px, ${s0.top}px, 0)`;
+  void d.container.offsetHeight;
+  d.cells.forEach((c) => { c.style.transition = `transform ${SWATCH_DRAG_MS}ms ease`; });
+  d.slot.style.transition = '';
+  applySwatchGap(d, initialGap);
+  return true;
+};
+
+const swatchDragMove = (e: PointerEvent, d: SwatchDragSession | null) => {
+  if (!d || d.ending) return;
+  if (!d.started) {
+    if (Math.hypot(e.clientX - d.downX, e.clientY - d.downY) <= 4) return;
+    if (!startSwatchDrag(d, e)) return;
+    d.started = true;
+    return;
+  }
+  moveSwatchGhost(d, e.clientX - d.grabX, e.clientY - d.grabY);
+  const gap = swatchGapFromPointer(d, e.clientX, e.clientY);
+  if (gap !== d.gap) applySwatchGap(d, gap);
+};
+
+/** 松手：副本滑入目标槽位，提交排序；等 DOM 顺序落地后清掉让位样式 */
+const finishSwatchDrag = (d: SwatchDragSession, onReorder: (fromIndex: number, toIndex: number) => void) => {
+  d.ending = true;
+  const target = swatchSlotPos(d, d.gap);
+  if (d.ghost) {
+    d.ghost.style.transition = `transform ${SWATCH_DRAG_MS}ms ease, opacity ${SWATCH_DRAG_MS}ms ease`;
+    moveSwatchGhost(d, target.left, target.top);
+  }
+  const toIndex = d.gap;
+  onReorder(d.fromIndex, toIndex);
+  let tries = 40;
+  const settle = () => {
+    if (d.slot === null) return;
+    const cells = Array.from(d.container.querySelectorAll<HTMLElement>('.palette-swatch'));
+    const hit = cells[toIndex];
+    if (hit === d.source || hit?.dataset.swatchColor === d.colorHex || tries-- <= 0) {
+      clearSwatchLayout(d);
+      return;
+    }
+    d.settleTimer = window.setTimeout(settle, 16);
+  };
+  settle();
+  d.ghostTimer = window.setTimeout(() => { d.ghost?.remove(); d.ghost = null; }, SWATCH_DRAG_MS + 20);
+};
+
+/** 色块 2D 拖拽重排序（参照 useLayerDrag）：让位位移 + 浮动副本 + 落位槽位 */
+function useSwatchDrag(onReorder: (fromIndex: number, toIndex: number) => void, enabled: boolean, onDragged: () => void) {
+  const dragging = useRef<SwatchDragSession | null>(null);
+  const callbacks = useRef({ onReorder, onDragged });
+  callbacks.current = { onReorder, onDragged };
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => swatchDragMove(e, dragging.current);
+    const onUp = () => {
+      const d = dragging.current;
+      dragging.current = null;
+      if (d?.started) {
+        callbacks.current.onDragged();
+        finishSwatchDrag(d, callbacks.current.onReorder);
+      }
+    };
+    const onCancel = () => {
+      const d = dragging.current;
+      dragging.current = null;
+      if (d?.started) abortSwatchDrag(d);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      const d = dragging.current;
+      if (d?.started) abortSwatchDrag(d);
+    };
+  }, []);
+
+  const swatchDrag = (index: number, colorHex: string) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (!enabled || e.button !== 0 || (e.target as HTMLElement).closest('.palette-swatch-del')) return;
+      const active = dragging.current;
+      if (active?.started) abortSwatchDrag(active);
+      const el = e.currentTarget;
+      const container = el.parentElement;
+      if (!container) return;
+      const rect = el.getBoundingClientRect();
+      dragging.current = {
+        source: el, container, cells: [], fromIndex: index, colorHex, slotCount: 0, cols: 1,
+        originX: 0, originY: 0, stepX: 0, stepY: 0, cellW: 0, cellH: 0,
+        baseLefts: [], baseTops: [],
+        grabX: e.clientX - rect.left, grabY: e.clientY - rect.top,
+        downX: e.clientX, downY: e.clientY,
+        ghost: null, slot: null, gap: -1,
+        started: false, ending: false, ghostTimer: null, settleTimer: null,
+      };
+    },
+  });
+  return { swatchDrag };
+}
+
+/** 色板选择下拉：每个选项显示名称 + 1×N 预览小图（原生 select 的 option 无法渲染色块，D-038） */
+function PaletteChooseDropdown(props: {
+  snapshot: PaletteSnapshot;
+  activeId: Id;
+  onSelect: (id: Id) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !btnRef.current || !popRef.current) return;
+    const r = btnRef.current.getBoundingClientRect();
+    const w = popRef.current.offsetWidth;
+    const h = popRef.current.offsetHeight;
+    const margin = 4;
+    let left = r.left;
+    let top = r.bottom + 3;
+    if (left + w > window.innerWidth - margin) left = window.innerWidth - w - margin;
+    if (top + h > window.innerHeight - margin) top = r.top - h - 3;
+    setPos({ left: Math.max(margin, left), top: Math.max(margin, top) });
+  }, [open, props.snapshot.palettes.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (popRef.current?.contains(t) || btnRef.current?.contains(t)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); } };
+    document.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [open]);
+
+  const current = props.snapshot.palettes.find((p) => p.id === props.activeId);
   return (
-    <div className="palette-panel-body">
+    <>
+      <button
+        ref={btnRef} type="button" className="palette-select-btn"
+        title={`切换调色板：${current?.name ?? ''}`}
+        onClick={() => { setPos(null); setOpen((v) => !v); }}
+      >
+        <span className="palette-select-name">{current?.name ?? ''}</span>
+        <span className="palette-select-caret"><Icon name="chevron" size={11} /></span>
+      </button>
+      {open && createPortal(
+        <div
+          ref={popRef} className="palette-choice-popover"
+          style={pos ? { left: pos.left, top: pos.top } : { left: 0, top: 0, visibility: 'hidden' }}
+        >
+          {props.snapshot.palettes.map((p) => (
+            <button
+              key={p.id} type="button"
+              className={`palette-choice ${p.id === props.activeId ? 'selected' : ''}`}
+              onClick={() => { setOpen(false); props.onSelect(p.id); }}
+            >
+              <span className="palette-choice-name">{p.name}</span>
+              <span className="palette-choice-preview">
+                {p.preview.map((hex, i) => {
+                  const c = parseHexColor(hex);
+                  return (
+                    <i key={i} className="palette-preview-cell alpha-checker">
+                      {c && <span className="color-btn-fill" style={{ background: rgbaToCss(c) }} />}
+                    </i>
+                  );
+                })}
+                {p.preview.length === 0 && <span className="palette-preview-empty">空</span>}
+              </span>
+            </button>
+          ))}
+        </div>,
+        document.body,
+      )}
+    </>
+  );
+}
+
+export interface PalettePanelProps {
+  foreground: RGBA;
+  palette: PaletteSnapshot;
+  onAction: (action: PaletteActionPayload) => void;
+}
+
+/** 2 维色块库 + 末尾加号 + 默认锁定 / 解锁编辑 + 排序与提取（D-037 / D-038） */
+export function PalettePanel(props: PalettePanelProps) {
+  const active = props.palette.active;
+  const locked = active?.locked ?? true;
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const suppressClickRef = useRef(false);
+  const { swatchDrag } = useSwatchDrag(
+    (fromIndex, toIndex) => props.onAction({ action: 'reorder-color', fromIndex, toIndex }),
+    !locked,
+    () => {
+      suppressClickRef.current = true;
+      window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+    },
+  );
+
+  if (!active) return <div className="palette-panel-body" />;
+  const act = props.onAction;
+  const colors = active.colors;
+
+  return (
+    <div
+      className={`palette-panel-body ${locked ? 'locked' : 'unlocked'}`}
+      style={{ '--palette-swatch-size': `${props.palette.swatchSize}px` } as CSSProperties}
+    >
+      <div className="palette-toolbar">
+        <PaletteChooseDropdown
+          snapshot={props.palette} activeId={active.id}
+          onSelect={(id) => { setEditingIndex(null); act({ action: 'select-palette', id }); }}
+        />
+        <button
+          type="button" className={`icon-btn palette-lock ${locked ? '' : 'unlocked'}`}
+          title={locked ? '色板已锁定：点击解锁以拖动 / 排序 / 编辑' : '色板已解锁：点击锁定'}
+          onClick={() => act({ action: 'toggle-lock', locked: !locked })}
+        >
+          <Icon name={locked ? 'lock' : 'unlock'} size={13} />
+        </button>
+        <button type="button" className="icon-btn" title="新建调色板" onClick={() => act({ action: 'create-palette' })}>
+          <Icon name="plus" size={13} />
+        </button>
+      </div>
+      <div className="palette-toolbar">
+        <Icon name="sort" size={12} />
+        <select
+          className="palette-sort-select" value={active.sortMode} disabled={locked}
+          title={locked ? '解锁后可自动排序' : '自动排序模式'}
+          onChange={(e) => act({ action: 'set-sort-mode', mode: e.target.value as PaletteSortMode })}
+        >
+          {PALETTE_SORT_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+        </select>
+        <input
+          type="range" className="palette-size-slider" min={MIN_SWATCH_SIZE} max={MAX_SWATCH_SIZE} step={1}
+          value={props.palette.swatchSize} title="色块边长（正方形）"
+          onChange={(e) => act({ action: 'set-swatch-size', size: Number(e.target.value) })}
+        />
+        <span className="palette-size-value mono">{props.palette.swatchSize}px</span>
+        <button
+          type="button" className="small-btn palette-extract-btn" title="从当前画布或图片提取色板"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMenu({ x: Math.min(r.left, window.innerWidth - 190), y: Math.min(r.bottom + 2, window.innerHeight - 90) });
+          }}
+        >
+          <Icon name="image" size={12} /> 提取
+        </button>
+      </div>
+      {!locked && (
+        <div className="palette-actions">
+          <button type="button" title="复制当前色板" onClick={() => act({ action: 'duplicate-palette' })}><Icon name="copy" size={11} /> 复制</button>
+          <button type="button" title="重命名当前色板" onClick={() => act({ action: 'rename-palette' })}>重命名</button>
+          <button type="button" title="恢复内置 32 色" onClick={() => act({ action: 'reset-palette' })}>恢复默认</button>
+          <button type="button" title="清空当前色板" onClick={() => act({ action: 'clear-colors' })}>清空</button>
+          <button type="button" title="删除当前色板" disabled={props.palette.palettes.length <= 1} onClick={() => act({ action: 'delete-palette' })}>
+            <Icon name="trash" size={11} />
+          </button>
+        </div>
+      )}
       <div className="palette-grid">
-        {PALETTE.map((color) => {
+        {colors.map((color, index) => {
           const hex = rgbaToHex(color);
+          const selected = sameRgba(props.foreground, color);
+          if (editingIndex === index) {
+            return (
+              <ColorButton
+                key={`${index}-${hex}`} className={`palette-swatch alpha-checker ${selected ? 'selected' : ''}`}
+                value={color} open
+                onChange={(c) => act({ action: 'update-color', index, color: c })}
+                onOpenChange={(o) => { if (!o) setEditingIndex(null); }}
+              >
+                <span className="color-btn-fill" style={{ background: rgbaToCss(color) }} />
+              </ColorButton>
+            );
+          }
           return (
             <button
-              key={hex}
-              type="button"
-              className={`palette-swatch alpha-checker ${sameRgba(props.foreground, color) ? 'selected' : ''}`}
-              onClick={() => props.onSetForeground(color)}
-              onContextMenu={(e) => { e.preventDefault(); props.onSetBackground(color); }}
-              title={`${hex} · 左键前景 / 右键背景`}
+              key={`${index}-${hex}`} type="button" data-palette-index={index} data-swatch-color={hex}
+              className={`palette-swatch alpha-checker ${selected ? 'selected' : ''}`}
+              {...swatchDrag(index, hex)}
+              onClick={() => { if (!suppressClickRef.current) act({ action: 'set-foreground', color }); }}
+              onContextMenu={(e) => { e.preventDefault(); act({ action: 'set-background', color }); }}
+              onDoubleClick={() => { if (!locked) setEditingIndex(index); }}
+              title={locked
+                ? `${hex} · 左键前景 / 右键背景`
+                : `${hex} · 左键前景 / 右键背景 · 双击改色 · 拖动换位`}
             >
               <span className="color-btn-fill" style={{ background: rgbaToCss(color) }} />
+              {!locked && (
+                <span
+                  className="palette-swatch-del" title="删除色块"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => { e.stopPropagation(); act({ action: 'delete-color', index }); }}
+                >×</span>
+              )}
             </button>
           );
         })}
+        <button
+          type="button" className="palette-swatch palette-add"
+          title={`将当前前景色 ${rgbaToHex(props.foreground)} 添加到色板`}
+          onClick={() => act({ action: 'add-color', color: props.foreground })}
+        >
+          <Icon name="plus" size={13} />
+        </button>
       </div>
-      <div className="palette-picker">
-        <ColorButton value={props.foreground} onChange={props.onSetForeground} title="前景色拾色器" onCanvasPick={props.onCanvasPick}>
-          <Icon name="picker" size={13} />
-          <span>拾色器</span>
-          <span className="picker-trigger-swatch alpha-checker">
-            <span className="color-btn-fill" style={{ background: rgbaToCss(props.foreground) }} />
-          </span>
-        </ColorButton>
-      </div>
+      {!locked && <div className="panel-hint">已解锁：拖动换位 · 双击改色 · 右上角 × 删除</div>}
+      {menu && (
+        <ContextMenu
+          x={menu.x} y={menu.y} onClose={() => setMenu(null)}
+          items={[
+            { label: '从当前画布提取…', action: () => act({ action: 'open-extract-dialog', source: 'canvas' }) },
+            { label: '从图片提取…', action: () => act({ action: 'open-extract-dialog', source: 'image' }) },
+          ]}
+        />
+      )}
     </div>
   );
 }

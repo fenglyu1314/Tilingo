@@ -1,8 +1,8 @@
 # 03 拾色器设计
 
-> 依据：当前代码实现（主要文件：`src/ui/ColorPicker.tsx`、`src/ui/Panels.tsx`、`src/ui/ToolRail.tsx`、`src/editor/EditorPanel.tsx`、`src/App.tsx`、`src/ipc/panels.ts`、`src-tauri/src/lib.rs`、`src/styles.css`）；相关决策见 `Docs/DecisionLog.md`（D-012、D-015、D-018、D-025、D-026、D-029、D-030）。
+> 依据：当前代码实现（主要文件：`src/ui/ColorPicker.tsx`、`src/ui/Panels.tsx`、`src/ui/PaletteDialogs.tsx`、`src/ui/ToolRail.tsx`、`src/editor/EditorPanel.tsx`、`src/App.tsx`、`src/model/palette.ts`、`src/ipc/palettes.ts`、`src/ipc/panels.ts`、`src-tauri/src/lib.rs`、`src/styles.css`）；相关决策见 `Docs/DecisionLog.md`（D-012、D-015、D-018、D-025、D-026、D-029、D-030、D-037、D-038、D-039、D-040）。
 > 用途：记录现有拾色器的设计与代码边界，供后续维护对照；本文只描述已实现行为，不提出新方案。
-> 日期：2026-12-27
+> 日期：2026-12-28（D-037 调色板重做、D-038 UI 修订、D-039 内置预设扩充、D-040 色块拖拽动画）
 
 ## 1. 范围与术语
 
@@ -76,13 +76,37 @@
 - HEX 行由 `#` 前缀标签与输入框组成（输入框省略 `#`），显示 `#RRGGBBAA`，输入即解析并更新当前目标色。
 - 目标切换与颜色变化时，以 `rgbToHsv(value, prev.h)` 重算 HSV（灰阶保留上次色相）并刷新 HEX（正在编辑 HEX 时除外）。
 
-### 4.2 `PalettePanel`（调色板）
+### 4.2 `PalettePanel`（调色板，D-037 / D-038 / D-039 / D-040）
 
-`PALETTE` 为 32 个 `#RRGGBBAA` 预设色（4 行 × 8 列），8 列网格；左键设前景、右键设背景，选中态以 `sameRgba(foreground, color)` 判定；下方「拾色器」按钮是带色块预览的 `ColorButton`，可进入画布吸管。
+数据与算法在 `src/model/palette.ts`：`Palette = { id, name, colors: RGBA[], preview: string[], locked, sortMode }`，`PaletteLibrary = { version: 1, swatchSize: number, palettes, activePaletteId }`；主窗口 `src/App.tsx` 持有权威状态，持久化到 `app_config_dir()/palettes.json`（`src/ipc/palettes.ts` → `load_palettes` / `save_palettes`，`src-tauri/src/lib.rs`）。默认激活「默认 32 色」，所有预设默认 `locked: true`。
+
+**内置预设（`BUILTIN_PRESETS`，D-039）**：
+
+| 名称 | 色数 | 色值依据 |
+|---|---|---|
+| 默认 32 色 | 32 | D-037 原色值（PICO-8 16 基础色 + 16 扩展色），`DEFAULT_PALETTE_HEX` |
+| PICO-8 16 | 16 | PICO-8 Wiki `Palette` 基础 16 色（http://pico8wiki.com/index.php?title=Palette） |
+| Endesga 32 | 32 | Lospec `endesga-32`（https://lospec.com/palette-list/endesga-32） |
+| DawnBringer 32 | 32 | Lospec `dawnbringer-32`（https://lospec.com/palette-list/dawnbringer-32） |
+| DawnBringer 16 | 16 | Lospec `dawnbringer-16`（https://lospec.com/palette-list/dawnbringer-16） |
+| Sweetie 16 | 16 | Lospec `sweetie-16`（https://lospec.com/palette-list/sweetie-16） |
+| Game Boy 4 | 4 | 初代 Game Boy DMG 常用四阶绿近似（https://pixelsynth.art/palettes/game-boy） |
+| NES 55 | 55 | Lospec `nintendo-entertainment-system`（https://lospec.com/palette-list/nintendo-entertainment-system） |
+| CGA 4 | 4 | IBM CGA 320×200 高亮青/品红组（https://pixelsynth.art/palettes/cga） |
+
+`palettes.json` 记录 `builtinVersion`；低于 `BUILTIN_PRESET_VERSION` 时按固定预设 ID 补入缺失预设，不覆盖用户色板，已删除的预设也不会在版本未变时复现。
+
+- **2 维正方形色块库**：全局色块边长滑杆 12–40px（默认 24px，`set-swatch-size`，不受锁定限制），网格列数由容器宽度按 `repeat(auto-fill, var(--palette-swatch-size))` 自动排布，每个色块与末尾「+」格均为正方形；「+」点击把当前前景色追加（`appendPaletteColor`，按 RGBA 去重，重复时提示并保留原顺序；上限 256 色）；左键设前景、右键设背景，选中态以 `sameRgba(foreground, color)` 判定。
+- **锁定与解锁**：锁定只禁止拖动换位、自动排序、删除、改色、清空，选色与「+」追加仍可用；解锁后开放全部结构编辑，色块支持指针拖动换位、双击色块弹出 `ColorButton` 就地改色、悬浮右上角「×」删除。
+- **拖拽重排序动画（D-040，参照 `useLayerDrag`）**：`useSwatchDrag` 不使用 HTML5 DnD（规避 Tauri Windows `dragDropEnabled` 限制）。指针移动超过 4px 才启动 drag：按网格列数、色块尺寸与间距计算 2D 槽位坐标，克隆被拖色块为 `.palette-drag-ghost` 浮动跟随指针，原位色块 `visibility: hidden` 保持网格布局，创建 `.palette-drop-slot` 标示落位槽；其余色块经 FLIP 补偿回原位后以 `160ms ease` 过渡让位平移，插入槽位按指针到各槽中心最近距离选取（末尾「+」不参与排序）；松手时副本滑入槽位、提交 `reorder-color` 并切回 `custom`，待 DOM 顺序落地（`data-swatch-color` 校验）后清理让位样式与槽位，同时抑制拖拽结束的误触选色；`pointercancel` 或组件卸载时中止并还原。
+- **排序**：`custom` / `hue` / `luminance` / `saturation` / `hex`（`sortPaletteColors`），全透明色排末尾、灰阶色相排末尾，其余逐级比较饱和度 / 亮度 / alpha；自动排序状态下拖动色块后自动切回 `custom` 并保留当前顺序。
+- **多色板管理与预览小图**：`PaletteChooseDropdown` 为自定义弹出列表（原生 `<select>` 的 `<option>` 无法承载色块），每项显示色板名称与 1×N（最多 16 格）预览小图；`preview` 以 `#RRGGBBAA` 色值序列随色板存入 `palettes.json`（`makePalettePreview`，≤16 色全量保留，超出则均匀采样首尾与中间色），任何色块变动由 `mutateActivePalette` 自动重算；解析 D-037 旧格式时自动补算预览。解锁后显示复制 / 重命名 / 恢复默认 / 清空 / 删除；新建、重命名、删除、恢复默认、清空均经主窗口 `ModalDialog` 确认；浮动面板通过 `PanelSyncPayload.palette` 与 `PanelAction` 的 `palette` 分支同步全部操作（`src/ipc/panels.ts`）。
+- **提取色板**：`ExtractPaletteDialog`（`src/ui/PaletteDialogs.tsx`）支持「从当前画布」与「从图片文件」（`<input type="file">` + `createImageBitmap` / `getImageData`，不新增依赖）。当前画布取合成结果（与导出一致，排除参考图；Tile 单独编辑模式取该 Tile 合成结果）；算法为 `extractPaletteColors`：默认精确 RGBA 出现频次（像素画保真），可选中位切分量化（每箱取频次最高的真实色作代表，适合照片 / 抗锯齿图）；可设最大色数 8–128、是否包含全透明色，目标为新建 / 追加 / 替换色板，替换与追加需解锁。超大图片按取样上限截断（性能实测 `[待验证]`）。
+- 调色板面板不含拾色器按钮（D-038 删除）；前景色拾色器仍位于工具箱色块与颜色面板。
 
 ## 5. 画布吸管
 
-- 工具 `picker`（快捷键 `I`，`EditorTool` 之一）在可绘制时可用；`ColorButton`、调色板、颜色面板的 `onCanvasPick` 都指向 `handleSelectTool('picker')`，浮动面板经 `activate-canvas-picker` 动作回传。
+- 工具 `picker`（快捷键 `I`，`EditorTool` 之一）在可绘制时可用；`ColorButton`、颜色面板及色块就地编辑器的 `onCanvasPick` 都指向 `handleSelectTool('picker')`，浮动面板经 `color` 面板的 `activate-canvas-picker` 动作回传（调色板自身入口已由 D-038 删除）。
 - `pickCanvasColor(wx, wy, hit)`（`src/editor/EditorPanel.tsx`）按画布世界坐标读取**当前激活图层**的真实 RGBA（含 alpha）：普通像素图层用 `readPixel(layer, px, py)`；命中 Tile 时先由 `strokeTargetAt` 定位目标，再换算 Tile 内局部坐标读取 Tile 内部图层。
 - 点击（`handlePointerDown`）在可编辑范围内（画布 W×H；Tile 单独编辑模式下为该 Tile 矩形，D-030）原样取 RGBA，完全透明像素同样取色；取色不进入绘制分支、不产生撤销记录。
 - 左键写入前景色、右键写入背景色（`onPickColor(color, 'foreground' | 'background')`）；画笔、油漆桶、吸管共用 `usesColorButtons()` 判定，三者右键均不弹出 Tile 上下文菜单。
@@ -155,9 +179,11 @@
 - SV 方块复用 `.rgba-sv`（108px 高、缩略点 10×10），色相条复用 `.rgba-bar.rgba-hue`（12px 高、滑块 6px 宽且上下各溢出 3px）；面板被拖高（`.dock-panel.sized`）时 `.color-panel-sv` 以 `flex: 1; min-height: 96px` 吸收剩余高度。
 - 透明度滑条所在 `.color-panel-sliders.rgba-sliders` 内是单行 `.rgba-channel-row` 栅格（12px 标签 / `1fr` 轨道 / 48px 数值输入，列间距 5px），轨道叠 `.alpha-checker` 且高 12px、数值输入高 20px 右对齐、滑块 6×18；HEX 行有上边框。
 
-### 7.4 调色板
+### 7.4 调色板（D-037 / D-038 / D-040）
 
-`.palette-grid` 为 8 列网格（32 个色板 = 4 行 × 8 列），`gap: 2px; padding: 8px`；每个 `.palette-swatch` 高 20px，选中态为 2px `--accent` 描边 + 1px 偏移；下方 `.palette-picker`（`padding: 0 8px 8px`）内是占满宽度的「拾色器」触发按钮，右侧内嵌 18×14 的色块预览。
+自上而下：色板名称下拉 + 锁定 / 新建工具栏 → 排序 + 色块大小滑杆 + 提取工具栏 →（解锁时）复制 / 重命名 / 恢复默认 / 清空 / 删除行 → 2 维正方形色块网格（末尾为「+」格）。不再有底部拾色器按钮。
+
+`.palette-choice-popover`（`position: fixed; z-index: 260`）经 `createPortal` 挂在 `document.body`，每项 `.palette-choice` 左侧为名称、右侧为 1×N 预览小图（`.palette-preview-cell` 为 5×14px 色块，带 `.alpha-checker` 底衬）。`.palette-grid` 由 `.palette-panel-body` 上的 CSS 变量 `--palette-swatch-size`（滑杆 12–40px）驱动 `grid-template-columns: repeat(auto-fill, var(--palette-swatch-size))` 与 `grid-auto-rows`，`gap: 2px; padding: 6px 8px; max-height: 220px`（`.dock-panel.sized` 时 `flex: 1; max-height: none`）；`.palette-swatch` 宽高均等于该变量，1px 实线 `--border-strong` 边框；棋盘格底衬以 `background-clip: padding-box` 限制在内容区并按 `var(--palette-swatch-size) / 4` 自适应格边长（悬停规则同步覆写），避免从半透明边框透出或被裁成虚线状边缘；选中态为 2px `--accent` 描边 + 1px 偏移；拖动时浮动副本 `.palette-drag-ghost` 为 `position: fixed; left: 0; top: 0; z-index: 300; pointer-events: none; will-change: transform`，以 `translate3d` 跟随指针并滑入槽位，落位槽 `.palette-drop-slot` 为 `position: fixed; left: 0; top: 0; z-index: 250; pointer-events: none`，1px `--accent` 虚线框 + `--accent-bg` 底，随 `transform 160ms ease` 移动，其余色块同样以 160ms 过渡让位；`.palette-add` 为同尺寸虚线边框「+」格；解锁时色块右上角显示 `.palette-swatch-del`。提取对话框宽 400px，含取色方式、最大色数、目标、名称、透明像素与实时预览（12 列网格）。
 
 ### 7.5 弹出式 RGBA 拾色器
 
@@ -184,7 +210,7 @@
 
 ### 7.6 浮层层级与画布吸管预览
 
-CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 101 → 面板拖动幽灵 200 → 拾色器弹层 300。弹层挂在 `body`，避免被停靠面板或画布视口的 `overflow: hidden` 裁切。
+CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 101 → 面板拖动幽灵 200 → 色块落位槽 250 → 色板选择弹层 260 → 色块拖动幽灵 / 拾色器弹层 300。弹层挂在 `body`，避免被停靠面板或画布视口的 `overflow: hidden` 裁切。
 
 画布吸管不再有悬停预览，仅切换为吸管光标。全屏吸管启动后由 Rust 原生置顶窗口覆盖整个虚拟桌面，不在上述 CSS 层级内；此时页面加 `.eyedropper-active` 强制十字光标。
 
@@ -196,11 +222,11 @@ CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 10
 
 ## 8. 样式与实现约束
 
-`src/styles.css` 中与拾色器相关的类：`.alpha-checker`（透明棋盘格）、`.color-btn` / `.color-btn-fill` / `.color-btn-cover`、`.picker-trigger-*`、`.color-popover*`（`z-index: 300`）、`.rgba-*`（对比、SV、色相条、滑杆、HEX、模式切换、吸管按钮）、`.eyedropper-active`（强制十字光标）、`.palette-*`（预设色板）与 `.color-panel-*`（颜色面板，含 `.color-panel-sv`）。
+`src/styles.css` 中与拾色器相关的类：`.alpha-checker`（透明棋盘格）、`.color-btn` / `.color-btn-fill` / `.color-btn-cover`、`.picker-trigger-*`、`.color-popover*`（`z-index: 300`）、`.rgba-*`（对比、SV、色相条、滑杆、HEX、模式切换、吸管按钮）、`.eyedropper-active`（强制十字光标）、`.modal-description`、`.palette-*`（调色板工具栏、色板选择弹层与 1×N 预览、色块大小滑杆、正方形色块网格、加号格、拖动幽灵、提取预览）与 `.color-panel-*`（颜色面板，含 `.color-panel-sv`）。
 
 拾色器弹层用 `createPortal` 挂到 `document.body`，避免被停靠面板 / 画布视口的 `overflow: hidden` 裁切。颜色面板、调色板遵循 D-025 / D-026 的面板布局与持久化；主题色由 `src/theme/` 的语义 token 管理（D-029），拾色器只产出 RGBA / HEX，不直接改主题 token。
 
-当前实现不含：CMYK / Lab 等其它颜色模型、色域警告与非 Web 安全色提示、颜色历史或自定义色板持久化、非 Windows 的全屏吸管。以上属代码事实而非方案取舍；是否需要补做 `[待定]`，性能与跨窗口同步开销无实测数据 `[待验证]`。
+当前实现不含：CMYK / Lab 等其它颜色模型、色域警告与非 Web 安全色提示、颜色历史、非 Windows 的全屏吸管。以上属代码事实而非方案取舍；是否需要补做 `[待定]`，提取与跨窗口同步的性能开销无实测数据 `[待验证]`。
 
 ## 9. 代码索引
 
@@ -208,10 +234,13 @@ CSS `z-index` 从低到高：模态 / 右键菜单背景 100 → 右键菜单 10
 |---|---|
 | RGBA 类型 | `src/types.ts` |
 | 颜色工具、HSV 转换、拖动、滑杆、弹出式拾色器、全屏吸管前端入口 | `src/ui/ColorPicker.tsx` |
+| 调色板数据模型、排序、提取、校验与序列化 | `src/model/palette.ts` |
+| 调色板库持久化 IPC | `src/ipc/palettes.ts`、`src-tauri/src/lib.rs`（`load_palettes` / `save_palettes`） |
 | 颜色面板、调色板、图层 / Tile 集面板 | `src/ui/Panels.tsx` |
+| 提取色板对话框 | `src/ui/PaletteDialogs.tsx` |
 | 工具箱色块与交换 | `src/ui/ToolRail.tsx` |
 | 画布吸管工具、吸管光标与左右键取色 | `src/editor/EditorPanel.tsx` |
-| 颜色权威状态、菜单 / 工具 / 面板动作接线 | `src/App.tsx` |
+| 颜色 / 调色板权威状态、菜单 / 工具 / 面板动作接线 | `src/App.tsx` |
 | 面板同步协议与动作类型 | `src/ipc/panels.ts`、`src/panels/PanelWindow.tsx` |
 | 全屏吸管 Rust 命令与 Win32 实现 | `src-tauri/src/lib.rs`（`pick_screen_color`、`screen_picker`） |
 | 样式 | `src/styles.css` |

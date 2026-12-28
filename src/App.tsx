@@ -42,11 +42,13 @@ import {
   type PanelAction,
   type PanelDragPayload,
   type PanelGeometry,
+  type PaletteActionPayload,
   type PanelId,
   type PanelSyncPayload,
   type PanelWindowPlacement,
   type PersistedLayout,
 } from './ipc/panels';
+import { loadPaletteLibrary, savePaletteLibrary } from './ipc/palettes';
 import { DEFAULT_CANVAS_SIZE, DEFAULT_CHECKER_SIZE, DEFAULT_GRID_COLOR, DEFAULT_GRID_SIZE, DEFAULT_UNDO_DEPTH, loadSettings, saveSettings, type AppSettings } from './ipc/settings';
 import { applyCheckerSize, applyGridSize, applyTheme, emitCheckerChanged, emitGridSizeChanged, emitThemeChanged, resolveFromSettings } from './theme/store';
 import type { ThemePreset } from './theme/presets';
@@ -86,6 +88,12 @@ import {
   type PixelWriteMask,
 } from './model/document';
 import { History } from './model/history';
+import {
+  activePalette, appendPaletteColor, createPalette, defaultPaletteLibrary,
+  clampSwatchSize, DEFAULT_PALETTE_HEX, makePalettePreview, MAX_PALETTE_COLORS,
+  paletteSnapshot, parseHexColor,
+  rgbaKey, rgbaToHex, sortPaletteColors, type Palette, type PaletteLibrary,
+} from './model/palette';
 import { deserializeDocument, serializeDocument } from './model/serialize';
 import {
   type AffineMatrix, type BrushShape, type CanvasDocument, type CanvasLayer, type EditorTool, type FloatingPixels, type Id,
@@ -149,6 +157,7 @@ import {
 import { DockPanel } from './ui/DockPanel';
 import { MenuBar, type MenuGroup } from './ui/MenuBar';
 import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
+import { ExtractPaletteDialog, type ExtractTarget } from './ui/PaletteDialogs';
 import { StatusBar } from './ui/StatusBar';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
 import { TOOL_NAMES, ToolRail } from './ui/ToolRail';
@@ -217,6 +226,19 @@ export default function App() {
   floatingRef.current = floating;
   const [foreground, setForeground] = useState<RGBA>([240, 220, 130, 255]);
   const [background, setBackground] = useState<RGBA>([29, 43, 83, 255]);
+  /** 调色板库（D-037）：主窗口为权威，持久化到 palettes.json */
+  const [paletteLib, setPaletteLib] = useState<PaletteLibrary>(defaultPaletteLibrary);
+  const paletteLibRef = useRef(paletteLib);
+  paletteLibRef.current = paletteLib;
+  const paletteLibLoadedRef = useRef(false);
+  const [paletteDialog, setPaletteDialog] = useState<
+    | null
+    | { kind: 'name'; mode: 'create' | 'rename'; title: string; confirmLabel: string; value: string }
+    | { kind: 'confirm'; title: string; description: string; confirmLabel: string; action: () => void }
+    | { kind: 'extract'; source: 'canvas' | 'image' }
+  >(null);
+  const [paletteDialogError, setPaletteDialogError] = useState('');
+  const [paletteDialogName, setPaletteDialogName] = useState('');
   const [themeId, setThemeId] = useState<string>('dark');
   const [themeOverrides, setThemeOverrides] = useState<Partial<ThemeTokens>>({});
   const [customThemes, setCustomThemes] = useState<ThemePreset[]>([]);
@@ -1425,8 +1447,9 @@ export default function App() {
       activeTileId,
       foreground,
       background,
+      palette: paletteSnapshot(paletteLib),
     };
-  }, [activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background]);
+  }, [activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background, paletteLib]);
 
   // ---- PS 式模块化面板（D-025） ----
   const buildPanelSyncRef = useRef(buildPanelSync);
@@ -2000,7 +2023,190 @@ export default function App() {
     for (const panel of floatingPanels) {
       void emitPanelSync(panel, buildPanelSync(panel));
     }
-  }, [doc, activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background, floatingPanels, buildPanelSync, renderTick]);
+  }, [doc, activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background, paletteLib, floatingPanels, buildPanelSync, renderTick]);
+
+  // ---- 调色板库（D-037）----
+  const MAX_PALETTES = 32;
+
+  const mutateActivePalette = (fn: (p: Palette) => Palette) => {
+    setPaletteLib((lib) => {
+      const current = activePalette(lib);
+      if (!current) return lib;
+      const next = fn(current);
+      if (next === current) return lib;
+      const finalized = next.colors === current.colors ? next : { ...next, preview: makePalettePreview(next.colors) };
+      return { ...lib, palettes: lib.palettes.map((p) => (p.id === current.id ? finalized : p)) };
+    });
+  };
+
+  const handlePaletteAction = (a: PaletteActionPayload) => {
+    switch (a.action) {
+      case 'set-foreground': setForeground(a.color); return;
+      case 'set-background': setBackground(a.color); return;
+      case 'select-palette':
+        setPaletteLib((lib) => (lib.palettes.some((p) => p.id === a.id) ? { ...lib, activePaletteId: a.id } : lib));
+        return;
+      case 'create-palette':
+        if (paletteLibRef.current.palettes.length >= MAX_PALETTES) { showNotice(`调色板数量已达上限（${MAX_PALETTES}）`); return; }
+        setPaletteDialogError('');
+        setPaletteDialogName(`调色板 ${paletteLibRef.current.palettes.length + 1}`);
+        setPaletteDialog({ kind: 'name', mode: 'create', title: '新建调色板', confirmLabel: '创建', value: '' });
+        return;
+      case 'duplicate-palette': {
+        const lib = paletteLibRef.current;
+        const current = activePalette(lib);
+        if (!current) return;
+        if (lib.palettes.length >= MAX_PALETTES) { showNotice(`调色板数量已达上限（${MAX_PALETTES}）`); return; }
+        const copy = createPalette(`${current.name} 副本`, current.colors, {
+          locked: true, sortMode: current.sortMode,
+        });
+        setPaletteLib({ ...lib, palettes: [...lib.palettes, copy], activePaletteId: copy.id });
+        showNotice(`已复制为「${copy.name}」`);
+        return;
+      }
+      case 'rename-palette': {
+        const current = activePalette(paletteLibRef.current);
+        if (!current) return;
+        setPaletteDialogError('');
+        setPaletteDialogName(current.name);
+        setPaletteDialog({ kind: 'name', mode: 'rename', title: '重命名调色板', confirmLabel: '重命名', value: '' });
+        return;
+      }
+      case 'delete-palette': {
+        const lib = paletteLibRef.current;
+        const current = activePalette(lib);
+        if (!current || lib.palettes.length <= 1) return;
+        setPaletteDialog({
+          kind: 'confirm', title: `删除调色板「${current.name}」？`,
+          description: '该色板的色块将被移除，此操作不可撤销。', confirmLabel: '删除',
+          action: () => setPaletteLib((l) => {
+            const idx = l.palettes.findIndex((p) => p.id === current.id);
+            const rest = l.palettes.filter((p) => p.id !== current.id);
+            const activePaletteId = l.activePaletteId === current.id ? rest[Math.max(0, idx - 1)].id : l.activePaletteId;
+            return { ...l, palettes: rest, activePaletteId };
+          }),
+        });
+        return;
+      }
+      case 'reset-palette': {
+        const current = activePalette(paletteLibRef.current);
+        if (!current || current.locked) { showNotice('请先解锁色板'); return; }
+        setPaletteDialog({
+          kind: 'confirm', title: '恢复内置 32 色？',
+          description: '当前色板的色块将被内置 32 色预设替换，并重新锁定。', confirmLabel: '恢复',
+          action: () => mutateActivePalette((p) => ({
+            ...p, colors: DEFAULT_PALETTE_HEX.map((h) => parseHexColor(h)!),
+            sortMode: 'custom', locked: true,
+          })),
+        });
+        return;
+      }
+      case 'toggle-lock':
+        mutateActivePalette((p) => ({ ...p, locked: a.locked }));
+        return;
+      case 'set-swatch-size':
+        setPaletteLib((lib) => {
+          const size = clampSwatchSize(a.size);
+          return size === lib.swatchSize ? lib : { ...lib, swatchSize: size };
+        });
+        return;
+      case 'set-sort-mode':
+        mutateActivePalette((p) => (p.locked ? p : { ...p, sortMode: a.mode, colors: sortPaletteColors(p.colors, a.mode) }));
+        return;
+      case 'add-color': {
+        const current = activePalette(paletteLibRef.current);
+        if (!current) return;
+        const { palette: next, duplicateIndex } = appendPaletteColor(current, a.color);
+        if (duplicateIndex === -2) { showNotice(`色板色块已达上限（${MAX_PALETTE_COLORS} 色）`); return; }
+        if (duplicateIndex >= 0) { showNotice('该颜色已在色板中'); return; }
+        mutateActivePalette(() => next);
+        setStatus(`已添加色块 ${rgbaToHex(a.color)}`);
+        return;
+      }
+      case 'update-color':
+        mutateActivePalette((p) => {
+          if (p.locked || a.index < 0 || a.index >= p.colors.length) return p;
+          const colors = p.colors.slice();
+          colors[a.index] = a.color;
+          return { ...p, colors, sortMode: 'custom' };
+        });
+        return;
+      case 'delete-color':
+        mutateActivePalette((p) => (p.locked || a.index < 0 || a.index >= p.colors.length
+          ? p : { ...p, colors: p.colors.filter((_, i) => i !== a.index), sortMode: 'custom' }));
+        return;
+      case 'reorder-color': {
+        const current = activePalette(paletteLibRef.current);
+        if (!current || current.locked) { showNotice('请先解锁色板'); return; }
+        const { fromIndex, toIndex } = a;
+        if (fromIndex < 0 || fromIndex >= current.colors.length || toIndex < 0 || toIndex >= current.colors.length || fromIndex === toIndex) return;
+        mutateActivePalette((p) => {
+          const colors = p.colors.slice();
+          const [moved] = colors.splice(fromIndex, 1);
+          colors.splice(toIndex, 0, moved);
+          return { ...p, colors, sortMode: 'custom' };
+        });
+        return;
+      }
+      case 'clear-colors': {
+        const current = activePalette(paletteLibRef.current);
+        if (!current || current.locked || current.colors.length === 0) return;
+        setPaletteDialog({
+          kind: 'confirm', title: '清空当前色板？',
+          description: '将移除当前色板的全部色块。', confirmLabel: '清空',
+          action: () => mutateActivePalette((p) => ({ ...p, colors: [], sortMode: 'custom' })),
+        });
+        return;
+      }
+      case 'open-extract-dialog':
+        setPaletteDialog({ kind: 'extract', source: a.source });
+        return;
+    }
+  };
+
+  const handleExtractConfirm = (colors: RGBA[], target: ExtractTarget, name: string) => {
+    const dlg = paletteDialog;
+    if (!dlg || dlg.kind !== 'extract' || colors.length === 0) return;
+    const lib = paletteLibRef.current;
+    const current = activePalette(lib);
+    if (target === 'new') {
+      if (lib.palettes.length >= MAX_PALETTES) { showNotice(`调色板数量已达上限（${MAX_PALETTES}）`); return; }
+      const created = createPalette(name, colors, { locked: true, sortMode: 'custom' });
+      setPaletteLib({ ...lib, palettes: [...lib.palettes, created], activePaletteId: created.id });
+      setStatus(`已新建色板「${created.name}」，提取 ${colors.length} 色`);
+    } else {
+      if (!current || current.locked) { showNotice('请先解锁色板'); return; }
+      let nextColors: RGBA[];
+      if (target === 'replace') {
+        nextColors = colors.slice(0, MAX_PALETTE_COLORS);
+      } else {
+        nextColors = current.colors.slice();
+        const existing = new Set(nextColors.map(rgbaKey));
+        for (const c of colors) {
+          if (nextColors.length >= MAX_PALETTE_COLORS) break;
+          const k = rgbaKey(c);
+          if (!existing.has(k)) { existing.add(k); nextColors.push(c); }
+        }
+      }
+      mutateActivePalette((p) => ({ ...p, colors: nextColors, sortMode: 'custom' }));
+      setStatus(target === 'replace' ? `已替换当前色板，共 ${nextColors.length} 色` : `已追加 ${nextColors.length - current.colors.length} 色`);
+    }
+    setPaletteDialog(null);
+  };
+
+  // 启动时加载 palettes.json；后续变化自动持久化
+  useEffect(() => {
+    let cancelled = false;
+    void loadPaletteLibrary().catch(() => null).then((lib) => {
+      if (!cancelled && lib) setPaletteLib(lib);
+    }).finally(() => { if (!cancelled) paletteLibLoadedRef.current = true; });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!paletteLibLoadedRef.current) return;
+    void savePaletteLibrary(paletteLib).catch((err) => setStatus(`保存调色板失败：${String(err)}`));
+  }, [paletteLib]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -2028,9 +2234,7 @@ export default function App() {
           case 'isolate-tile': handleEnterTileIsolation(a.id); break;
         }
       } else if (a.panel === 'palette') {
-        if (a.action === 'set-foreground') setForeground(a.color);
-        else if (a.action === 'set-background') setBackground(a.color);
-        else if (a.action === 'activate-canvas-picker') handleSelectTool('picker');
+        handlePaletteAction(a);
       } else if (a.panel === 'color') {
         if (a.action === 'set-foreground') setForeground(a.color);
         else if (a.action === 'set-background') setBackground(a.color);
@@ -2399,7 +2603,7 @@ export default function App() {
             );
             if (panel === 'palette') return (
             <DockPanel key={panel} {...common} title="调色板">
-              <PalettePanel foreground={foreground} onSetForeground={setForeground} onSetBackground={setBackground} onCanvasPick={() => handleSelectTool('picker')} />
+              <PalettePanel foreground={foreground} palette={paletteSnapshot(paletteLib)} onAction={handlePaletteAction} />
             </DockPanel>
             );
             return null;
@@ -2489,6 +2693,46 @@ export default function App() {
           fields={[
             { label: '分辨率倍率', value: newReferenceScale, onChange: setNewReferenceScale, unit: `2–${MAX_RESOLUTION_SCALE} 倍画布分辨率` },
           ]}
+        />
+      )}
+      {paletteDialog?.kind === 'extract' && (
+        <ExtractPaletteDialog
+          source={paletteDialog.source}
+          canvasPixels={isolatedTile ? compositeCanvas(isolatedTile) : doc ? compositeCanvasDocument(doc) : null}
+          unlocked={activePalette(paletteLib)?.locked === false}
+          onConfirm={handleExtractConfirm}
+          onCancel={() => setPaletteDialog(null)}
+        />
+      )}
+      {paletteDialog?.kind === 'name' && (
+        <ModalDialog
+          title={paletteDialog.title}
+          confirmLabel={paletteDialog.confirmLabel}
+          error={paletteDialogError}
+          fields={[{ label: '名称', value: paletteDialogName, onChange: setPaletteDialogName }]}
+          onCancel={() => setPaletteDialog(null)}
+          onConfirm={() => {
+            const name = paletteDialogName.trim();
+            if (!name) { setPaletteDialogError('请输入名称'); return; }
+            if (paletteDialog.mode === 'create') {
+              const created = createPalette(name, [], { locked: true });
+              setPaletteLib((lib) => ({ ...lib, palettes: [...lib.palettes, created], activePaletteId: created.id }));
+            } else {
+              mutateActivePalette((p) => ({ ...p, name }));
+            }
+            setPaletteDialog(null);
+            setPaletteDialogError('');
+          }}
+        />
+      )}
+      {paletteDialog?.kind === 'confirm' && (
+        <ModalDialog
+          title={paletteDialog.title}
+          description={paletteDialog.description}
+          confirmLabel={paletteDialog.confirmLabel}
+          fields={[]}
+          onCancel={() => setPaletteDialog(null)}
+          onConfirm={() => { paletteDialog.action(); setPaletteDialog(null); }}
         />
       )}
       <input

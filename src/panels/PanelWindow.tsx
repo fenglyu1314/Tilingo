@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '../ipc/commands';
+import { DEFAULT_SWATCH_SIZE } from '../model/palette';
 import { base64ToBytes } from '../ipc/events';
 import {
   closePanelWindow,
@@ -8,11 +9,11 @@ import {
   PANEL_TITLES,
   panelDragBegin,
   panelDragMove,
+  type PaletteActionPayload,
   type PanelAction,
   type PanelId,
   type PanelSyncPayload,
 } from '../ipc/panels';
-import type { RGBA } from '../types';
 import { Icon } from '../ui/icons';
 import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag } from '../ui/Panels';
 
@@ -50,8 +51,7 @@ export function PanelWindow() {
     (id, toIndex) => send({ panel: 'layers', action: 'reorder-layer', id, toIndex }),
     (id) => send({ panel: 'layers', action: 'select-layer', id }),
   );
-  const setFg = (color: RGBA) => send({ panel: 'palette', action: 'set-foreground', color });
-  const setBg = (color: RGBA) => send({ panel: 'palette', action: 'set-background', color });
+  const sendPalette = (action: PaletteActionPayload) => send({ panel: 'palette', ...action });
 
   // 自绘标题栏拖动（D-025）：Rust 按光标移动窗口并通知主窗口判定吸附；松手即提交
   const dragRef = useRef<{ offset: Promise<[number, number]>; inFlight: boolean; pending: boolean } | null>(null);
@@ -182,8 +182,8 @@ export function PanelWindow() {
         {panel === 'palette' && (
           <PalettePanel
             foreground={state?.foreground ?? [240, 220, 130, 255]}
-            onSetForeground={setFg} onSetBackground={setBg}
-            onCanvasPick={() => send({ panel: 'palette', action: 'activate-canvas-picker' })}
+            palette={state?.palette ?? { swatchSize: DEFAULT_SWATCH_SIZE, palettes: [], active: null }}
+            onAction={sendPalette}
           />
         )}
         {panel === 'color' && (

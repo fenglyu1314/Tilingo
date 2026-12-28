@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo } from '@tauri-apps/api/event';
+import type { PaletteSnapshot, PaletteSortMode } from '../model/palette';
 import type { Id, LayerRole, RGBA } from '../types';
 import { isTauri } from './commands';
 
@@ -48,6 +49,8 @@ export interface PanelSyncPayload {
   activeTileId: Id | null;
   foreground: RGBA;
   background: RGBA;
+  /** 调色板库快照（D-037） */
+  palette: PaletteSnapshot;
 }
 
 export const PANEL_IDS: PanelId[] = ['color', 'tiles', 'palette', 'layers'];
@@ -75,9 +78,23 @@ export type PanelAction =
   | { panel: 'tiles'; action: 'delete-tile' }
   | { panel: 'tiles'; action: 'isolate-tile'; id: Id }
   | { panel: 'palette'; action: 'set-foreground' | 'set-background'; color: RGBA }
-  | { panel: 'palette'; action: 'activate-canvas-picker' }
+  | { panel: 'palette'; action: 'select-palette'; id: Id }
+  | { panel: 'palette'; action: 'create-palette' | 'duplicate-palette' | 'rename-palette' | 'delete-palette' | 'reset-palette' }
+  | { panel: 'palette'; action: 'toggle-lock'; locked: boolean }
+  | { panel: 'palette'; action: 'set-swatch-size'; size: number }
+  | { panel: 'palette'; action: 'set-sort-mode'; mode: PaletteSortMode }
+  | { panel: 'palette'; action: 'add-color'; color: RGBA }
+  | { panel: 'palette'; action: 'update-color'; index: number; color: RGBA }
+  | { panel: 'palette'; action: 'delete-color'; index: number }
+  | { panel: 'palette'; action: 'reorder-color'; fromIndex: number; toIndex: number }
+  | { panel: 'palette'; action: 'clear-colors' }
+  | { panel: 'palette'; action: 'open-extract-dialog'; source: 'canvas' | 'image' }
   | { panel: 'color'; action: 'set-foreground' | 'set-background'; color: RGBA }
   | { panel: 'color'; action: 'swap-colors' | 'activate-canvas-picker' };
+
+/** 调色板面板内部动作（不含 panel 字段，由调用方补齐）；分布式 Omit 保留联合各分支字段 */
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type PaletteActionPayload = DistributiveOmit<Extract<PanelAction, { panel: 'palette' }>, 'panel'>;
 
 export function panelWindowLabel(panel: PanelId): string {
   return `panel-${panel}`;

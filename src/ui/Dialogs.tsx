@@ -19,11 +19,13 @@ export function ModalDialog(props: {
   onConfirm: () => void;
   onCancel: () => void;
   error?: string;
+  description?: string;
 }) {
   return (
     <div className="modal-backdrop">
       <div className="modal-box" onClick={(e) => e.stopPropagation()}>
         <div className="modal-title">{props.title}</div>
+        {props.description && <div className="modal-description">{props.description}</div>}
         <div className="modal-fields">
           {props.fields.map((f) => f.kind === 'color' && f.color && f.onColorChange ? (
             <div key={f.label} className="modal-field modal-color-field">
