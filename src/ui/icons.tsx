@@ -1,6 +1,6 @@
 export type IconName =
   | 'cursor' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'line' | 'eraser' | 'picker' | 'transform'
-  | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'up' | 'down' | 'swap' | 'chevron'
+  | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'up' | 'down' | 'swap' | 'chevron' | 'reset'
   | 'selectionNew' | 'selectionAdd' | 'selectionSubtract' | 'selectionIntersect';
 
 /** fill = 只填充；stroke = 只描边；both = 填充并描边。未指定 mode 的路径默认只描边。 */
@@ -66,6 +66,10 @@ const ICONS: Record<IconName, readonly IconPath[]> = {
     ['M2.3 5.3H13.5M10.8 2.3L13 4.3Q14 5.3 13 6.3L10.8 8.3M13.7 10.7H2.5M5.2 7.7L3 9.7Q2 10.7 3 11.7L5.2 13.7'],
   ],
   chevron: [['M5.4 2.8L9.9 6.6Q11.5 8 9.9 9.4L5.4 13.2']],
+  reset: [
+    ['M3 8A5 5 0 1 0 8 3A5.5 5.5 0 0 0 4.2 4.5L3 5.7'],
+    ['M3 2.8V5.7H5.9'],
+  ],
   selectionNew: [
     ['M4 3H12Q13 3 13 4V12Q13 13 12 13H4Q3 13 3 12V4Q3 3 4 3Z', 'both'],
   ],

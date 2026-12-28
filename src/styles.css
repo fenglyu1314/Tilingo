@@ -122,6 +122,9 @@ select:disabled { opacity: 0.6; }
 .rail-tool { width: 32px; height: 32px; padding: 0; position: relative; display: flex; align-items: center; justify-content: center; background: transparent; border-color: transparent; }
 .rail-tool:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
 .rail-tool.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+/* 临时切换中保留原工具的半透明橙色提示，不与生效工具争夺视觉主次 */
+.rail-tool.temporary-base { border-color: transparent; color: var(--accent); opacity: 0.45; }
+.rail-tool.temporary-base:hover:not(:disabled) { opacity: 0.75; }
 .rail-tooltip {
   display: none; position: absolute; left: calc(100% + 8px); top: 0; z-index: 30;
   width: max-content; max-width: 280px; padding: 6px 9px;
@@ -562,6 +565,9 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .settings-field input[type='number'] { width: 90px; }
 .settings-field select { width: 110px; }
 .settings-hint { color: var(--text-muted); font-size: 11px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); }
+/* 设置项相对默认值被修改时显示的单项重置图标 */
+.settings-reset-btn { color: var(--accent); padding: 0; }
+.settings-reset-btn:hover:not(:disabled) { color: var(--accent-hover); }
 
 /* 首选项「主题」页（D-029） */
 .settings-theme-presets { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -586,7 +592,7 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 }
 /* 首选项「快捷键」页（D-033） */
 .settings-shortcut-intro { font-size: 11px; line-height: 1.5; }
-.settings-shortcut-row button { height: 22px; padding: 0 8px; font-size: 11px; }
+.settings-shortcut-row button:not(.settings-reset-btn) { height: 22px; padding: 0 8px; font-size: 11px; }
 .settings-shortcut-row .settings-shortcut-key { min-width: 120px; text-align: center; }
 .settings-shortcut-key.unset { color: var(--text-muted); font-style: italic; }
 .settings-shortcut-key.recording { border-color: var(--accent); color: var(--accent); }

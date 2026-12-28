@@ -5,6 +5,11 @@ export interface StatusInfo {
   pixelY: number | null;
   zoom: number;
   status: string;
+  toolName: string;
+  /** 临时切换时的原工具名 */
+  baseToolName?: string;
+  /** 触发临时切换的按键名 */
+  tempKey?: string | null;
   tileName: string;
   layerName: string;
   tileCount: number;
@@ -15,9 +20,13 @@ export interface StatusInfo {
 export function StatusBar({ info }: { info: StatusInfo }) {
   const coord = info.worldX !== null && info.worldY !== null ? `${info.worldX}, ${info.worldY}` : '—, —';
   const pixel = info.pixelX !== null && info.pixelY !== null ? `${String(info.pixelX).padStart(2, '0')}, ${String(info.pixelY).padStart(2, '0')}` : '--, --';
+  const toolText = info.baseToolName
+    ? `${info.baseToolName} → ${info.toolName}${info.tempKey ? `（${info.tempKey} 临时）` : '（临时）'}`
+    : info.toolName;
   return (
     <footer className="status-bar">
       <span className="status-cell status-message">{info.status}</span>
+      <span className="status-cell">工具 {toolText}</span>
       <span className="status-cell mono">X {coord}</span>
       <span className="status-cell mono">PX {pixel}</span>
       <span className="status-cell mono">{Math.round(info.zoom * 100)}%</span>

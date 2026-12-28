@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
-import { getShortcuts, holdBindingFromEvent, isModifierHeld, isModifierName, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
+import { getShortcuts, isModifierHeld, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 import { Ruler } from '../ui/Ruler';
+import { TOOL_NAMES } from '../ui/ToolRail';
 import { useTheme } from '../theme/store';
 import { brushOutlineEdges, fitView, rectOutlinePath, screenToWorld, selectionOutlinePath, zoomAt } from './view';
 
@@ -27,7 +28,12 @@ function sameStrokeTarget(a: StrokeTarget, b: StrokeTarget): boolean {
 
 export interface EditorPanelProps {
   doc: CanvasDocument;
-  tool: EditorTool;
+  /** 当前生效工具（含临时切换与自由变换，由主窗口统一计算） */
+  effectiveTool: EditorTool;
+  /** 触发临时切换的按键名；非临时态为 null */
+  tempKey: string | null;
+  /** 按住临时抓手键（自由变换中也保留平移光标反馈） */
+  spaceHeld: boolean;
   foreground: RGBA;
   activeLayerId: Id | null;
   activeTileId: Id | null;
@@ -38,9 +44,6 @@ export interface EditorPanelProps {
   brushShape: BrushShape;
   /** 选区工具的当前模式；Shift / Alt 在落笔时临时覆盖为加选 / 减选 */
   selectionMode: SelectionMode;
-  tempSelect: boolean;
-  /** 上色工具下按住 hold.tempPicker（默认 Alt）：临时切换为画布吸管，见 supportsTempPicker */
-  tempPicker: boolean;
   /** Tile 单独编辑模式（D-030）：只编辑该 Tile，父画布淡化为背景 */
   isolatedTileId: Id | null;
   onEnterTileIsolation: (tileId: Id) => void;
@@ -113,11 +116,6 @@ type TransformPart =
   | { kind: 'rotate' };
 
 type Point = { x: number; y: number };
-
-function isInput(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null;
-  return !!el && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
-}
 
 function activeTileOf(doc: CanvasDocument, id: Id | null | undefined): TileInstance | undefined {
   if (!id) return undefined;
@@ -358,13 +356,10 @@ function rotateMatrix(start: AffineMatrix, centerX: number, centerY: number, del
 }
 
 export function EditorPanel(props: EditorPanelProps) {
-  const { doc, tool, foreground, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, tempSelect, tempPicker, canPaint, transform } = props;
+  const { doc, effectiveTool, tempKey, spaceHeld, foreground, activeLayerId, activeTileId, activeTileLayerId, renderTick, showGrid, brushSize, brushShape, canPaint, transform } = props;
   const theme = useTheme();
   const sc = useShortcuts();
   const key = (id: ShortcutId) => sc[id] ?? '未设置';
-  const effectiveTool: EditorTool = tempSelect || tool === 'select' ? 'select'
-    : tempPicker && supportsTempPicker(tool) ? 'picker'
-      : tool;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -373,7 +368,6 @@ export function EditorPanel(props: EditorPanelProps) {
 
   const [view, setView] = useState<ViewTransform>({ scale: 2, offsetX: 80, offsetY: 80 });
   const [size, setSize] = useState({ width: 800, height: 600 });
-  const [spaceHeld, setSpaceHeld] = useState(false);
   const [hover, setHover] = useState<{ wx: number; wy: number; tile: TileInstance | null } | null>(null);
   const [marqueeDraft, setMarqueeDraft] = useState<SelectionRect | null>(null);
   /** 自由变换预览的剪切底图缓存（见 transformPreview）：按会话选区与目标层缓冲判定是否失效 */
@@ -496,22 +490,13 @@ export function EditorPanel(props: EditorPanelProps) {
   }, []);
 
   useEffect(() => {
-    // 临时抓手按住键（D-033，默认空格）
-    const down = (e: KeyboardEvent) => {
-      const pan = getShortcuts()['hold.pan'];
-      if (pan && holdBindingFromEvent(e) === pan && !isInput(e.target)) { e.preventDefault(); setSpaceHeld(true); }
-      setLineModHeld(isModifierHeld(getShortcuts()['mod.brushLine'], e));
-    };
-    const up = (e: KeyboardEvent) => {
-      const pan = getShortcuts()['hold.pan'];
-      if (pan && (holdBindingFromEvent(e) === pan || (isModifierName(pan) && !isModifierHeld(pan, e)))) setSpaceHeld(false);
-      setLineModHeld(isModifierHeld(getShortcuts()['mod.brushLine'], e));
-    };
+    // 画笔拉直线修饰键；临时抓手按住键已上提到主窗口统一计算（D-033）
+    const update = (e: KeyboardEvent) => setLineModHeld(isModifierHeld(getShortcuts()['mod.brushLine'], e));
     const blur = () => setLineModHeld(false);
-    window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
+    window.addEventListener('keydown', update);
+    window.addEventListener('keyup', update);
     window.addEventListener('blur', blur);
-    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', blur); };
+    return () => { window.removeEventListener('keydown', update); window.removeEventListener('keyup', update); window.removeEventListener('blur', blur); };
   }, []);
 
   useEffect(() => {
@@ -906,7 +891,7 @@ export function EditorPanel(props: EditorPanelProps) {
     const hit = tileAt(wx, wy);
     const p = propsRef.current;
 
-    if (e.button === 1 || tool === 'hand' || spaceHeld) {
+    if (e.button === 1 || spaceHeld || effectiveTool === 'hand') {
       dragRef.current = { kind: 'pan', startX: sx, startY: sy, originX: view.offsetX, originY: view.offsetY };
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       return;
@@ -1166,7 +1151,7 @@ export function EditorPanel(props: EditorPanelProps) {
   };
   const cursor = transform
     ? (spaceHeld ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab') : transformCursorNow())
-    : spaceHeld || tool === 'hand'
+    : effectiveTool === 'hand'
       ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab')
       : effectiveTool === 'select'
         ? (dragRef.current?.kind === 'move' || dragRef.current?.kind === 'move-layer' || dragRef.current?.kind === 'float' ? 'move' : 'default')
@@ -1207,8 +1192,7 @@ export function EditorPanel(props: EditorPanelProps) {
         )}
         <div className="viewport-hint">
           {transform ? `自由变换${transform.selection ? '（选区内容 · 选区随变换）' : ''}：角锚点缩放 · 边锚点单向缩放 · 边锚点外斜切 · 其余框外旋转 · 框内移动 · ${key('mod.transformConstrain')} 切换等比/15° · ${key('mod.transformCenter')} 以中心 · ${key('transform.commit')} 提交 · ${key('transform.cancel')} 取消 · `
-            : tempSelect ? `${key('hold.tempSelect')} 临时选择/移动 · `
-              : effectiveTool === 'picker' && supportsTempPicker(tool) ? `${key('hold.tempPicker')} 临时吸管 · ` : ''}
+            : tempKey ? `${tempKey} 临时${TOOL_NAMES[effectiveTool]} · ` : ''}
           {props.floating ? `${props.floating.cut ? '移动选区像素' : '悬浮像素'}：拖动调整 · 取消选择或创建新选区时写入 · ${key('edit.deletePixels')} 删除 · ` : ''}
           {props.selection ? `仅选区内像素可编辑 · ${key('edit.deselect')} / ${key('edit.escape')} 取消选择 · ` : ''}
           {isoTile ? `Tile 单独编辑 · 双击 Tile 外或 ${key('edit.escape')} 返回父画布 · ` : ''}

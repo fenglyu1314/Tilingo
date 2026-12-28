@@ -148,7 +148,42 @@ import { MenuBar, type MenuGroup } from './ui/MenuBar';
 import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
 import { StatusBar } from './ui/StatusBar';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
-import { ToolRail } from './ui/ToolRail';
+import { TOOL_NAMES, ToolRail } from './ui/ToolRail';
+
+/** 工具状态单一来源（方案 A）：画布、工具箱、工具选项栏、状态栏共用同一份判定 */
+interface ToolState {
+  /** 当前生效工具（含临时切换与自由变换） */
+  effectiveTool: EditorTool;
+  /** 临时切换前的持久工具 */
+  baseTool: EditorTool;
+  temporary: boolean;
+  /** 触发临时切换的按键名；非临时态为 null */
+  tempKey: string | null;
+}
+
+/** 优先级：自由变换 > 临时抓手 > 临时选择 > 临时吸管 > 持久工具 */
+function resolveToolState(args: {
+  tool: EditorTool;
+  transform: TransformSession | null;
+  spaceHeld: boolean;
+  tempSelect: boolean;
+  tempPicker: boolean;
+  canPaint: boolean;
+  shortcuts: ShortcutMap;
+}): ToolState {
+  const baseTool = args.tool;
+  const make = (effectiveTool: EditorTool, tempKey: string | null): ToolState => ({
+    effectiveTool,
+    baseTool,
+    temporary: effectiveTool !== baseTool,
+    tempKey: effectiveTool !== baseTool ? tempKey : null,
+  });
+  if (args.transform) return make('transform', null);
+  if (args.spaceHeld) return make('hand', args.shortcuts['hold.pan'] ?? null);
+  if (args.tempSelect) return make('select', args.shortcuts['hold.tempSelect'] ?? null);
+  if (args.tempPicker && args.canPaint && supportsTempPicker(baseTool)) return make('picker', args.shortcuts['hold.tempPicker'] ?? null);
+  return make(baseTool, null);
+}
 
 export default function App() {
   const [documents, setDocuments] = useState<CanvasDocument[]>([]);
@@ -163,6 +198,7 @@ export default function App() {
   const [bucketContiguous, setBucketContiguous] = useState(true);
   const [tempSelect, setTempSelect] = useState(false);
   const [tempPicker, setTempPicker] = useState(false);
+  const [spaceHeld, setSpaceHeld] = useState(false);
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(DEFAULT_SHORTCUTS);
   const shortcutsRef = useRef(shortcuts);
   shortcutsRef.current = shortcuts;
@@ -295,6 +331,7 @@ export default function App() {
   transformRef.current = transform;
   const canPaintRef = useRef(canPaint);
   canPaintRef.current = canPaint;
+  const toolState = resolveToolState({ tool, transform, spaceHeld, tempSelect, tempPicker, canPaint, shortcuts });
 
   /** 弹出提示：短时显示并写到状态栏；连续尝试时 1.2s 内只弹一次，避免刷屏 */
   const showNotice = (text: string) => {
@@ -379,6 +416,7 @@ export default function App() {
     setIsolatedTileId(null);
     setTempSelect(false);
     setTempPicker(false);
+    setSpaceHeld(false);
     setContextMenu(null);
   }
 
@@ -678,6 +716,8 @@ export default function App() {
       selection = { mask: sel, bounds: { x: bx, y: by, width: bw, height: bh }, originX, originY };
     }
     toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
+    setTempSelect(false);
+    setTempPicker(false);
     setTransform({
       source, matrix,
       targetLayerId: iso ? '' : layer.id,
@@ -1833,8 +1873,11 @@ export default function App() {
       if (e.key === 'Alt') e.preventDefault();
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-      if (!docRef.current) return;
       const sc = shortcutsRef.current;
+      // 临时抓手按住键（D-033，默认空格）：变换中或无画布时也保持平移响应
+      const pan = sc['hold.pan'];
+      if (pan && holdBindingFromEvent(e) === pan) { e.preventDefault(); setSpaceHeld(true); }
+      if (!docRef.current) return;
       const cmd = commandBindingFromEvent(e);
       const is = (id: ShortcutId) => !!cmd && cmd === sc[id];
       if (transformRef.current) {
@@ -1850,7 +1893,7 @@ export default function App() {
         else if (toolHit) { e.preventDefault(); handleSelectTool(toolHit[1]); }
         return;
       }
-      // 按住型临时键（D-033）：临时选择 / 上色工具下临时吸管；临时抓手由画布视口处理
+      // 按住型临时键（D-033）：临时选择 / 上色工具下临时吸管
       const hold = holdBindingFromEvent(e);
       if (hold) {
         if (hold === sc['hold.tempSelect']) { e.preventDefault(); setTempSelect(true); }
@@ -1891,28 +1934,36 @@ export default function App() {
       else handled = false;
       if (handled) {
         e.preventDefault();
-        if (!keepTempSelect) setTempSelect(false);
+        if (!keepTempSelect) { setTempSelect(false); setTempPicker(false); }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Alt') e.preventDefault();
       const sc = shortcutsRef.current;
+      const pan = sc['hold.pan'];
+      if (pan && (holdBindingFromEvent(e) === pan || (isModifierName(pan) && !isModifierHeld(pan, e)))) setSpaceHeld(false);
       if (holdReleased(sc['hold.tempSelect'], e)) setTempSelect(false);
       if (holdReleased(sc['hold.tempPicker'], e)) setTempPicker(false);
     };
-    const onBlur = () => { setTempSelect(false); setTempPicker(false); };
+    const clearHolds = () => { setSpaceHeld(false); setTempSelect(false); setTempPicker(false); };
+    const onVisibility = () => { if (document.hidden) clearHolds(); };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
+    window.addEventListener('blur', clearHolds);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('blur', clearHolds);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   });
 
   useEffect(() => {
-    if (!canPaint && (tool === 'brush' || tool === 'line' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) setTool('select');
+    if (!canPaint && (tool === 'brush' || tool === 'line' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) {
+      setTool('select');
+      setTempPicker(false);
+    }
   }, [canPaint, tool]);
 
   // 悬浮像素随选区状态保持：切换工具 / 图层 / Tile 单独编辑不落下，只在取消选择、新建选区或文档级操作时写入
@@ -2162,7 +2213,7 @@ export default function App() {
     <div className="app">
       <MenuBar groups={menuGroups} />
       <ToolOptionsBar
-        tool={transform ? 'transform' : tool}
+        tool={toolState.effectiveTool}
         disabled={!doc}
         canPaint={canPaint}
         brushSize={brushSize}
@@ -2186,7 +2237,9 @@ export default function App() {
       />
       <main className="main-layout">
         <ToolRail
-          tool={transform ? 'transform' : tool}
+          tool={toolState.baseTool}
+          effectiveTool={toolState.effectiveTool}
+          tempKey={toolState.tempKey}
           disabled={!doc}
           canPaint={canPaint}
           onSelectTool={handleSelectTool}
@@ -2217,7 +2270,9 @@ export default function App() {
           {doc ? (
             <EditorPanel
               doc={doc}
-              tool={tool}
+              effectiveTool={toolState.effectiveTool}
+              tempKey={toolState.tempKey}
+              spaceHeld={spaceHeld}
               foreground={foreground}
               activeLayerId={activeLayerId}
               activeTileId={activeTileId}
@@ -2227,8 +2282,6 @@ export default function App() {
               brushSize={brushSize}
               brushShape={brushShape}
               selectionMode={selectionMode}
-              tempSelect={tempSelect}
-              tempPicker={tempPicker}
               isolatedTileId={isolatedTile?.id ?? null}
               onEnterTileIsolation={handleEnterTileIsolation}
               onExitTileIsolation={handleExitTileIsolation}
@@ -2371,6 +2424,9 @@ export default function App() {
           pixelY: hoverInfo.pixelY,
           zoom: editorView.scale,
           status,
+          toolName: TOOL_NAMES[toolState.effectiveTool],
+          baseToolName: toolState.temporary ? TOOL_NAMES[toolState.baseTool] : undefined,
+          tempKey: toolState.tempKey,
           tileName: activeTile?.name ?? '—',
           layerName: activeLayer?.name ?? '—',
           tileCount: doc ? allTiles(doc).length : 0,

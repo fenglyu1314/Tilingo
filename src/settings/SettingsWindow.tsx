@@ -8,6 +8,7 @@ import {
 } from '../ipc/shortcuts';
 import { CHECKER_SIZES, DEFAULT_SETTINGS, type AppSettings, type CheckerSize } from '../ipc/settings';
 import { ColorButton, parseHexColor, rgbaToHex } from '../ui/ColorPicker';
+import { Icon } from '../ui/icons';
 import { BUILTIN_PRESETS, type ThemePreset } from '../theme/presets';
 import { findPreset } from '../theme/store';
 import { PRIMARY_TOKEN_META, type ThemeToken, type ThemeTokens } from '../theme/tokens';
@@ -38,6 +39,32 @@ function cssColorToRgba(str: string): RGBA | null {
     return [c(m[1]), c(m[2]), c(m[3]), m[4] !== undefined ? c(String(Number(m[4]) * 255)) : 255];
   }
   return null;
+}
+
+/** 默认主题预设的 token（首选项各项与默认配置对比的基准） */
+const DEFAULT_THEME_TOKENS = BUILTIN_PRESETS.find((p) => p.id === DEFAULT_SETTINGS.themeId)!.tokens;
+
+/** 颜色按 RGBA 归一化比较，避免 #RRGGBBAA 与 rgba() 写法差异误判为已修改 */
+const sameColor = (a: string, b: string): boolean => {
+  const ca = cssColorToRgba(a);
+  const cb = cssColorToRgba(b);
+  return !!ca && !!cb && ca.every((v, i) => v === cb[i]);
+};
+
+/** 设置项相对默认配置有改动时显示的重置图标 */
+function ResetButton({ changed, label, onReset }: { changed: boolean; label: string; onReset: () => void }) {
+  if (!changed) return null;
+  return (
+    <button
+      type="button"
+      className="icon-btn settings-reset-btn"
+      title={`重置为默认：${label}`}
+      aria-label={`重置${label}为默认值`}
+      onClick={onReset}
+    >
+      <Icon name="reset" size={14} />
+    </button>
+  );
 }
 
 const newPresetId = (): string =>
@@ -159,6 +186,16 @@ export function SettingsWindow() {
     update({ themeOverrides: { ...settings.themeOverrides, [token]: rgbaToHex(rgba) } });
   };
 
+  /** 把单个主题色重置为默认配置的值：默认预设下清除覆盖，其他预设下写入默认色 */
+  const resetToken = (token: ThemeToken) => {
+    const overrides = { ...settings.themeOverrides };
+    if (settings.themeId === DEFAULT_SETTINGS.themeId) delete overrides[token];
+    else overrides[token] = DEFAULT_THEME_TOKENS[token];
+    update({ themeOverrides: overrides });
+  };
+
+  const resetPreset = () => update({ themeId: DEFAULT_SETTINGS.themeId, themeOverrides: {} });
+
   const tokenRgba = (token: ThemeToken): RGBA => cssColorToRgba(effectiveTokens[token]) ?? [0, 0, 0, 255];
   const hasOverrides = Object.keys(settings.themeOverrides).length > 0;
 
@@ -195,10 +232,23 @@ export function SettingsWindow() {
                 onChange={(e) => update({ undoDepth: clampInt(Number(e.target.value) || 100, 10, 1000) })}
               />
               <span className="hint">步</span>
+              <ResetButton
+                changed={settings.undoDepth !== DEFAULT_SETTINGS.undoDepth}
+                label="撤销历史深度"
+                onReset={() => update({ undoDepth: DEFAULT_SETTINGS.undoDepth })}
+              />
             </div>
           )}
           {category === 'theme' && (
             <>
+              <div className="settings-field">
+                <div className="settings-label"><span>主题预设</span></div>
+                <ResetButton
+                  changed={settings.themeId !== DEFAULT_SETTINGS.themeId}
+                  label="主题预设"
+                  onReset={resetPreset}
+                />
+              </div>
               <div className="settings-theme-presets">
                 {allPresets.map((p) => (
                   <div key={p.id} className={`settings-theme-preset ${p.id === settings.themeId ? 'active' : ''}`}>
@@ -221,6 +271,11 @@ export function SettingsWindow() {
                       <div className="modal-color-controls">
                         <ColorButton value={tokenRgba(m.token)} onChange={(c) => setOverride(m.token, c)} title={m.label} />
                         <span className="mono">{rgbaToHex(tokenRgba(m.token))}</span>
+                        <ResetButton
+                          changed={!sameColor(effectiveTokens[m.token], DEFAULT_THEME_TOKENS[m.token])}
+                          label={m.label}
+                          onReset={() => resetToken(m.token)}
+                        />
                       </div>
                     </div>
                   ))}
@@ -260,6 +315,11 @@ export function SettingsWindow() {
                     title="网格线颜色"
                   />
                   <span className="mono">{settings.gridColor}</span>
+                  <ResetButton
+                    changed={!sameColor(settings.gridColor, DEFAULT_SETTINGS.gridColor)}
+                    label="网格线颜色"
+                    onReset={() => update({ gridColor: DEFAULT_SETTINGS.gridColor })}
+                  />
                 </div>
               </div>
               <div className="settings-field">
@@ -272,10 +332,15 @@ export function SettingsWindow() {
                   min={0}
                   max={512}
                   value={settings.gridSize}
-                  onChange={(e) => update({ gridSize: clampInt(Number(e.target.value) || 0, 0, 512) })}
-                />
-                <span className="hint">px</span>
-              </div>
+                onChange={(e) => update({ gridSize: clampInt(Number(e.target.value) || 0, 0, 512) })}
+              />
+              <span className="hint">px</span>
+              <ResetButton
+                changed={settings.gridSize !== DEFAULT_SETTINGS.gridSize}
+                label="网格尺寸"
+                onReset={() => update({ gridSize: DEFAULT_SETTINGS.gridSize })}
+              />
+            </div>
             </>
           )}
           {category === 'canvas' && (
@@ -290,10 +355,15 @@ export function SettingsWindow() {
                   min={1}
                   max={8192}
                   value={settings.defaultCanvasWidth}
-                  onChange={(e) => update({ defaultCanvasWidth: clampInt(Number(e.target.value) || 512, 1, 8192) })}
-                />
-                <span className="hint">px</span>
-              </div>
+                onChange={(e) => update({ defaultCanvasWidth: clampInt(Number(e.target.value) || 512, 1, 8192) })}
+              />
+              <span className="hint">px</span>
+              <ResetButton
+                changed={settings.defaultCanvasWidth !== DEFAULT_SETTINGS.defaultCanvasWidth}
+                label="默认画布宽度"
+                onReset={() => update({ defaultCanvasWidth: DEFAULT_SETTINGS.defaultCanvasWidth })}
+              />
+            </div>
               <div className="settings-field">
                 <div className="settings-label">
                   <span>默认画布高度</span>
@@ -304,10 +374,15 @@ export function SettingsWindow() {
                   min={1}
                   max={8192}
                   value={settings.defaultCanvasHeight}
-                  onChange={(e) => update({ defaultCanvasHeight: clampInt(Number(e.target.value) || 512, 1, 8192) })}
-                />
-                <span className="hint">px</span>
-              </div>
+                onChange={(e) => update({ defaultCanvasHeight: clampInt(Number(e.target.value) || 512, 1, 8192) })}
+              />
+              <span className="hint">px</span>
+              <ResetButton
+                changed={settings.defaultCanvasHeight !== DEFAULT_SETTINGS.defaultCanvasHeight}
+                label="默认画布高度"
+                onReset={() => update({ defaultCanvasHeight: DEFAULT_SETTINGS.defaultCanvasHeight })}
+              />
+            </div>
               <div className="settings-field">
                 <div className="settings-label">
                   <span>棋盘格背景尺寸</span>
@@ -321,6 +396,11 @@ export function SettingsWindow() {
                     <option key={size} value={size}>{size} × {size} px</option>
                   ))}
                 </select>
+                <ResetButton
+                  changed={settings.checkerSize !== DEFAULT_SETTINGS.checkerSize}
+                  label="棋盘格背景尺寸"
+                  onReset={() => update({ checkerSize: DEFAULT_SETTINGS.checkerSize })}
+                />
               </div>
             </>
           )}
@@ -346,7 +426,11 @@ export function SettingsWindow() {
                         >
                           {recording === id ? '请按下按键…' : formatBinding(value)}
                         </button>
-                        <button type="button" onClick={() => assignShortcut(id, a.defaultBinding)} disabled={value === a.defaultBinding} title={`恢复默认（${a.defaultBinding}）`}>默认</button>
+                        <ResetButton
+                          changed={value !== a.defaultBinding}
+                          label={`${a.label}快捷键（${a.defaultBinding}）`}
+                          onReset={() => assignShortcut(id, a.defaultBinding)}
+                        />
                         <button type="button" onClick={() => assignShortcut(id, null)} disabled={!value} title="清除快捷键">清除</button>
                       </div>
                     );

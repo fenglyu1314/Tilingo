@@ -34,7 +34,7 @@ export const DEFAULT_UNDO_DEPTH = 100;
 export const DEFAULT_CANVAS_SIZE = 512;
 export const DEFAULT_CHECKER_SIZE: CheckerSize = 16;
 export const DEFAULT_GRID_SIZE = 32;
-export const DEFAULT_GRID_COLOR = '#FFFFFF12';
+export const DEFAULT_GRID_COLOR = '#00FFFFFF';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   version: 2,
