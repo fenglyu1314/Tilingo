@@ -36,7 +36,7 @@
 | 入口 | 行为 | 代码位置 |
 |---|---|---|
 | 工具箱前景 / 背景色块 | `ColorButton` 覆盖整个色块，点击弹出拾色器；`placement="right"`；旁边有交换按钮与前景 alpha 百分比 | `src/ui/ToolRail.tsx` |
-| 新建画布 / 新建 Tile 对话框 | 背景颜色字段用 `ColorButton` 与 `rgbaToHex` 文本（D-018） | `src/ui/Dialogs.tsx`、`src/App.tsx` |
+| 新建画布 / 新建 Tile 对话框 | 新建画布为透明 / 黑 / 白 / 自定义快捷单选（默认透明，D-036），自定义色用 `ColorButton` + `#RRGGBBAA`；新建 Tile 仍用 `ColorButton` + `rgbaToHex` 文本（D-018） | `src/ui/Dialogs.tsx`、`src/App.tsx` |
 | 首选项「主题」「网格」页 | 主题主色覆盖、网格线颜色用 `ColorButton`，结果写为 HEX 字符串 | `src/settings/SettingsWindow.tsx` |
 | 调色板面板 | 32 色预设色板（左键前景 / 右键背景）+「拾色器」按钮 | `src/ui/Panels.tsx` 的 `PalettePanel` |
 | 颜色面板 | SV 方块、色相条、透明度滑条与 HEX 编辑当前目标色 | `src/ui/Panels.tsx` 的 `ColorPanel` |

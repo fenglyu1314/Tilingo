@@ -483,6 +483,32 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .modal-color-controls .color-btn { width: 32px; height: 22px; }
 .modal-error { margin-top: 8px; color: var(--danger); font-size: 11px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+/* 新建画布对话框（D-036） */
+.modal-box-wide { width: 400px; }
+.new-canvas-fields { gap: 10px; }
+.new-canvas-fields select { width: 100%; }
+.nc-size-field, .nc-bg-field, .nc-custom-bg-field { grid-template-columns: 92px 1fr; }
+.nc-size-controls { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.nc-size-controls input[type='text'] { width: 100%; min-width: 0; }
+.nc-size-controls .hint { flex-shrink: 0; }
+.nc-swap-btn { flex-shrink: 0; padding: 0 5px; font-size: 13px; }
+.nc-bg-field { align-items: start; }
+.nc-bg-modes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.nc-bg-option {
+  position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 6px 2px; cursor: pointer; border: 1px solid var(--border-strong);
+  border-radius: 3px; background: var(--bg-inset); color: var(--text-muted); font-size: 11px;
+}
+.nc-bg-option:hover { background: var(--hover-soft); }
+.nc-bg-option.active { border-color: var(--accent); background: var(--accent-bg); color: var(--text); }
+.nc-bg-option:focus-within { outline: 1px solid var(--focus-ring); outline-offset: 1px; }
+.nc-bg-option input[type='radio'] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.nc-bg-swatch { position: relative; width: 30px; height: 20px; border: 1px solid var(--border-strong); border-radius: 2px; overflow: hidden; }
+.nc-bg-swatch-fill { position: absolute; inset: 0; }
+.nc-bg-swatch-transparent::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(45deg, transparent calc(50% - 0.5px), rgba(255, 255, 255, 0.85) 50%, transparent calc(50% + 0.5px));
+}
 .context-menu {
   position: fixed; min-width: 180px; background: var(--surface-raised); border: 1px solid var(--border-strong);
   border-radius: 3px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); padding: 4px; z-index: 101;

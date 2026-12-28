@@ -142,7 +142,10 @@ interface ImportQueueItem {
   scale?: number;
   centerWorld?: { x: number; y: number }; // 外部粘贴无坐标时的落点（视口中心）
 }
-import { ContextMenu, ModalDialog, type ContextMenuItem } from './ui/Dialogs';
+import {
+  ContextMenu, DEFAULT_NEW_CANVAS_CUSTOM_BG, ModalDialog, NEW_CANVAS_BG_COLORS, NewCanvasDialog,
+  type ContextMenuItem, type NewCanvasBgMode,
+} from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
 import { MenuBar, type MenuGroup } from './ui/MenuBar';
 import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
@@ -252,7 +255,8 @@ export default function App() {
   const [newCanvasName, setNewCanvasName] = useState('未命名画布');
   const [newCanvasWidth, setNewCanvasWidth] = useState('512');
   const [newCanvasHeight, setNewCanvasHeight] = useState('512');
-  const [newCanvasBg, setNewCanvasBg] = useState<RGBA>([255, 255, 255, 255]);
+  const [newCanvasBgMode, setNewCanvasBgMode] = useState<NewCanvasBgMode>('transparent');
+  const [newCanvasCustomBg, setNewCanvasCustomBg] = useState<RGBA>(DEFAULT_NEW_CANVAS_CUSTOM_BG);
   const [newTileName, setNewTileName] = useState('新瓦片');
   const [newTileWidth, setNewTileWidth] = useState('32');
   const [newTileHeight, setNewTileHeight] = useState('32');
@@ -429,7 +433,8 @@ export default function App() {
     }
     exitTransientStates('commit');
     // gridSize 由首选项「网格」页全局控制，文档字段仅保留以兼容已存文件
-    const created = createEmptyDocument(newCanvasName.trim() || '未命名画布', w, h, gridSize, newCanvasBg);
+    const bg = newCanvasBgMode === 'custom' ? newCanvasCustomBg : NEW_CANVAS_BG_COLORS[newCanvasBgMode];
+    const created = createEmptyDocument(newCanvasName.trim() || '未命名画布', w, h, gridSize, bg);
     setDocuments((prev) => [...prev, created]);
     setActiveDocId(created.id);
     setActiveLayerId(created.layers[created.layers.length - 1]?.id ?? null);
@@ -2435,18 +2440,19 @@ export default function App() {
         }}
       />
       {dialog === 'new-canvas' && (
-        <ModalDialog
-          title="新建画布"
-          confirmLabel="创建画布"
+        <NewCanvasDialog
+          name={newCanvasName}
+          width={newCanvasWidth}
+          height={newCanvasHeight}
+          bgMode={newCanvasBgMode}
+          customBg={newCanvasCustomBg}
+          error={dialogError}
+          onNameChange={setNewCanvasName}
+          onSizeChange={(w, h) => { setNewCanvasWidth(w); setNewCanvasHeight(h); }}
+          onBgModeChange={setNewCanvasBgMode}
+          onCustomBgChange={setNewCanvasCustomBg}
           onCancel={() => setDialog(null)}
           onConfirm={handleCreateCanvas}
-          error={dialogError}
-          fields={[
-            { label: '名称', value: newCanvasName, onChange: setNewCanvasName },
-            { label: '宽度', value: newCanvasWidth, onChange: setNewCanvasWidth, unit: 'px' },
-            { label: '高度', value: newCanvasHeight, onChange: setNewCanvasHeight, unit: 'px' },
-            { label: '背景颜色', kind: 'color', color: newCanvasBg, onColorChange: setNewCanvasBg },
-          ]}
         />
       )}
       {dialog === 'new-tile' && (

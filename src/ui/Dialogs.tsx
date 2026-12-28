@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { RGBA } from '../types';
-import { ColorButton, rgbaToHex } from './ColorPicker';
+import { ColorButton, rgbaToCss, rgbaToHex } from './ColorPicker';
 
 export interface DialogField {
   label: string;
@@ -58,6 +58,169 @@ export function ModalDialog(props: {
 
 export function useNumberField(initial: number) {
   return useState(String(initial));
+}
+
+/** 新建画布常用尺寸预设（D-036），按用途分组 */
+export const CANVAS_SIZE_PRESETS: Array<{ group: string; width: number; height: number }> = [
+  { group: '像素方块', width: 16, height: 16 },
+  { group: '像素方块', width: 32, height: 32 },
+  { group: '像素方块', width: 64, height: 64 },
+  { group: '像素方块', width: 128, height: 128 },
+  { group: '像素方块', width: 256, height: 256 },
+  { group: '像素方块', width: 512, height: 512 },
+  { group: '地图 / 大画布', width: 512, height: 256 },
+  { group: '地图 / 大画布', width: 1024, height: 512 },
+  { group: '地图 / 大画布', width: 1024, height: 1024 },
+  { group: '地图 / 大画布', width: 2048, height: 1024 },
+  { group: '地图 / 大画布', width: 2048, height: 2048 },
+  { group: '屏幕比例', width: 320, height: 180 },
+  { group: '屏幕比例', width: 640, height: 360 },
+  { group: '屏幕比例', width: 1280, height: 720 },
+];
+
+const CANVAS_SIZE_GROUPS = CANVAS_SIZE_PRESETS.reduce<Array<{ group: string; items: typeof CANVAS_SIZE_PRESETS }>>(
+  (acc, preset) => {
+    let entry = acc.find((g) => g.group === preset.group);
+    if (!entry) { entry = { group: preset.group, items: [] }; acc.push(entry); }
+    entry.items.push(preset);
+    return acc;
+  },
+  [],
+);
+
+export const CUSTOM_CANVAS_SIZE = 'custom';
+
+/** 宽高命中预设时返回 `WxH`，否则返回自定义 */
+export function canvasPresetKey(width: number, height: number): string {
+  const hit = CANVAS_SIZE_PRESETS.find((p) => p.width === width && p.height === height);
+  return hit ? `${hit.width}x${hit.height}` : CUSTOM_CANVAS_SIZE;
+}
+
+export type NewCanvasBgMode = 'transparent' | 'black' | 'white' | 'custom';
+
+export const NEW_CANVAS_BG_COLORS: Record<Exclude<NewCanvasBgMode, 'custom'>, RGBA> = {
+  transparent: [0, 0, 0, 0],
+  black: [0, 0, 0, 255],
+  white: [255, 255, 255, 255],
+};
+
+export const DEFAULT_NEW_CANVAS_CUSTOM_BG: RGBA = [128, 144, 168, 255];
+
+const NEW_CANVAS_BG_OPTIONS: Array<{ mode: NewCanvasBgMode; label: string; swatch: RGBA }> = [
+  { mode: 'transparent', label: '透明', swatch: NEW_CANVAS_BG_COLORS.transparent },
+  { mode: 'black', label: '黑色', swatch: NEW_CANVAS_BG_COLORS.black },
+  { mode: 'white', label: '白色', swatch: NEW_CANVAS_BG_COLORS.white },
+  { mode: 'custom', label: '自定义', swatch: DEFAULT_NEW_CANVAS_CUSTOM_BG },
+];
+
+export interface NewCanvasDialogProps {
+  name: string;
+  width: string;
+  height: string;
+  bgMode: NewCanvasBgMode;
+  customBg: RGBA;
+  error?: string;
+  onNameChange: (v: string) => void;
+  onSizeChange: (w: string, h: string) => void;
+  onBgModeChange: (mode: NewCanvasBgMode) => void;
+  onCustomBgChange: (c: RGBA) => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+/** 新建画布专用模态对话框：常用尺寸预设、宽高输入与背景快捷选项（D-036） */
+export function NewCanvasDialog(props: NewCanvasDialogProps) {
+  const w = Number(props.width);
+  const h = Number(props.height);
+  const preset = Number.isFinite(w) && Number.isFinite(h) ? canvasPresetKey(w, h) : CUSTOM_CANVAS_SIZE;
+  return (
+    <div className="modal-backdrop">
+      <div
+        className="modal-box modal-box-wide"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          const target = e.target as HTMLElement;
+          if (e.key === 'Escape') { e.preventDefault(); props.onCancel(); }
+          else if (e.key === 'Enter' && target.tagName === 'INPUT' && (target as HTMLInputElement).type === 'text') {
+            e.preventDefault();
+            props.onConfirm();
+          }
+        }}
+      >
+        <div className="modal-title">新建画布</div>
+        <div className="modal-fields new-canvas-fields">
+          <label className="modal-field">
+            <span>名称</span>
+            <input type="text" value={props.name} autoFocus onChange={(e) => props.onNameChange(e.target.value)} />
+          </label>
+          <label className="modal-field">
+            <span>常用尺寸</span>
+            <select
+              value={preset}
+              onChange={(e) => {
+                const hit = CANVAS_SIZE_PRESETS.find((p) => `${p.width}x${p.height}` === e.target.value);
+                if (hit) props.onSizeChange(String(hit.width), String(hit.height));
+              }}
+            >
+              {CANVAS_SIZE_GROUPS.map((g) => (
+                <optgroup key={g.group} label={g.group}>
+                  {g.items.map((p) => (
+                    <option key={`${p.width}x${p.height}`} value={`${p.width}x${p.height}`}>{p.width} × {p.height} px</option>
+                  ))}
+                </optgroup>
+              ))}
+              <option value={CUSTOM_CANVAS_SIZE}>自定义</option>
+            </select>
+          </label>
+          <div className="modal-field nc-size-field">
+            <span>宽 / 高</span>
+            <div className="nc-size-controls">
+              <input type="text" inputMode="numeric" aria-label="宽度" value={props.width}
+                onChange={(e) => props.onSizeChange(e.target.value, props.height)} />
+              <span className="hint">px</span>
+              <button type="button" className="icon-btn nc-swap-btn" title="交换宽高"
+                onClick={() => props.onSizeChange(props.height, props.width)}>⇄</button>
+              <input type="text" inputMode="numeric" aria-label="高度" value={props.height}
+                onChange={(e) => props.onSizeChange(props.width, e.target.value)} />
+              <span className="hint">px</span>
+            </div>
+          </div>
+          <div className="modal-field nc-bg-field">
+            <span>背景颜色</span>
+            <div className="nc-bg-modes" role="radiogroup" aria-label="背景颜色">
+              {NEW_CANVAS_BG_OPTIONS.map((opt) => {
+                const color = opt.mode === 'custom' ? props.customBg : opt.swatch;
+                return (
+                  <label key={opt.mode} className={`nc-bg-option ${props.bgMode === opt.mode ? 'active' : ''}`}>
+                    <input type="radio" name="new-canvas-bg" value={opt.mode}
+                      checked={props.bgMode === opt.mode} onChange={() => props.onBgModeChange(opt.mode)} />
+                    <span className={`nc-bg-swatch alpha-checker ${opt.mode === 'transparent' ? 'nc-bg-swatch-transparent' : ''}`}>
+                      <span className="nc-bg-swatch-fill" style={{ background: rgbaToCss(color) }} />
+                    </span>
+                    <span>{opt.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+          {props.bgMode === 'custom' && (
+            <div className="modal-field nc-custom-bg-field">
+              <span>自定义色</span>
+              <div className="modal-color-controls">
+                <ColorButton value={props.customBg} onChange={props.onCustomBgChange} title="自定义背景颜色" />
+                <span className="mono">{rgbaToHex(props.customBg)}</span>
+              </div>
+            </div>
+          )}
+        </div>
+        {props.error && <div className="modal-error">{props.error}</div>}
+        <div className="modal-actions">
+          <button type="button" onClick={props.onCancel}>取消</button>
+          <button type="button" className="primary" onClick={props.onConfirm}>创建画布</button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export interface ContextMenuItem {
