@@ -2,6 +2,7 @@
 
 > 依据：当前代码实现（主要文件：`src/ui/ColorPicker.tsx`、`src/ui/Panels.tsx`、`src/ui/PaletteDialogs.tsx`、`src/ui/ToolRail.tsx`、`src/editor/EditorPanel.tsx`、`src/App.tsx`、`src/model/palette.ts`、`src/ipc/palettes.ts`、`src/ipc/panels.ts`、`src-tauri/src/lib.rs`、`src/styles.css`）；相关决策见 `Docs/DecisionLog.md`（D-012、D-015、D-018、D-025、D-026、D-029、D-030、D-037、D-038、D-039、D-040）。
 > 用途：记录现有拾色器的设计与代码边界，供后续维护对照；本文只描述已实现行为，不提出新方案。
+> 2026-12-29 注：文中与 Tile 相关的取色 / 提取色板行为（Tile 单独编辑模式、命中 Tile 实例）描述的是现行实现，将随 `Docs/05-TileSystem.md` 重构改为「编辑会话中的 Surface」（D-044、D-049），实现落地后再更新。
 > 日期：2026-12-28（D-037 调色板重做、D-038 UI 修订、D-039 内置预设扩充、D-040 色块拖拽动画）
 
 ## 1. 范围与术语

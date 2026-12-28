@@ -3,6 +3,7 @@
 > 依据：当前代码实现（`src/ui/Dialogs.tsx`、`src/App.tsx`、`src/styles.css`、`src/ui/ColorPicker.tsx`、`src/model/document.ts`、`src/ipc/settings.ts`）；相关决策见 `Docs/DecisionLog.md`（D-018、D-027、D-028、D-035、D-036、D-041）；术语见 `Docs/02-UiGlossary.md`、`Docs/03-ColorPicker.md`。
 > 用途：记录「新建画布」与「新建 Tile」模态对话框的常用尺寸选择列表与背景颜色快捷选项设计，作为实现与后续维护依据；本文描述已确认并实施的设计。
 > 日期：2026-12-28（D-041 扩展至「新建 Tile」）
+> 2026-12-29 注：「新建 Tile」对话框描述的是现行实现，将随 `Docs/05-TileSystem.md` 重构拆为「新建 Tileset」（设 `tileSize`）与「Tileset 内新增 tile」（尺寸固定）（D-043、D-049），实现落地后再更新；「新建画布」部分不受影响。
 
 ## 1. 范围与定位
 
