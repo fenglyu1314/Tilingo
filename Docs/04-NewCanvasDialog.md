@@ -1,13 +1,13 @@
-# 04 新建画布窗口设计
+# 04 新建画布 / 新建 Tile 窗口设计
 
-> 依据：当前代码实现（`src/ui/Dialogs.tsx`、`src/App.tsx`、`src/styles.css`、`src/ui/ColorPicker.tsx`、`src/model/document.ts`、`src/ipc/settings.ts`）；相关决策见 `Docs/DecisionLog.md`（D-018、D-027、D-028、D-035、D-036）；术语见 `Docs/02-UiGlossary.md`、`Docs/03-ColorPicker.md`。
-> 用途：记录「新建画布」模态对话框的常用尺寸选择列表与背景颜色快捷选项设计，作为实现与后续维护依据；本文描述已确认并实施的设计。
-> 日期：2026-12-28
+> 依据：当前代码实现（`src/ui/Dialogs.tsx`、`src/App.tsx`、`src/styles.css`、`src/ui/ColorPicker.tsx`、`src/model/document.ts`、`src/ipc/settings.ts`）；相关决策见 `Docs/DecisionLog.md`（D-018、D-027、D-028、D-035、D-036、D-041）；术语见 `Docs/02-UiGlossary.md`、`Docs/03-ColorPicker.md`。
+> 用途：记录「新建画布」与「新建 Tile」模态对话框的常用尺寸选择列表与背景颜色快捷选项设计，作为实现与后续维护依据；本文描述已确认并实施的设计。
+> 日期：2026-12-28（D-041 扩展至「新建 Tile」）
 
 ## 1. 范围与定位
 
 - 按 D-028，新建画布属于①类「内部模态对话框」：阻塞、短命、小内容、上下文相关，不改为独立原生窗口。
-- 本设计只作用于「新建画布」对话框；「新建 Tile（独立子画布）」与「新增参考图图层」仍复用原 `ModalDialog`，不扩大改动范围（L0-101）。
+- 本设计先作用于「新建画布」对话框（D-036），后由 D-041 扩展到「新建 Tile（独立子画布）」，两者共用 `NewSurfaceDialog`；「新增参考图图层」仍复用原 `ModalDialog`，不扩大改动范围（L0-101）。
 - 参考软件的交互范式：Aseprite 的背景单选（透明 / 白 / 黑，默认透明）与尺寸预设入口（[New Sprite](https://aseprite.app/docs/new-sprite)、[尺寸预设说明](https://spritegeek.com/docs/files/new-sprite)）；Photoshop 的「背景内容」枚举与修改预设后转自定义（[Adobe 帮助](https://helpx.adobe.com/cn/photoshop/desktop/create-open-import-images/create-images/create-documents-using-presets.html)）；Krita 与 Clip Studio Paint 的分组「预设」下拉与交换宽高按钮（[Krita 手册](https://docs.krita.org/zh_CN/reference_manual/create_new_document.html)、[CSP 帮助](https://help.clip-studio.com/zh-tw/manual_tc/210_files/新建立畫布.htm)）。
 
 ## 2. 窗口布局
@@ -97,15 +97,32 @@
 |---|---|---|
 | 常用尺寸呈现形态 | 分组下拉（推荐方案） | 预设条目较多且按用途分组，下拉最紧凑，符合 D-028 的小内容模态；可见芯片网格会让对话框增高约 90px；Aseprite 式尺寸框旁小按钮可发现性较弱 |
 | 自定义背景是否限制不透明 | 允许完整 RGBA | 复用现有 `ColorButton` 与 `RGBA` 数据模型，避免为单一对话框增加独立的颜色裁剪规则 |
-| 是否同步改造「新建 Tile」 | 否 | 用户本次只要求优化「新建画布」，按 L0-101 不扩大范围；D-018 中 Tile 默认蓝灰 `#8090A8` 保持不变 |
+| 是否同步改造「新建 Tile」 | 是（D-041 修订） | D-036 时未改造；D-041 按用户要求复用同一对话框骨架，提供 Tile 尺寸预设与背景快捷选项，默认蓝灰 `#8090A8FF` 保持不变 |
 
 ## 8. 代码索引
 
 | 主题 | 文件 |
 |---|---|
-| 对话框组件与预设常量 | `src/ui/Dialogs.tsx` |
-| 对话框状态与创建接线 | `src/App.tsx` |
-| 对话框样式 | `src/styles.css` |
+| 共享对话框 `NewSurfaceDialog`、`NewCanvasDialog` / `NewTileDialog`、`CANVAS_SIZE_PRESETS` / `TILE_SIZE_PRESETS`、`NEW_CANVAS_BG_COLORS` | `src/ui/Dialogs.tsx` |
+| 对话框状态与创建接线（`handleCreateCanvas` / `handleCreateTile`） | `src/App.tsx` |
+| 对话框样式（`.modal-box-wide`、`.new-canvas-fields`、`.nc-*` 通用） | `src/styles.css` |
 | 拾色器复用 | `src/ui/ColorPicker.tsx` |
 | 背景填充与文档创建 | `src/model/document.ts` |
 | 默认画布尺寸设置 | `src/ipc/settings.ts` |
+
+## 9. 新建 Tile 对话框（D-041）
+
+参照「新建画布」布局，共用 `NewSurfaceDialog` 与 `.modal-box-wide` / `.nc-*` 样式；差异仅在标题（「新建 Tile（独立子画布）」）、确认文案（「创建 Tile」）、尺寸预设、校验范围与默认背景。
+
+**Tile 常用尺寸预设（`TILE_SIZE_PRESETS`）**：
+
+| 分组 | 尺寸（px） |
+|---|---|
+| 常用方块 | 8×8、16×16、24×24、32×32、48×48、64×64 |
+| 精灵 / 非方形 | 16×24、16×32、32×48、32×64、64×32、64×128 |
+| 大图块 | 96×96、128×64、128×128、256×256 |
+| 自定义 | 当宽高不匹配任何预设时自动选中，不作为可选项 |
+
+- 联动与交互同 §3：选择预设填宽高、手改转自定义、`⇄` 交换宽高、宽高须为 1–1024 的整数像素（错误提示「Tile 宽高需为 1–1024 的整数像素」）。
+- 背景颜色为透明 / 黑 / 白 / 自定义四选一，语义同 §4（透明仅以 `[0,0,0,0]` 填充 Tile 首个像素图层，经 `createTileInstance` 的 `fillLayer` 写入，不引入特殊背景层）；默认选中「自定义」，颜色为蓝灰 `#8090A8FF`（D-018 默认，与 `DEFAULT_NEW_CANVAS_CUSTOM_BG` 共用），保持新建 Tile 在画布上清晰可辨；切换至透明 / 黑 / 白再点「自定义」可恢复上次颜色。
+- 状态：`newTileBgMode: NewCanvasBgMode`（默认 `custom`）、`newTileCustomBg: RGBA`（默认 `[128,144,168,255]`）；提交时按模式解析 RGBA 传入 `createTileInstance`。不持久化对话框内选择，首选项默认尺寸仍只作用于新建画布。

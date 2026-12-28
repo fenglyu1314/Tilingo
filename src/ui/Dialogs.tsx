@@ -62,8 +62,10 @@ export function useNumberField(initial: number) {
   return useState(String(initial));
 }
 
+export interface SizePreset { group: string; width: number; height: number }
+
 /** 新建画布常用尺寸预设（D-036），按用途分组 */
-export const CANVAS_SIZE_PRESETS: Array<{ group: string; width: number; height: number }> = [
+export const CANVAS_SIZE_PRESETS: SizePreset[] = [
   { group: '像素方块', width: 16, height: 16 },
   { group: '像素方块', width: 32, height: 32 },
   { group: '像素方块', width: 64, height: 64 },
@@ -80,7 +82,27 @@ export const CANVAS_SIZE_PRESETS: Array<{ group: string; width: number; height: 
   { group: '屏幕比例', width: 1280, height: 720 },
 ];
 
-const CANVAS_SIZE_GROUPS = CANVAS_SIZE_PRESETS.reduce<Array<{ group: string; items: typeof CANVAS_SIZE_PRESETS }>>(
+/** 新建 Tile 常用尺寸预设（D-041），按图块 / 精灵 / 大图块分组 */
+export const TILE_SIZE_PRESETS: SizePreset[] = [
+  { group: '常用方块', width: 8, height: 8 },
+  { group: '常用方块', width: 16, height: 16 },
+  { group: '常用方块', width: 24, height: 24 },
+  { group: '常用方块', width: 32, height: 32 },
+  { group: '常用方块', width: 48, height: 48 },
+  { group: '常用方块', width: 64, height: 64 },
+  { group: '精灵 / 非方形', width: 16, height: 24 },
+  { group: '精灵 / 非方形', width: 16, height: 32 },
+  { group: '精灵 / 非方形', width: 32, height: 48 },
+  { group: '精灵 / 非方形', width: 32, height: 64 },
+  { group: '精灵 / 非方形', width: 64, height: 32 },
+  { group: '精灵 / 非方形', width: 64, height: 128 },
+  { group: '大图块', width: 96, height: 96 },
+  { group: '大图块', width: 128, height: 64 },
+  { group: '大图块', width: 128, height: 128 },
+  { group: '大图块', width: 256, height: 256 },
+];
+
+const sizeGroups = (presets: readonly SizePreset[]) => presets.reduce<Array<{ group: string; items: SizePreset[] }>>(
   (acc, preset) => {
     let entry = acc.find((g) => g.group === preset.group);
     if (!entry) { entry = { group: preset.group, items: [] }; acc.push(entry); }
@@ -93,9 +115,17 @@ const CANVAS_SIZE_GROUPS = CANVAS_SIZE_PRESETS.reduce<Array<{ group: string; ite
 export const CUSTOM_CANVAS_SIZE = 'custom';
 
 /** 宽高命中预设时返回 `WxH`，否则返回自定义 */
-export function canvasPresetKey(width: number, height: number): string {
-  const hit = CANVAS_SIZE_PRESETS.find((p) => p.width === width && p.height === height);
+function presetKey(presets: readonly SizePreset[], width: number, height: number): string {
+  const hit = presets.find((p) => p.width === width && p.height === height);
   return hit ? `${hit.width}x${hit.height}` : CUSTOM_CANVAS_SIZE;
+}
+
+export function canvasPresetKey(width: number, height: number): string {
+  return presetKey(CANVAS_SIZE_PRESETS, width, height);
+}
+
+export function tilePresetKey(width: number, height: number): string {
+  return presetKey(TILE_SIZE_PRESETS, width, height);
 }
 
 export type NewCanvasBgMode = 'transparent' | 'black' | 'white' | 'custom';
@@ -115,7 +145,11 @@ const NEW_CANVAS_BG_OPTIONS: Array<{ mode: NewCanvasBgMode; label: string; swatc
   { mode: 'custom', label: '自定义', swatch: DEFAULT_NEW_CANVAS_CUSTOM_BG },
 ];
 
-export interface NewCanvasDialogProps {
+export interface NewSurfaceDialogProps {
+  title: string;
+  confirmLabel: string;
+  sizePresets: readonly SizePreset[];
+  radioName: string;
   name: string;
   width: string;
   height: string;
@@ -130,11 +164,11 @@ export interface NewCanvasDialogProps {
   onCancel: () => void;
 }
 
-/** 新建画布专用模态对话框：常用尺寸预设、宽高输入与背景快捷选项（D-036） */
-export function NewCanvasDialog(props: NewCanvasDialogProps) {
+/** 新建画布 / 新建 Tile 共享模态对话框：常用尺寸预设、宽高输入与背景快捷选项（D-036 / D-041） */
+function NewSurfaceDialog(props: NewSurfaceDialogProps) {
   const w = Number(props.width);
   const h = Number(props.height);
-  const preset = Number.isFinite(w) && Number.isFinite(h) ? canvasPresetKey(w, h) : CUSTOM_CANVAS_SIZE;
+  const preset = Number.isFinite(w) && Number.isFinite(h) ? presetKey(props.sizePresets, w, h) : CUSTOM_CANVAS_SIZE;
   return (
     <div className="modal-backdrop">
       <div
@@ -149,7 +183,7 @@ export function NewCanvasDialog(props: NewCanvasDialogProps) {
           }
         }}
       >
-        <div className="modal-title">新建画布</div>
+        <div className="modal-title">{props.title}</div>
         <div className="modal-fields new-canvas-fields">
           <label className="modal-field">
             <span>名称</span>
@@ -160,11 +194,11 @@ export function NewCanvasDialog(props: NewCanvasDialogProps) {
             <select
               value={preset}
               onChange={(e) => {
-                const hit = CANVAS_SIZE_PRESETS.find((p) => `${p.width}x${p.height}` === e.target.value);
+                const hit = props.sizePresets.find((p) => `${p.width}x${p.height}` === e.target.value);
                 if (hit) props.onSizeChange(String(hit.width), String(hit.height));
               }}
             >
-              {CANVAS_SIZE_GROUPS.map((g) => (
+              {sizeGroups(props.sizePresets).map((g) => (
                 <optgroup key={g.group} label={g.group}>
                   {g.items.map((p) => (
                     <option key={`${p.width}x${p.height}`} value={`${p.width}x${p.height}`}>{p.width} × {p.height} px</option>
@@ -194,7 +228,7 @@ export function NewCanvasDialog(props: NewCanvasDialogProps) {
                 const color = opt.mode === 'custom' ? props.customBg : opt.swatch;
                 return (
                   <label key={opt.mode} className={`nc-bg-option ${props.bgMode === opt.mode ? 'active' : ''}`}>
-                    <input type="radio" name="new-canvas-bg" value={opt.mode}
+                    <input type="radio" name={props.radioName} value={opt.mode}
                       checked={props.bgMode === opt.mode} onChange={() => props.onBgModeChange(opt.mode)} />
                     <span className={`nc-bg-swatch alpha-checker ${opt.mode === 'transparent' ? 'nc-bg-swatch-transparent' : ''}`}>
                       <span className="nc-bg-swatch-fill" style={{ background: rgbaToCss(color) }} />
@@ -218,11 +252,23 @@ export function NewCanvasDialog(props: NewCanvasDialogProps) {
         {props.error && <div className="modal-error">{props.error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={props.onCancel}>取消</button>
-          <button type="button" className="primary" onClick={props.onConfirm}>创建画布</button>
+          <button type="button" className="primary" onClick={props.onConfirm}>{props.confirmLabel}</button>
         </div>
       </div>
     </div>
   );
+}
+
+export type NewCanvasDialogProps = Omit<NewSurfaceDialogProps, 'title' | 'confirmLabel' | 'sizePresets' | 'radioName'>;
+
+/** 新建画布专用模态对话框：常用尺寸预设、宽高输入与背景快捷选项（D-036） */
+export function NewCanvasDialog(props: NewCanvasDialogProps) {
+  return <NewSurfaceDialog {...props} title="新建画布" confirmLabel="创建画布" sizePresets={CANVAS_SIZE_PRESETS} radioName="new-canvas-bg" />;
+}
+
+/** 新建 Tile 专用模态对话框：Tile 尺寸预设、宽高输入与背景快捷选项（D-041） */
+export function NewTileDialog(props: NewCanvasDialogProps) {
+  return <NewSurfaceDialog {...props} title="新建 Tile（独立子画布）" confirmLabel="创建 Tile" sizePresets={TILE_SIZE_PRESETS} radioName="new-tile-bg" />;
 }
 
 export interface ContextMenuItem {

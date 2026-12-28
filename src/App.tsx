@@ -151,7 +151,7 @@ interface ImportQueueItem {
   centerWorld?: { x: number; y: number }; // 外部粘贴无坐标时的落点（视口中心）
 }
 import {
-  ContextMenu, DEFAULT_NEW_CANVAS_CUSTOM_BG, ModalDialog, NEW_CANVAS_BG_COLORS, NewCanvasDialog,
+  ContextMenu, DEFAULT_NEW_CANVAS_CUSTOM_BG, ModalDialog, NEW_CANVAS_BG_COLORS, NewCanvasDialog, NewTileDialog,
   type ContextMenuItem, type NewCanvasBgMode,
 } from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
@@ -282,7 +282,8 @@ export default function App() {
   const [newTileName, setNewTileName] = useState('新瓦片');
   const [newTileWidth, setNewTileWidth] = useState('32');
   const [newTileHeight, setNewTileHeight] = useState('32');
-  const [newTileBg, setNewTileBg] = useState<RGBA>([128, 144, 168, 255]);
+  const [newTileBgMode, setNewTileBgMode] = useState<NewCanvasBgMode>('custom');
+  const [newTileCustomBg, setNewTileCustomBg] = useState<RGBA>(DEFAULT_NEW_CANVAS_CUSTOM_BG);
   const [newReferenceScale, setNewReferenceScale] = useState('2');
   const [dialogError, setDialogError] = useState('');
 
@@ -508,7 +509,8 @@ export default function App() {
       layer = createTileLayer();
       next.layers.push(layer);
     }
-    const tile = createTileInstance(w, h, newTileName.trim() || '新瓦片', 8, 8, doc.gridSize, newTileBg);
+    const bg = newTileBgMode === 'custom' ? newTileCustomBg : NEW_CANVAS_BG_COLORS[newTileBgMode];
+    const tile = createTileInstance(w, h, newTileName.trim() || '新瓦片', 8, 8, doc.gridSize, bg);
     layer.tiles.push(tile); // 默认按创建顺序
     commit(next);
     setActiveLayerId(layer.id);
@@ -2660,18 +2662,19 @@ export default function App() {
         />
       )}
       {dialog === 'new-tile' && (
-        <ModalDialog
-          title="新建 Tile（独立子画布）"
-          confirmLabel="创建 Tile"
+        <NewTileDialog
+          name={newTileName}
+          width={newTileWidth}
+          height={newTileHeight}
+          bgMode={newTileBgMode}
+          customBg={newTileCustomBg}
+          error={dialogError}
+          onNameChange={setNewTileName}
+          onSizeChange={(w, h) => { setNewTileWidth(w); setNewTileHeight(h); }}
+          onBgModeChange={setNewTileBgMode}
+          onCustomBgChange={setNewTileCustomBg}
           onCancel={() => setDialog(null)}
           onConfirm={handleCreateTile}
-          error={dialogError}
-          fields={[
-            { label: '名称', value: newTileName, onChange: setNewTileName },
-            { label: '宽度', value: newTileWidth, onChange: setNewTileWidth, unit: 'px' },
-            { label: '高度', value: newTileHeight, onChange: setNewTileHeight, unit: 'px' },
-            { label: '背景颜色', kind: 'color', color: newTileBg, onColorChange: setNewTileBg },
-          ]}
         />
       )}
       {dialog === 'new-reference' && (
