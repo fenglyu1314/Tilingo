@@ -1249,9 +1249,75 @@ fn read_clipboard_marker(window: tauri::Window) -> Result<String, String> {
     }
 }
 
+/// Windows 下 Alt 物理键权威状态：后台线程每 10ms 读 GetAsyncKeyState(VK_MENU)，状态变化时通知主窗口。
+/// 依据：WebView2 将 Alt 作为系统键 / 加速键处理，DOM 的 Alt keydown 可能延迟、keyup 可能丢失；
+/// GetAsyncKeyState 读取物理按键状态，不受 WebView2 消息处理影响，且无需全局钩子 DLL（MSDN 要求
+/// SetWindowsHookEx 在 dwThreadId=0 时 lpfn 必须位于 DLL 中）。
+#[cfg(target_os = "windows")]
+mod alt_key_hook {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    use tauri::{AppHandle, Emitter};
+
+    const VK_MENU: i32 = 0x12;
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static ALT_HELD: AtomicBool = AtomicBool::new(false);
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+    pub fn is_alt_held() -> bool {
+        ALT_HELD.load(Ordering::Acquire)
+    }
+
+    pub fn install(app: AppHandle) {
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = APP_HANDLE.set(app);
+        std::thread::spawn(|| {
+            while RUNNING.load(Ordering::Acquire) {
+                let down = unsafe { (GetAsyncKeyState(VK_MENU) as u16) & 0x8000 != 0 };
+                if ALT_HELD.swap(down, Ordering::AcqRel) != down {
+                    if let Some(app) = APP_HANDLE.get() {
+                        let _ = app.emit_to("main", "alt://state", down);
+                    }
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        });
+    }
+
+    pub fn uninstall() {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+fn alt_key_held() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        alt_key_hook::is_alt_held()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "windows")]
+            alt_key_hook::install(app.handle().clone());
+            Ok(())
+        })
         // 所有窗口（含运行时创建的浮动面板 / 预览 / 独立编辑 / 设置窗口）加载完成后注入拦截脚本
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
@@ -1302,8 +1368,11 @@ pub fn run() {
             load_palettes,
             save_palettes,
             write_clipboard_pixels,
-            read_clipboard_marker
+            read_clipboard_marker,
+            alt_key_held
         ])
         .run(tauri::generate_context!())
         .expect("Tilingo 应用启动失败");
+    #[cfg(target_os = "windows")]
+    alt_key_hook::uninstall();
 }

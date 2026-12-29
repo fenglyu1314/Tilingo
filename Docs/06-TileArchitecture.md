@@ -1,0 +1,114 @@
+# 06 单画布 + 智能对象 Tile 改造方案
+
+> 状态：**已落地**（决策 `D-055`～`D-058`，状态只在 `Docs/DecisionLog.md` 维护；原 `Docs/05-TileSystem.md` 的 `D-042`～`D-054` 中双文档与预览窗口退役相关条目由本方案修订；实施结果见 §5.1，未验证项见 §6）。
+> 依据：`Docs/DecisionLog.md`（D-002～D-054）、`Docs/05-TileSystem.md`、Godot 4 官方文档（`https://docs.godotengine.org/zh-cn/4.5/tutorials/2d/using_tilesets.html`、`https://docs.godotengine.org/zh-cn/latest/classes/class_tiledata.html`、`https://docs.godotengine.org/zh-cn/latest/classes/class_tileset.html`）、现行代码（工作区未提交重构与 HEAD 基线）。
+> 定位：绘画是软件核心，Tilemap 是附加功能，用于解决传统绘画软件无法观察自动地块拼贴效果的问题；主要服务 Godot 项目（含自研双网格系统）。
+
+## 1. 方案结论
+
+放弃「绘画文档 / Tile 文档」双文档、双工作区架构（现行工作区 `D-042`～`D-054` 的方向），回到**单一画布文档**：
+
+- 画布上建 Tile 图层即可放置多个 **tile 实例**，每个 tile 是类似 PS 智能对象的**子画布封装**（携带分层像素栈与一套地形配置）。
+- **一 tile 一归属**：每张 tile 只设置一套地形配置；需要不同配置时复制该 tile 再修改。
+- 右侧停靠区提供「Tile 集」块，创建、复制、管理当前画布的 tile，并编辑每张 tile 的地形配置与邻接位。
+- **独立 tilemap 窗口**引用画布上的 tile 对象，只读其合成后的 RGBA 做自动/手动拼贴预览；tileset 归属当前画布，不跨画布共享。
+
+与 Godot 的差别只在入口：Godot 是「图集 → 切分 tile → 配地形集」，本软件每个 tile 本身就是独立子画布，**没有切图步骤**，地形集由用户把画布中的 tile 按 `terrainSetId` 组合形成。
+
+## 2. 概念模型
+
+### 2.1 单一画布文档
+
+```
+CanvasDocument
+├─ 像素图层（PixelLayer，绘画核心）
+└─ Tile 图层（TileLayer）
+   └─ tile 实例 × N（智能对象：子画布 + 一套地形配置 + 摆放位置）
+```
+
+- 一文档一撤销栈；绘画文档不再拆分出独立 `TileDocument`。
+- Tile 图层内可放多个 tile 实例；画布与 tilemap 系统引用同一份 tile 对象。
+- 编辑单张 tile：经 `src/core/session.ts` 的 `EditSession` 借用 `src/paint/EditorPanel.tsx`，尺寸可锁定为该地形集的统一 tile 尺寸；写回同一文档撤销栈。
+
+### 2.2 tile 实例（智能对象）
+
+```
+Tile
+├─ 子画布 Surface（分层像素栈，含参考图图层规则）
+├─ terrainSetId   // 所属地形集（一 tile 一归属）
+├─ terrain        // 本格地形 id（Godot TileData.terrain）
+├─ peeringBits    // 各有效方向的邻接位：单值地形 id 或 -1（空白）
+└─ probability    // 变体概率（多张 tile 匹配同一邻域时随机选择）
+```
+
+- 像素内容对 tilemap 侧不可见：tilemap 只读取 `compositeSurface(tile.surface)` 的 W×H RGBA（排除参考图图层），与 `D-023` / `D-031` 一致。
+- 复用 `src/tiles/tileset/cache.ts` 的合成缓存与 `src/core/events.ts` 的 `SurfaceChange` 事件：tile 子画布原位改动时发脏区事件，缓存增量重合成并更新贴图集，tilemap 窗口刷新预览。
+- 方向单一：tilemap 与规则解算从不写回 tile 源像素。
+
+### 2.3 地形集与邻接位（Godot 单值口径）
+
+地形集由画布中 `terrainSetId` 相同的全部 tile 自然构成，配置包含 `mode` 与地形列表（草/泥/水等，各带 id、名称、标识色）。每个邻接位只填一个地形 id 或 `-1`（空白），**不做「每方向多地形集合」**（依据 Godot `TileData.set_terrain_peering_bit` 与 `https://docs.godotengine.org/zh-cn/4.5/tutorials/2d/using_tilesets.html` 的「地形邻接值」说明）。
+
+模式以 Godot 三种 `TerrainMode` 为 UI 口径，与现有 `src/tiles/autotile/model.ts:22` 的 `AutotileMode` 映射如下（语义接近但**不硬套**，实施时按 Godot 文档对齐位映射与归约规则）：
+
+| Godot `TerrainMode` | 邻域 | 现有 `AutotileMode` 参考 | 说明 |
+|---|---|---|---|
+| `MATCH_CORNERS_AND_SIDES`（3×3） | 8 邻位 | `blob` / `BLOB_BIT` | 4 边 + 4 角均参与；3×3 minimal 归约出 47 组 |
+| `MATCH_CORNERS`（2×2） | 4 角 | `dual-corner` / `DUAL_BIT` | 双网格 4 角 tile16 与 4 角匹配语义相近，但双网格限 2 地形、逻辑格为显示格顶点，需与自研 Godot 插件核对 |
+| `MATCH_SIDES`（3×3 minimal） | 4 边 + 受约束角 | `edge` / `EDGE_BIT` | 现有 `edge` 为纯 4 边，比 Godot `MATCH_SIDES` 更简 |
+
+现有 `src/tiles/autotile/model.ts:30` 的 `Predicate = 'same' | 'other' | 'any' | { terrain: TerrainId }` 与 `EMPTY_TERRAIN = -1`（`:12`）可表达 Godot 单值邻接位；`RuleTile.weight`（`:32`）对应 `TileData.probability`。实施方式为**由各 tile 的邻接位编译出规则表**，复用 `src/tiles/autotile/resolve.ts` 的邻域采样、匹配与增量重算，不另起一套解算器。
+
+### 2.4 tilemap 系统与双层
+
+- 独立窗口内的 tilemap 系统持有若干地形集配置与若干 Tilemap；**tileset 归属当前画布**，不跨画布共享。
+- 每个 Tilemap 可有若干层，按层区分模式（对应 `src/tiles/tilemap/model.ts:36` 的 `AutoTilemapLayer | ManualTilemapLayer`）：
+  - **自动地块层**：统一 tile/格尺寸，刷地形；按绑定地形集与各 tile 邻接位解算显示哪张 tile。自动 tile 尺寸应统一（建议画布级统一一个尺寸 `[待定]`）。
+  - **手动层**：直接刷单张 tile；尺寸可与自动层不同，用于道具类物件（如地面树木），按锚点对齐并支持翻转/旋转（`src/tiles/tilemap/model.ts:168` 的 `ManualCell` 已有 flip/rot，需补跨格尺寸与锚点）。
+- 同一张 tile 既可参与自动解算，也可在手动层单独放置（与 Godot 地形属性语义一致）。
+
+## 3. 架构与依赖方向
+
+```
+            ┌──────────────── ui / App.tsx（装配、停靠面板、独立窗口与 IPC 同步）
+            │
+   ┌────────┴────────┐
+ paint              tiles                 互不直接 import
+   │                 │
+   └────────┬────────┘
+          core（Surface / 合成 / 序列化 / 变更事件 / EditSession 契约）
+            │
+        renderer（共享 Atlas 与最近邻渲染）
+```
+
+- `src/core/`、`src/paint/` 保持分层；`tiles` 侧只依赖 `core` 与 `renderer`。
+- 只读像素桥：画布 tile 合成 RGBA → `Atlas` → tilemap 渲染；无反向写入。
+
+## 4. UI 形态与窗口同步
+
+- **画布右侧停靠「Tile 集」块**：接入既有停靠/浮动面板体系（HEAD 的 `src/ui/Panels.tsx`、`DockPanel.tsx`、`PanelWindow.tsx`），列出当前画布全部 tile；支持新建、复制、双击进入编辑会话，以及选中 tile 后编辑 `terrainSetId`、`terrain` 与 3×3/4 角邻接位（为每个方向刷草/泥/水或 `-1` 空白）与变体概率。
+- **独立 tilemap 窗口**：恢复 HEAD 的 `preview.html` / `src/preview/` 窗口框架与 `src/ipc/events.ts` 的 `emitTo`、`open_preview_window` 通道；窗口内渲染换用 `src/ui/tiles/TilemapView.tsx` + `Atlas` + `TileRenderer` 的自动拼接实现。
+- **同步方向**：主窗口为权威，持有画布文档（含 tile 子画布、地形配置与 tilemap 格数据）；tile 像素与配置变更经事件推送到 tilemap 窗口，窗口内的地形/放置操作回传主窗口落盘后广播，避免双写冲突。跨窗口延迟与内存开销 `[待验证]`（`L0-203`，需实测后给出条件与数据）。
+
+## 5. 与现行代码和决策的关系
+
+### 5.1 代码处置（不全部 revert，定向返工）
+
+| 处置 | 模块 |
+|---|---|
+| 保留 | `src/core/`、`src/paint/`、`src/renderer/`、`src/tiles/autotile/`（引擎）、`src/tiles/geometry/`、`src/tiles/tilemap/model.ts`、`src/ui/tiles/TilemapView.tsx` |
+| 改造 | `src/tiles/tileset/model.ts`（`Tile` 增加地形集/地形/邻接位/概率，取消独立 `Tileset` 容器）、`src/tiles/autotile/resolve.ts` 与 `presets.ts`（改由 tile 邻接位编译规则、对齐 Godot `TerrainMode`）、`src/tiles/document/model.ts`（取消独立 `TileDocument`）、`src/App.tsx`（回退单文档装配）、`src/ui/tiles/TilesetView.tsx`（改造成停靠面板） |
+| 恢复 | HEAD 的 `preview.html`、`src/preview/` 独立窗口框架、`src/ui/Panels.tsx` 的 tile 集停靠面板与 `src/ipc/events.ts` 跨窗口通道 |
+| 新增 | 逐 tile 邻接位编辑 UI；主窗口 ↔ tilemap 窗口同步协议 |
+
+### 5.2 受影响的既有决策
+
+主要影响 `D-005`（独立实例深拷贝 → 智能对象 + 引用）、`D-042`～`D-054` 中与双文档/双工作区、Tileset 统一持有、Tile 文档持久化与撤销、自动拼接模式口径、预览窗口退役相关的条目，以及 `D-002`/`D-003`/`D-006`/`D-009`/`D-010`/`D-011`/`D-023`/`D-030`/`D-031`/`D-032`/`D-034`/`D-035`/`D-041` 的修订说明。决策状态只在 `Docs/DecisionLog.md` 维护，本文档不修改状态。
+
+## 6. 待定与待验证
+
+- `[待验证]` 自研 Godot 双网格系统的「4 角逻辑格 = 显示格顶点、显示格 `(W+1)×(H+1)`」是否与 `src/tiles/autotile/resolve.ts:150` 的 `displaySize` 及 `Docs/05-TileSystem.md` §7.3 / `D-054` 一致。
+- `[待定]` 自动地块尺寸统一范围：画布级一个尺寸，还是每个自动层各自统一。
+- `[待定]` 手动层道具 tile 的跨格尺寸、锚点与翻转/旋转细则。
+- `[待验证]` 独立 tilemap 窗口与画布主窗口的同步延迟、内存与像素刷新开销（测试条件与数据待实测补充）。
+- `[待定]` 实施里程碑与分工顺序。

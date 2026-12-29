@@ -5,11 +5,16 @@ import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverIn
 import { isTauri, loadDocument, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
 import {
   bytesToBase64,
+  deserializeTilemaps,
   emitTilesUpdated,
+  listenCreateTilemap,
+  listenTilemapReady,
+  listenTilemapUpdate,
   openPreviewWindow,
   openSettingsWindow,
   emitSettingsSync,
   emitShortcutsSync,
+  serializeTilemaps,
   setMainTitle,
   type SerializedTileAsset,
   type SettingsUpdatePayload,
@@ -97,8 +102,8 @@ import {
 import { deserializeDocument, serializeDocument } from './model/serialize';
 import {
   type AffineMatrix, type BrushShape, type CanvasDocument, type CanvasLayer, type EditorTool, type FloatingPixels, type Id,
-  type PixelLayer, type RGBA, type SelectionMask, type SelectionMode, type SelectionRect, type TileInstance,
-  type TransformSession, type TransformSource, type ViewTransform,
+  type PixelLayer, type RGBA, type SelectionMask, type SelectionMode, type SelectionRect, type TerrainSetDef, type TileInstance,
+  type TileTerrainConfig, type TransformSession, type TransformSource, type ViewTransform,
 } from './types';
 
 interface ClipboardPixels extends TransformSource {
@@ -151,7 +156,7 @@ interface ImportQueueItem {
   centerWorld?: { x: number; y: number }; // 外部粘贴无坐标时的落点（视口中心）
 }
 import {
-  ContextMenu, DEFAULT_NEW_CANVAS_CUSTOM_BG, ModalDialog, NEW_CANVAS_BG_COLORS, NewCanvasDialog, NewTileDialog,
+  ContextMenu, DEFAULT_NEW_CANVAS_CUSTOM_BG, ModalDialog, NEW_CANVAS_BG_COLORS, NewCanvasDialog,
   type ContextMenuItem, type NewCanvasBgMode,
 } from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
@@ -159,6 +164,10 @@ import { MenuBar, type MenuGroup } from './ui/MenuBar';
 import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
 import { ExtractPaletteDialog, type ExtractTarget } from './ui/PaletteDialogs';
 import { StatusBar } from './ui/StatusBar';
+import { TerrainSetDialog } from './ui/tiles/TerrainSetDialog';
+import { NewTileDialog, type NewTileResult } from './ui/tiles/NewTileDialog';
+import { buildBlankDraft, buildTile16Drafts, findTemplateOrigin, templateGridPositions, type TileDraft } from './tiles/templates/model';
+import { createAutoLayer, createTilemap } from './tiles/tilemap/model';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
 import { TOOL_NAMES, ToolRail } from './ui/ToolRail';
 
@@ -214,6 +223,8 @@ export default function App() {
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(DEFAULT_SHORTCUTS);
   const shortcutsRef = useRef(shortcuts);
   shortcutsRef.current = shortcuts;
+  /** Windows 宿主 Alt 物理键权威状态；null 表示尚未收到宿主事件，回退 DOM 键盘状态 */
+  const nativeAltRef = useRef<boolean | null>(null);
   /** 提示文案中的按键名，随快捷键配置变化（D-033） */
   const keyLabel = (id: ShortcutId) => shortcutsRef.current[id] ?? '未设置';
   /** 选择工具拖动 / Alt 拖动产生的悬浮像素（D-032），退出选区状态写入前不进入文档 */
@@ -265,7 +276,8 @@ export default function App() {
   const [hoverInfo, setHoverInfo] = useState<HoverInfo>({ worldX: null, worldY: null, pixelX: null, pixelY: null });
   const [viewCommand, setViewCommand] = useState<ViewCommand | undefined>(undefined);
   const [transform, setTransform] = useState<TransformSession | null>(null);
-  const [dialog, setDialog] = useState<'new-canvas' | 'new-tile' | 'new-reference' | null>(null);
+  const [dialog, setDialog] = useState<'new-canvas' | 'new-tile' | 'new-reference' | 'terrain-set' | null>(null);
+  const [editingTerrainSetId, setEditingTerrainSetId] = useState<Id | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; tileId: Id } | null>(null);
   const [dockWidth, setDockWidth] = useState(300);
   const [dockOrder, setDockOrder] = useState<PanelId[]>(DEFAULT_DOCK_ORDER);
@@ -279,11 +291,9 @@ export default function App() {
   const [newCanvasHeight, setNewCanvasHeight] = useState('512');
   const [newCanvasBgMode, setNewCanvasBgMode] = useState<NewCanvasBgMode>('transparent');
   const [newCanvasCustomBg, setNewCanvasCustomBg] = useState<RGBA>(DEFAULT_NEW_CANVAS_CUSTOM_BG);
-  const [newTileName, setNewTileName] = useState('新瓦片');
-  const [newTileWidth, setNewTileWidth] = useState('32');
-  const [newTileHeight, setNewTileHeight] = useState('32');
-  const [newTileBgMode, setNewTileBgMode] = useState<NewCanvasBgMode>('custom');
-  const [newTileCustomBg, setNewTileCustomBg] = useState<RGBA>(DEFAULT_NEW_CANVAS_CUSTOM_BG);
+  const newTileName = '草泥';
+  const newTileBgMode: NewCanvasBgMode = 'custom';
+  const newTileCustomBg: RGBA = DEFAULT_NEW_CANVAS_CUSTOM_BG;
   const [newReferenceScale, setNewReferenceScale] = useState('2');
   const [dialogError, setDialogError] = useState('');
 
@@ -412,8 +422,16 @@ export default function App() {
       width: t.width,
       height: t.height,
       rgba: bytesToBase64(compositeCanvas(t)),
+      terrain: t.terrain,
     }));
-    void emitTilesUpdated({ tiles: assets, selectedTileId: tileId });
+    void emitTilesUpdated({
+      docId: target.id,
+      docName: target.name,
+      terrainSets: target.terrainSets,
+      tilemaps: serializeTilemaps(target.tilemaps),
+      tiles: assets,
+      selectedTileId: tileId,
+    });
   }, []);
 
   const selectTile = useCallback((id: Id | null) => {
@@ -421,6 +439,35 @@ export default function App() {
     const target = id && docRef.current ? getTileById(docRef.current, id) : undefined;
     if (target) setActiveTileLayerId(target.layers[target.layers.length - 1]?.id ?? null);
   }, []);
+
+  // 独立 tilemap 窗口就绪 / 回传地图修改（D-057）：主窗口为权威
+  useEffect(() => listenTilemapReady(() => broadcastTiles(docRef.current, activeTileId)), [broadcastTiles, activeTileId]);
+  useEffect(() => listenTilemapUpdate((payload) => {
+    const cur = docRef.current;
+    if (!cur || payload.docId !== cur.id) return;
+    const next: CanvasDocument = { ...cur, tilemaps: deserializeTilemaps(payload.tilemaps) };
+    commit(next);
+    broadcastTiles(next, activeTileId);
+  }), [commit, broadcastTiles, activeTileId]);
+  useEffect(() => listenCreateTilemap((payload) => {
+    const cur = docRef.current;
+    if (!cur || payload.docId !== cur.id) return;
+    const set = cur.terrainSets.find((s) => s.id === payload.terrainSetId);
+    if (!set) return;
+    const map = createTilemap({
+      name: payload.name,
+      geometry: 'ortho',
+      cellWidth: payload.cellWidth,
+      cellHeight: payload.cellHeight,
+      width: payload.width,
+      height: payload.height,
+    });
+    map.layers.push(createAutoLayer(map, set.id, '自动地块', set.baseTerrain));
+    const next: CanvasDocument = { ...cur, tilemaps: [...cur.tilemaps, map] };
+    commit(next);
+    broadcastTiles(next, activeTileId);
+    setStatus(`已新建 Tilemap「${map.name}」并绑定地形集「${set.name}」`);
+  }), [commit, broadcastTiles, activeTileId]);
 
   // 单独编辑的 Tile 不复存在（被删除、撤销到创建前、切换 / 关闭画布）时自动退出
   useEffect(() => {
@@ -495,12 +542,15 @@ export default function App() {
     setStatus('已关闭画布');
   }
 
-  function handleCreateTile() {
+  function handleCreateTile(result: NewTileResult) {
     if (!doc) return;
-    const w = Number(newTileWidth);
-    const h = Number(newTileHeight);
-    if (!Number.isInteger(w) || w < 1 || w > 1024 || !Number.isInteger(h) || h < 1 || h > 1024) {
-      setDialogError('Tile 宽高需为 1–1024 的整数像素');
+    const { set } = result;
+    let drafts: TileDraft[];
+    if (result.kind === 'tile16') drafts = buildTile16Drafts(set, result.name);
+    else if (result.kind === 'blank') drafts = [buildBlankDraft(set, result.name, result.background)];
+    else drafts = result.imported?.drafts ?? [];
+    if (!drafts.length) {
+      setDialogError('请先选择 PNG 模板图片');
       return;
     }
     const next = cloneDocument(doc);
@@ -509,17 +559,57 @@ export default function App() {
       layer = createTileLayer();
       next.layers.push(layer);
     }
-    const bg = newTileBgMode === 'custom' ? newTileCustomBg : NEW_CANVAS_BG_COLORS[newTileBgMode];
-    const tile = createTileInstance(w, h, newTileName.trim() || '新瓦片', 8, 8, doc.gridSize, bg);
-    layer.tiles.push(tile); // 默认按创建顺序
+    const existing = layer.tiles.map((t) => ({ x: t.x, y: t.y, width: t.width, height: t.height }));
+    const origin = findTemplateOrigin(existing);
+    const positions = templateGridPositions(drafts.length, set.tileWidth, set.tileHeight, origin.x, origin.y, 4, 0);
+    const created = drafts.map((d, i) => {
+      const pos = positions[i];
+      const tile = createTileInstance(set.tileWidth, set.tileHeight, d.name, pos.x, pos.y, doc.gridSize);
+      tile.layers[0].rgba = new Uint8ClampedArray(d.rgba);
+      tile.terrain = { ...d.terrain, peeringBits: { ...d.terrain.peeringBits } };
+      layer.tiles.push(tile);
+      return tile;
+    });
     commit(next);
     setActiveLayerId(layer.id);
-    setActiveTileId(tile.id);
-    setActiveTileLayerId(tile.layers[0]?.id ?? null);
+    setActiveTileId(created[0].id);
+    setActiveTileLayerId(created[0].layers[0]?.id ?? null);
     setDialog(null);
     setDialogError('');
-    setStatus(`已创建 ${tile.name} (${w}×${h})`);
-    broadcastTiles(next, tile.id);
+    setStatus(`已按模板创建 ${created.length} 张 ${set.tileWidth}×${set.tileHeight} Tile（4×4 排布）`);
+    broadcastTiles(next, created[0].id);
+  }
+
+  function handleTerrainChange(tileId: Id, config: TileTerrainConfig) {
+    if (!doc) return;
+    const next = cloneDocument(doc);
+    for (const layer of next.layers) {
+      if (layer.type !== 'tile') continue;
+      const target = layer.tiles.find((t) => t.id === tileId);
+      if (target) target.terrain = { ...config, peeringBits: { ...config.peeringBits } };
+    }
+    commit(next);
+    broadcastTiles(next, activeTileId);
+  }
+
+  function handleManageTerrainSets(setId: Id | null = null) {
+    if (!doc) return;
+    setEditingTerrainSetId(setId);
+    setDialog('terrain-set');
+  }
+
+  function handleSaveTerrainSet(set: TerrainSetDef) {
+    if (!doc) return;
+    const exists = doc.terrainSets.some((s) => s.id === set.id);
+    const next: CanvasDocument = {
+      ...cloneDocument(doc),
+      terrainSets: exists ? doc.terrainSets.map((s) => (s.id === set.id ? set : s)) : [...doc.terrainSets, set],
+    };
+    commit(next);
+    broadcastTiles(next, activeTileId);
+    setDialog(null);
+    setEditingTerrainSetId(null);
+    setStatus(`${exists ? '已更新' : '已创建'}地形集「${set.name}」`);
   }
 
   function handleCloneTile() {
@@ -569,6 +659,17 @@ export default function App() {
     if (isolatedTileRef.current) handleEnterTileIsolation(tileId);
     else selectTile(tileId);
   }
+
+  // 独立 tilemap 窗口请求编辑某张 tile：切到主窗口的隔离编辑模式
+  const enterTileIsolationRef = useRef(handleEnterTileIsolation);
+  enterTileIsolationRef.current = handleEnterTileIsolation;
+  useEffect(() => {
+    if (!isTauri()) return;
+    let dispose: (() => void) | null = null;
+    void listen<{ tilesetId: Id; tileId: Id }>('tilemap://edit-tile', (e) => enterTileIsolationRef.current(e.payload.tileId))
+      .then((fn) => { dispose = fn; });
+    return () => dispose?.();
+  }, []);
 
   function handleExitTileIsolation() {
     if (!isolatedTileRef.current) return;
@@ -1444,9 +1545,10 @@ export default function App() {
       allowTileLayer: !iso,
       tiles: current ? allTiles(current).map((t) => ({
         id: t.id, name: t.name, width: t.width, height: t.height,
-        rgbaBase64: bytesToBase64(compositeCanvas(t)), active: t.id === activeTileId,
+        rgbaBase64: bytesToBase64(compositeCanvas(t)), active: t.id === activeTileId, terrain: t.terrain,
       })) : [],
       activeTileId,
+      terrainSets: current?.terrainSets ?? [],
       foreground,
       background,
       palette: paletteSnapshot(paletteLib),
@@ -1894,9 +1996,44 @@ export default function App() {
   }
 
   useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    // 宿主级 Alt 物理状态为权威：绕开 WebView2 对 Alt 系统键的 keydown 延迟与 keyup 丢失
+    const applyNativeAlt = (held: boolean) => {
+      nativeAltRef.current = held;
+      const sc = shortcutsRef.current;
+      if (sc['hold.pan'] === 'Alt') setSpaceHeld(held);
+      if (sc['hold.tempSelect'] === 'Alt') setTempSelect(held);
+      if (sc['hold.tempPicker'] === 'Alt') {
+        setTempPicker(held && supportsTempPicker(toolRef.current) && canPaintRef.current);
+      }
+    };
+    void listen<boolean>('alt://state', (e) => applyNativeAlt(e.payload)).then((fn) => {
+      if (cancelled) fn(); else unlisten = fn;
+    });
+    // 失焦期间可能漏收宿主事件：仅在已收到过宿主事件（宿主权威可用）时按物理状态同步，
+    // 否则不启用宿主权威，避免屏蔽 DOM 快捷键路径
+    const onFocus = () => {
+      if (nativeAltRef.current === null) return;
+      void invoke<boolean>('alt_key_held').then((held) => {
+        if (!cancelled && document.hasFocus()) applyNativeAlt(held);
+      }).catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
+  useEffect(() => {
     // 按住型临时键松开检测：绑定为修饰键时，事件里该修饰键不再按下即视为松开
     const holdReleased = (binding: string | null, e: KeyboardEvent) =>
       !!binding && (holdBindingFromEvent(e) === binding || (isModifierName(binding) && !isModifierHeld(binding, e)));
+    // 绑定为 Alt 且已收到宿主权威状态时，DOM 的 Alt 事件仅作辅助，不覆盖权威状态
+    const nativeManaged = (binding: string | null) => binding === 'Alt' && nativeAltRef.current !== null;
 
     const onKeyDown = (e: KeyboardEvent) => {
       // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
@@ -1906,7 +2043,7 @@ export default function App() {
       const sc = shortcutsRef.current;
       // 临时抓手按住键（D-033，默认空格）：变换中或无画布时也保持平移响应
       const pan = sc['hold.pan'];
-      if (pan && holdBindingFromEvent(e) === pan) { e.preventDefault(); setSpaceHeld(true); }
+      if (pan && !nativeManaged(pan) && holdBindingFromEvent(e) === pan) { e.preventDefault(); setSpaceHeld(true); }
       if (!docRef.current) return;
       const cmd = commandBindingFromEvent(e);
       const is = (id: ShortcutId) => !!cmd && cmd === sc[id];
@@ -1926,8 +2063,9 @@ export default function App() {
       // 按住型临时键（D-033）：临时选择 / 上色工具下临时吸管
       const hold = holdBindingFromEvent(e);
       if (hold) {
-        if (hold === sc['hold.tempSelect']) { e.preventDefault(); setTempSelect(true); }
-        if (hold === sc['hold.tempPicker'] && supportsTempPicker(toolRef.current) && canPaintRef.current) { e.preventDefault(); setTempPicker(true); }
+        if (hold === sc['hold.tempSelect'] && !nativeManaged(sc['hold.tempSelect'])) { e.preventDefault(); setTempSelect(true); }
+        if (hold === sc['hold.tempPicker'] && !nativeManaged(sc['hold.tempPicker'])
+          && supportsTempPicker(toolRef.current) && canPaintRef.current) { e.preventDefault(); setTempPicker(true); }
       }
       if (!cmd) return;
       const paint = canPaintRef.current;
@@ -1964,26 +2102,32 @@ export default function App() {
       else handled = false;
       if (handled) {
         e.preventDefault();
-        if (!keepTempSelect) { setTempSelect(false); setTempPicker(false); }
+        if (!keepTempSelect) {
+          const altHeld = nativeAltRef.current === true;
+          setTempSelect(nativeManaged(sc['hold.tempSelect']) ? altHeld : false);
+          setTempPicker(nativeManaged(sc['hold.tempPicker'])
+            ? altHeld && supportsTempPicker(toolRef.current) && canPaintRef.current : false);
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Alt') e.preventDefault();
       const sc = shortcutsRef.current;
       const pan = sc['hold.pan'];
-      if (pan && (holdBindingFromEvent(e) === pan || (isModifierName(pan) && !isModifierHeld(pan, e)))) setSpaceHeld(false);
-      if (holdReleased(sc['hold.tempSelect'], e)) setTempSelect(false);
-      if (holdReleased(sc['hold.tempPicker'], e)) setTempPicker(false);
+      if (pan && !nativeManaged(pan)
+        && (holdBindingFromEvent(e) === pan || (isModifierName(pan) && !isModifierHeld(pan, e)))) setSpaceHeld(false);
+      if (!nativeManaged(sc['hold.tempSelect']) && holdReleased(sc['hold.tempSelect'], e)) setTempSelect(false);
+      if (!nativeManaged(sc['hold.tempPicker']) && holdReleased(sc['hold.tempPicker'], e)) setTempPicker(false);
     };
     const clearHolds = () => { setSpaceHeld(false); setTempSelect(false); setTempPicker(false); };
     const onVisibility = () => { if (document.hidden) clearHolds(); };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', clearHolds);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', clearHolds);
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -2234,6 +2378,8 @@ export default function App() {
           case 'clone-tile': handleCloneTile(); break;
           case 'delete-tile': handleDeleteTile(); break;
           case 'isolate-tile': handleEnterTileIsolation(a.id); break;
+          case 'set-terrain': handleTerrainChange(a.id, a.terrain); break;
+          case 'manage-terrain-sets': handleManageTerrainSets(); break;
         }
       } else if (a.panel === 'palette') {
         handlePaletteAction(a);
@@ -2391,6 +2537,7 @@ export default function App() {
     {
       label: '瓦片',
       items: [
+        { label: '地形集…', action: () => handleManageTerrainSets(), disabled: !doc },
         { label: '新建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
         isolatedTile
           ? { label: '返回父画布', action: handleExitTileIsolation }
@@ -2592,14 +2739,22 @@ export default function App() {
             </DockPanel>
             );
             if (panel === 'tiles') return (
-            <DockPanel key={panel} {...common} title="Tile 集" actions={<button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>+ 新建</button>}>
+            <DockPanel key={panel} {...common} title="Tile 集" actions={(
+              <>
+                <button type="button" className="small-btn" disabled={!doc} onClick={() => handleManageTerrainSets()}>地形集</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>+ 新建</button>
+              </>
+            )}>
               <TileSetPanel
                 tiles={doc ? allTiles(doc) : []}
                 activeTileId={activeTileId}
+                terrainSets={doc?.terrainSets ?? []}
                 onSelectTile={handlePanelSelectTile}
                 onEnterEdit={handleEnterTileIsolation}
                 onAddTile={() => { setDialogError(''); setDialog('new-tile'); }}
                 onContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
+                onTerrainChange={handleTerrainChange}
+                onManageTerrainSets={() => handleManageTerrainSets()}
               />
             </DockPanel>
             );
@@ -2663,18 +2818,22 @@ export default function App() {
       )}
       {dialog === 'new-tile' && (
         <NewTileDialog
-          name={newTileName}
-          width={newTileWidth}
-          height={newTileHeight}
-          bgMode={newTileBgMode}
-          customBg={newTileCustomBg}
-          error={dialogError}
-          onNameChange={setNewTileName}
-          onSizeChange={(w, h) => { setNewTileWidth(w); setNewTileHeight(h); }}
-          onBgModeChange={setNewTileBgMode}
-          onCustomBgChange={setNewTileCustomBg}
+          terrainSets={doc?.terrainSets ?? []}
+          initialSetId={activeTile?.terrain?.terrainSetId ?? doc?.terrainSets[0]?.id ?? null}
+          defaultName={newTileName}
+          defaultBgMode={newTileBgMode}
+          defaultCustomBg={newTileCustomBg}
+          onSave={handleCreateTile}
           onCancel={() => setDialog(null)}
-          onConfirm={handleCreateTile}
+          onManageTerrainSets={() => handleManageTerrainSets()}
+        />
+      )}
+      {dialog === 'terrain-set' && (
+        <TerrainSetDialog
+          doc={doc}
+          initialSet={doc?.terrainSets.find((s) => s.id === editingTerrainSetId) ?? null}
+          onSave={handleSaveTerrainSet}
+          onCancel={() => { setDialog(null); setEditingTerrainSetId(null); }}
         />
       )}
       {dialog === 'new-reference' && (

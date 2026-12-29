@@ -77,6 +77,39 @@ export interface CanvasBase<L = PixelLayer> {
   layers: L[]; // 栈序：底 → 顶
 }
 
+import type { AutotileMode, TerrainId } from './tiles/autotile/model';
+import type { SampleKey } from './tiles/geometry';
+import type { Tilemap } from './tiles/tilemap/model';
+
+export type { TerrainId };
+
+/** 一 tile 一归属的地形配置（D-055 / D-056）：Godot 单值邻接位 */
+export interface TileTerrainConfig {
+  terrainSetId: Id;
+  terrain: TerrainId;
+  /** 各方向邻接位：地形 id 或 -1（空白），未列出视为任意 */
+  peeringBits: Partial<Record<SampleKey, TerrainId>>;
+  probability: number;
+}
+
+/** 地形定义：id 稳定不复用，删除后留空；颜色供邻接位编辑、tilemap 色板与高亮共用 */
+export interface TerrainDef {
+  id: TerrainId;
+  name: string;
+  color: RGBA;
+}
+
+/** 地形集定义（Godot TerrainMode 口径，画布级；tile 由 terrainSetId 组合形成） */
+export interface TerrainSetDef {
+  id: Id;
+  name: string;
+  mode: AutotileMode;
+  terrains: TerrainDef[];
+  baseTerrain: TerrainId;
+  tileWidth: number;
+  tileHeight: number;
+}
+
 export interface TileLayer {
   id: Id;
   name: string;
@@ -88,19 +121,24 @@ export interface TileLayer {
 
 export type CanvasLayer = PixelLayer | TileLayer;
 
-/** Tile 实例 = 带实例封装的子画布 */
+/** Tile 实例 = 智能对象：带地形配置的子画布封装（D-055） */
 export interface TileInstance extends CanvasBase<PixelLayer> {
   id: Id;
   name: string;
   x: number; // 在父画布中的位置（像素）
   y: number;
   createdAt: number; // 默认创建顺序排序依据
+  terrain?: TileTerrainConfig;
 }
 
 export interface CanvasDocument extends CanvasBase<CanvasLayer> {
   id: Id;
   name: string;
   savePath: string;
+  /** 画布级地形集定义 */
+  terrainSets: TerrainSetDef[];
+  /** 归属画布的 Tilemap 数据，供独立 tilemap 窗口预览与编辑 */
+  tilemaps: Tilemap[];
 }
 
 export type EditorTool = 'select' | 'marquee' | 'bucket' | 'hand' | 'brush' | 'line' | 'picker' | 'eraser' | 'transform';

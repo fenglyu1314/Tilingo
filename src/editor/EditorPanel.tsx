@@ -993,7 +993,10 @@ export function EditorPanel(props: EditorPanelProps) {
 
     // 可编辑范围内绘制（画布 W×H，单独编辑时为 Tile 矩形）；目标由当前唯一激活图层决定
     if (!inEditBounds(wx, wy)) return;
-    if (effectiveTool === 'picker') {
+    // 指针事件自带修饰键状态：即使临时态尚未同步，按住 Alt 也即时按吸管取色
+    const pickerNow = effectiveTool === 'picker'
+      || (e.altKey && getShortcuts()['hold.tempPicker'] === 'Alt' && supportsTempPicker(effectiveTool) && canPaint);
+    if (pickerNow) {
       const picked = pickCanvasColor(wx, wy, hit);
       if (picked) p.onPickColor([picked[0], picked[1], picked[2], picked[3]], colorSource);
       return;

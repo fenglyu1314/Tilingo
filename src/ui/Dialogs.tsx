@@ -267,10 +267,6 @@ export function NewCanvasDialog(props: NewCanvasDialogProps) {
 }
 
 /** 新建 Tile 专用模态对话框：Tile 尺寸预设、宽高输入与背景快捷选项（D-041） */
-export function NewTileDialog(props: NewCanvasDialogProps) {
-  return <NewSurfaceDialog {...props} title="新建 Tile（独立子画布）" confirmLabel="创建 Tile" sizePresets={TILE_SIZE_PRESETS} radioName="new-tile-bg" />;
-}
-
 export interface ContextMenuItem {
   label: string;
   action?: () => void;

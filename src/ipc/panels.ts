@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo } from '@tauri-apps/api/event';
 import type { PaletteSnapshot, PaletteSortMode } from '../model/palette';
-import type { Id, LayerRole, RGBA } from '../types';
+import type { Id, LayerRole, RGBA, TerrainSetDef, TileTerrainConfig } from '../types';
 import { isTauri } from './commands';
 
 export type PanelId = 'color' | 'layers' | 'tiles' | 'palette';
@@ -35,6 +35,7 @@ export interface PanelTileSnapshot {
   height: number;
   rgbaBase64: string;
   active: boolean;
+  terrain?: TileTerrainConfig;
 }
 
 export interface PanelSyncPayload {
@@ -47,6 +48,7 @@ export interface PanelSyncPayload {
   allowTileLayer?: boolean;
   tiles: PanelTileSnapshot[];
   activeTileId: Id | null;
+  terrainSets: TerrainSetDef[];
   foreground: RGBA;
   background: RGBA;
   /** 调色板库快照（D-037） */
@@ -77,6 +79,8 @@ export type PanelAction =
   | { panel: 'tiles'; action: 'clone-tile' }
   | { panel: 'tiles'; action: 'delete-tile' }
   | { panel: 'tiles'; action: 'isolate-tile'; id: Id }
+  | { panel: 'tiles'; action: 'set-terrain'; id: Id; terrain: TileTerrainConfig }
+  | { panel: 'tiles'; action: 'manage-terrain-sets' }
   | { panel: 'palette'; action: 'set-foreground' | 'set-background'; color: RGBA }
   | { panel: 'palette'; action: 'select-palette'; id: Id }
   | { panel: 'palette'; action: 'create-palette' | 'duplicate-palette' | 'rename-palette' | 'delete-palette' | 'reset-palette' }

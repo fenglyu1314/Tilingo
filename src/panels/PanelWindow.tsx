@@ -16,6 +16,7 @@ import {
 } from '../ipc/panels';
 import { Icon } from '../ui/icons';
 import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag } from '../ui/Panels';
+import { TileTerrainEditor } from '../ui/tiles/TileTerrainEditor';
 
 function Thumb({ rgba, width, height, smooth = false }: { rgba: string; width: number; height: number; smooth?: boolean }) {
   return (
@@ -176,6 +177,12 @@ export function PanelWindow() {
               <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'clone-tile' })}>复制</button>
               <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'delete-tile' })}>删除</button>
             </div>
+            <TileTerrainEditor
+              tile={(state?.tiles ?? []).find((t) => t.active) ?? null}
+              terrainSets={state?.terrainSets ?? []}
+              onChange={(id, terrain) => send({ panel: 'tiles', action: 'set-terrain', id, terrain })}
+              onManageTerrainSets={() => send({ panel: 'tiles', action: 'manage-terrain-sets' })}
+            />
             <div className="panel-hint">单击选中 · 双击单独编辑</div>
           </>
         )}

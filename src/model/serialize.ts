@@ -1,4 +1,8 @@
-import type { CanvasDocument, CanvasLayer, Id, LayerRole, PixelLayer, TileInstance, TileLayer } from '../types';
+import type { AutotileMode, TerrainId } from '../tiles/autotile/model';
+import type { GridKind } from '../tiles/geometry';
+import type { ManualCell, Tilemap, TilemapLayer } from '../tiles/tilemap/model';
+import { migrateTerrainSet } from '../tiles/terrain/model';
+import type { CanvasDocument, CanvasLayer, Id, LayerRole, PixelLayer, RGBA, TerrainDef, TileInstance, TileLayer, TileTerrainConfig } from '../types';
 
 interface SerializedPixelLayer {
   id: Id;
@@ -13,13 +17,11 @@ interface SerializedPixelLayer {
   rgba: string;
 }
 
-interface SerializedTileLayer {
-  id: Id;
-  name: string;
-  type: 'tile';
-  visible: boolean;
-  opacity: number;
-  tiles: SerializedTile[];
+interface SerializedTileTerrainConfig {
+  terrainSetId: Id;
+  terrain: TerrainId;
+  peeringBits: Record<string, TerrainId>;
+  probability: number;
 }
 
 interface SerializedTile {
@@ -33,13 +35,55 @@ interface SerializedTile {
   gridSize: number;
   showGrid: boolean;
   layers: SerializedPixelLayer[];
+  terrain?: SerializedTileTerrainConfig;
+}
+
+interface SerializedTileLayer {
+  id: Id;
+  name: string;
+  type: 'tile';
+  visible: boolean;
+  opacity: number;
+  tiles: SerializedTile[];
+}
+
+interface SerializedTerrainSetDef {
+  id: Id;
+  name: string;
+  mode: AutotileMode;
+  terrains?: TerrainDef[];
+  terrainNames?: string[]; // v4 及以前：下标即地形 id
+  baseTerrain?: TerrainId;
+  tileWidth: number;
+  tileHeight: number;
+}
+
+interface SerializedTilemapLayer {
+  id: Id;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  tilesetId: Id;
+  mode: 'auto' | 'manual';
+  cells: number[] | (ManualCell | null)[];
+}
+
+interface SerializedTilemap {
+  id: Id;
+  name: string;
+  geometry: GridKind;
+  cellWidth: number;
+  cellHeight: number;
+  width: number;
+  height: number;
+  layers: SerializedTilemapLayer[];
 }
 
 type SerializedCanvasLayer = SerializedPixelLayer | SerializedTileLayer;
 
 interface SerializedDocument {
   format: 'tilingo-canvas';
-  version: 2 | 3;
+  version: 2 | 3 | 4 | 5;
   id: Id;
   name: string;
   savePath: string;
@@ -48,6 +92,8 @@ interface SerializedDocument {
   gridSize: number;
   showGrid: boolean;
   layers: SerializedCanvasLayer[];
+  terrainSets?: SerializedTerrainSetDef[];
+  tilemaps?: SerializedTilemap[];
 }
 
 function bytesToBase64(bytes: Uint8ClampedArray): string {
@@ -62,7 +108,7 @@ function bytesToBase64(bytes: Uint8ClampedArray): string {
 function base64ToBytes(base64: string): Uint8ClampedArray {
   const binary = atob(base64);
   const bytes = new Uint8ClampedArray(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
 
@@ -75,11 +121,17 @@ function encodePixelLayer(layer: PixelLayer): SerializedPixelLayer {
   };
 }
 
+function encodeTileTerrain(t: TileTerrainConfig | undefined): SerializedTileTerrainConfig | undefined {
+  if (!t) return undefined;
+  return { terrainSetId: t.terrainSetId, terrain: t.terrain, peeringBits: { ...t.peeringBits }, probability: t.probability };
+}
+
 function encodeTile(tile: TileInstance): SerializedTile {
   return {
     id: tile.id, name: tile.name, x: tile.x, y: tile.y, createdAt: tile.createdAt,
     width: tile.width, height: tile.height, gridSize: tile.gridSize, showGrid: tile.showGrid,
     layers: tile.layers.map(encodePixelLayer),
+    terrain: encodeTileTerrain(tile.terrain),
   };
 }
 
@@ -88,6 +140,14 @@ function encodeCanvasLayer(layer: CanvasLayer): SerializedCanvasLayer {
   return {
     id: layer.id, name: layer.name, type: 'tile', visible: layer.visible,
     opacity: layer.opacity, tiles: layer.tiles.map(encodeTile),
+  };
+}
+
+function encodeTilemapLayer(layer: TilemapLayer): SerializedTilemapLayer {
+  return {
+    id: layer.id, name: layer.name, visible: layer.visible, opacity: layer.opacity,
+    tilesetId: layer.tilesetId, mode: layer.mode,
+    cells: layer.mode === 'auto' ? Array.from(layer.cells) : layer.cells,
   };
 }
 
@@ -103,11 +163,22 @@ function decodePixelLayer(data: SerializedPixelLayer): PixelLayer {
   };
 }
 
+function decodeTileTerrain(data: SerializedTileTerrainConfig | undefined): TileTerrainConfig | undefined {
+  if (!data || typeof data.terrainSetId !== 'string') return undefined;
+  return {
+    terrainSetId: data.terrainSetId,
+    terrain: Number(data.terrain),
+    peeringBits: data.peeringBits ? { ...data.peeringBits } : {},
+    probability: Math.max(0, Number(data.probability) || 1),
+  };
+}
+
 function decodeTile(data: SerializedTile): TileInstance {
   return {
     id: data.id, name: data.name, x: data.x, y: data.y, createdAt: data.createdAt,
     width: data.width, height: data.height, gridSize: data.gridSize, showGrid: data.showGrid,
     layers: data.layers.map(decodePixelLayer),
+    terrain: decodeTileTerrain(data.terrain),
   };
 }
 
@@ -120,10 +191,33 @@ function decodeCanvasLayer(data: SerializedCanvasLayer): CanvasLayer {
   return layer;
 }
 
+function decodeTilemapLayer(data: SerializedTilemapLayer, width: number, height: number): TilemapLayer {
+  const base = { id: data.id, name: data.name, visible: data.visible, opacity: data.opacity, tilesetId: data.tilesetId };
+  if (data.mode === 'manual') {
+    const cells = new Array<ManualCell | null>(width * height).fill(null);
+    const src = Array.isArray(data.cells) ? data.cells as (ManualCell | null)[] : [];
+    for (let i = 0; i < Math.min(cells.length, src.length); i++) cells[i] = src[i] ? { ...src[i]! } : null;
+    return { ...base, mode: 'manual', cells };
+  }
+  const cells = new Int16Array(width * height).fill(-1);
+  const src = Array.isArray(data.cells) ? data.cells as number[] : [];
+  for (let i = 0; i < Math.min(cells.length, src.length); i++) cells[i] = Number(src[i]) || 0;
+  return { ...base, mode: 'auto', cells };
+}
+
+function decodeTilemap(data: SerializedTilemap): Tilemap {
+  return {
+    id: data.id, name: data.name, geometry: data.geometry,
+    cellWidth: data.cellWidth, cellHeight: data.cellHeight,
+    width: data.width, height: data.height,
+    layers: (data.layers ?? []).map((l) => decodeTilemapLayer(l, data.width, data.height)),
+  };
+}
+
 export function serializeDocument(doc: CanvasDocument): string {
   const payload: SerializedDocument = {
     format: 'tilingo-canvas',
-    version: 3,
+    version: 5,
     id: doc.id,
     name: doc.name,
     savePath: doc.savePath,
@@ -132,13 +226,20 @@ export function serializeDocument(doc: CanvasDocument): string {
     gridSize: doc.gridSize,
     showGrid: doc.showGrid,
     layers: doc.layers.map(encodeCanvasLayer),
+    terrainSets: doc.terrainSets.map((ts) => ({ ...ts, terrains: ts.terrains.map((t) => ({ ...t, color: [...t.color] as RGBA })) })),
+    tilemaps: doc.tilemaps.map((m) => ({
+      id: m.id, name: m.name, geometry: m.geometry,
+      cellWidth: m.cellWidth, cellHeight: m.cellHeight,
+      width: m.width, height: m.height,
+      layers: m.layers.map(encodeTilemapLayer),
+    })),
   };
   return JSON.stringify(payload);
 }
 
 export function deserializeDocument(json: string): CanvasDocument {
   const data = JSON.parse(json) as SerializedDocument;
-  if (data.format !== 'tilingo-canvas' || (data.version !== 2 && data.version !== 3)) {
+  if (data.format !== 'tilingo-canvas' || ![2, 3, 4, 5].includes(data.version)) {
     throw new Error('不支持的画布格式或版本');
   }
   return {
@@ -150,5 +251,7 @@ export function deserializeDocument(json: string): CanvasDocument {
     gridSize: data.gridSize,
     showGrid: data.showGrid,
     layers: data.layers.map(decodeCanvasLayer),
+    terrainSets: (data.terrainSets ?? []).map((ts) => migrateTerrainSet(ts)),
+    tilemaps: (data.tilemaps ?? []).map(decodeTilemap),
   };
 }

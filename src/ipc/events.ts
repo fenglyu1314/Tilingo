@@ -1,8 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
-import { emitTo } from '@tauri-apps/api/event';
+import { emitTo, listen } from '@tauri-apps/api/event';
 import { isTauri } from './commands';
 import type { AppSettings } from './settings';
 import type { ShortcutMap } from './shortcuts';
+import type { GridKind } from '../tiles/geometry';
+import type { ManualCell, Tilemap, TilemapLayer } from '../tiles/tilemap/model';
+import type { Id, TerrainSetDef, TileTerrainConfig } from '../types';
 
 export interface SerializedTileAsset {
   id: string;
@@ -10,11 +13,88 @@ export interface SerializedTileAsset {
   width: number;
   height: number;
   rgba: string; // base64 of composited RGBA
+  terrain?: TileTerrainConfig;
+}
+
+export interface SerializedTilemapLayer {
+  id: Id;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  tilesetId: Id;
+  mode: 'auto' | 'manual';
+  cells: number[] | (ManualCell | null)[];
+}
+
+export interface SerializedTilemap {
+  id: Id;
+  name: string;
+  geometry: GridKind;
+  cellWidth: number;
+  cellHeight: number;
+  width: number;
+  height: number;
+  layers: SerializedTilemapLayer[];
+}
+
+/** JSON 安全的 Tilemap 序列化（Int16Array → number[]，供 Tauri emitTo） */
+export function serializeTilemaps(maps: Tilemap[]): SerializedTilemap[] {
+  return maps.map((m) => ({
+    id: m.id, name: m.name, geometry: m.geometry,
+    cellWidth: m.cellWidth, cellHeight: m.cellHeight,
+    width: m.width, height: m.height,
+    layers: m.layers.map((l) => ({
+      id: l.id, name: l.name, visible: l.visible, opacity: l.opacity,
+      tilesetId: l.tilesetId, mode: l.mode,
+      cells: l.mode === 'auto' ? Array.from(l.cells) : l.cells,
+    })),
+  }));
+}
+
+export function deserializeTilemaps(maps: SerializedTilemap[]): Tilemap[] {
+  return maps.map((m) => ({
+    id: m.id, name: m.name, geometry: m.geometry,
+    cellWidth: m.cellWidth, cellHeight: m.cellHeight,
+    width: m.width, height: m.height,
+    layers: m.layers.map((l): TilemapLayer => {
+      const base = { id: l.id, name: l.name, visible: l.visible, opacity: l.opacity, tilesetId: l.tilesetId };
+      if (l.mode === 'manual') {
+        const cells = new Array<ManualCell | null>(m.width * m.height).fill(null);
+        const src = (l.cells as (ManualCell | null)[]) ?? [];
+        for (let i = 0; i < Math.min(cells.length, src.length); i++) cells[i] = src[i] ? { ...src[i]! } : null;
+        return { ...base, mode: 'manual', cells };
+      }
+      const cells = new Int16Array(m.width * m.height).fill(-1);
+      const src = (l.cells as number[]) ?? [];
+      for (let i = 0; i < Math.min(cells.length, src.length); i++) cells[i] = Number(src[i]) || 0;
+      return { ...base, mode: 'auto', cells };
+    }),
+  }));
 }
 
 export interface TilesUpdatedPayload {
+  docId: Id;
+  docName: string;
+  terrainSets: TerrainSetDef[];
+  tilemaps: SerializedTilemap[];
   tiles: SerializedTileAsset[];
   selectedTileId: string | null;
+}
+
+export interface TilemapUpdatePayload {
+  docId: Id;
+  tilemaps: SerializedTilemap[];
+}
+
+/** tilemap 窗口 → 主窗口：新建 Tilemap（地形集与 Tilemap 解耦，仍由主窗口落盘） */
+export interface CreateTilemapPayload {
+  docId: Id;
+  name: string;
+  width: number;
+  height: number;
+  cellWidth: number;
+  cellHeight: number;
+  terrainSetId: Id;
 }
 
 export function bytesToBase64(bytes: Uint8ClampedArray): string {
@@ -83,4 +163,48 @@ export async function emitSettingsReady(): Promise<void> {
 
 export async function emitTilesUpdated(payload: TilesUpdatedPayload): Promise<void> {
   if (isTauri()) await emitTo('preview', 'tiles://updated', payload);
+}
+
+/** tilemap 窗口 → 主窗口：提交地图格修改（主窗口落盘后重新广播） */
+export async function emitTilemapUpdate(payload: TilemapUpdatePayload): Promise<void> {
+  if (isTauri()) await emitTo('main', 'tilemap://update', payload);
+}
+
+/** tilemap 窗口就绪后请求主窗口推送当前快照 */
+export async function emitTilemapReady(): Promise<void> {
+  if (isTauri()) await emitTo('main', 'tilemap://ready');
+}
+
+export async function emitCreateTilemap(payload: CreateTilemapPayload): Promise<void> {
+  if (isTauri()) await emitTo('main', 'tilemap://create-tilemap', payload);
+}
+
+export function listenCreateTilemap(cb: (payload: CreateTilemapPayload) => void): () => void {
+  if (!isTauri()) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  void listen<CreateTilemapPayload>('tilemap://create-tilemap', (e) => cb(e.payload)).then((fn) => {
+    if (cancelled) fn(); else unlisten = fn;
+  });
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+export function listenTilemapUpdate(cb: (payload: TilemapUpdatePayload) => void): () => void {
+  if (!isTauri()) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  void listen<TilemapUpdatePayload>('tilemap://update', (e) => cb(e.payload)).then((fn) => {
+    if (cancelled) fn(); else unlisten = fn;
+  });
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+export function listenTilemapReady(cb: () => void): () => void {
+  if (!isTauri()) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  void listen('tilemap://ready', () => cb()).then((fn) => {
+    if (cancelled) fn(); else unlisten = fn;
+  });
+  return () => { cancelled = true; unlisten?.(); };
 }

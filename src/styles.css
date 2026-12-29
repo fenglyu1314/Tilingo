@@ -705,3 +705,71 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .settings-shortcut-row .settings-shortcut-key { min-width: 120px; text-align: center; }
 .settings-shortcut-key.unset { color: var(--text-muted); font-style: italic; }
 .settings-shortcut-key.recording { border-color: var(--accent); color: var(--accent); }
+
+/* 逐 tile 地形邻接位编辑（D-056） */
+.tile-terrain-editor { border-top: 1px solid var(--border); margin-top: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+.tile-terrain-editor .studio-side-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; }
+.terrain-set-form { display: flex; flex-direction: column; gap: 5px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar-alt); }
+.terrain-set-form label { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--text-muted); }
+.terrain-row { display: flex; gap: 6px; }
+.terrain-row .mini-field { flex: 1; }
+.terracing-matrix { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; max-width: 150px; }
+.terracing-cell { height: 26px; border: 1px solid var(--border-strong); border-radius: 3px; background: var(--bg-bar); color: var(--text); font-size: 10px; cursor: pointer; }
+.terracing-cell:hover { border-color: var(--accent); }
+.terracing-cell.empty { visibility: hidden; }
+
+/* 地形集管理 / 模板化新建 Tile */
+.tile-set-terrain-bar { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.terrain-set-dialog { width: 560px; }
+.terrain-set-dialog-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; max-height: 240px; overflow-y: auto; }
+.terrain-set-row { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border: 1px solid var(--border); border-radius: 3px; }
+.terrain-set-row .terrain-name { flex: 1; min-width: 60px; height: 22px; padding: 0 6px; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong); border-radius: 3px; font-size: 11px; }
+.terrain-delete-confirm { display: inline-flex; gap: 4px; }
+.new-tile-dialog { width: 520px; }
+.template-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 8px 0; }
+.template-option { display: flex; flex-direction: column; align-items: flex-start; padding: 8px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar); color: var(--text); text-align: left; cursor: pointer; }
+.template-option.selected { border-color: var(--accent); background: var(--bg-inset); }
+.template-option:disabled { opacity: 0.45; cursor: not-allowed; }
+.template-option strong { font-size: 11px; }
+.template-option span { font-size: 10px; color: var(--text-muted); margin-top: 4px; line-height: 1.35; }
+.template-preview { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 8px 0; }
+.template-preview canvas { width: 224px; height: 224px; border: 1px solid var(--border-strong); image-rendering: pixelated; }
+.png-template-fields { display: flex; flex-direction: column; gap: 6px; }
+.empty-template { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 0; }
+
+/* Tilemap 视图与独立预览窗口布局 */
+.tilemap-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.tilemap-view .studio-toolbar {
+  height: 34px; flex-shrink: 0; display: flex; align-items: center; gap: 7px;
+  padding: 0 10px; background: var(--bg-bar-alt); border-bottom: 1px solid var(--border); overflow-x: auto;
+}
+.tilemap-view .studio-title { font-size: 11px; white-space: nowrap; }
+.tilemap-body { flex: 1; min-height: 0; display: flex; }
+.tilemap-viewport { flex: 1; min-width: 0; position: relative; overflow: hidden; }
+.tilemap-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+.tilemap-side {
+  width: 220px; flex-shrink: 0; display: flex; flex-direction: column; gap: 10px;
+  padding: 8px; border-left: 1px solid var(--border); background: var(--bg-dock); overflow-y: auto;
+}
+.tilemap-side section { display: flex; flex-direction: column; gap: 6px; }
+.studio-section-head { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.studio-section-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.map-layer-list { display: flex; flex-direction: column; gap: 3px; }
+.map-layer-row {
+  display: flex; align-items: center; gap: 4px; padding: 3px 5px;
+  border: 1px solid var(--border); border-radius: 3px; background: var(--bg-bar);
+  cursor: pointer; font-size: 11px;
+}
+.map-layer-row.selected { border-color: var(--accent); background: var(--bg-inset); }
+.map-layer-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terrain-palette { display: flex; flex-wrap: wrap; gap: 4px; }
+.terrain-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px;
+  border: 1px solid var(--border-strong); border-radius: 3px; background: var(--bg-bar);
+  color: var(--text); font-size: 10px; cursor: pointer;
+}
+.terrain-chip.selected { border-color: var(--accent); background: var(--accent-bg); }
+.terrain-swatch { width: 11px; height: 11px; border: 1px solid var(--border-strong); border-radius: 2px; }
+.studio-palette-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.studio-checks { display: flex; flex-direction: column; gap: 4px; }
+.num-input { width: 44px; height: 22px; padding: 0 4px; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong); border-radius: 3px; }

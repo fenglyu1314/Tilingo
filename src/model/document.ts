@@ -1,3 +1,4 @@
+import { cloneLayerCells } from '../tiles/tilemap/model';
 import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TileLayer, TransformSession } from '../types';
 
 export const MAX_RESOLUTION_SCALE = 8;
@@ -62,6 +63,8 @@ export function createEmptyDocument(name: string, width: number, height: number,
     gridSize,
     showGrid: true,
     layers: [base],
+    terrainSets: [],
+    tilemaps: [],
   };
 }
 
@@ -88,16 +91,21 @@ export function clonePixelLayer(layer: PixelLayer): PixelLayer {
 
 /** 原样深拷贝 Tile 实例（保留 id 与 createdAt），用于文档快照与撤销 */
 export function cloneTileInstance(tile: TileInstance): TileInstance {
-  return { ...tile, layers: tile.layers.map(clonePixelLayer) };
+  return {
+    ...tile,
+    layers: tile.layers.map(clonePixelLayer),
+    terrain: tile.terrain ? { ...tile.terrain, peeringBits: { ...tile.terrain.peeringBits } } : undefined,
+  };
 }
 
-/** 复制出新的 Tile 实例：分配新 ID 与创建时间，内部图层与像素深拷贝并分配新图层 ID（D-005） */
+/** 复制出新的 Tile 实例：分配新 ID 与创建时间，内部图层、像素与地形配置深拷贝并分配新图层 ID（D-055） */
 export function duplicateTileInstance(tile: TileInstance): TileInstance {
   return {
     ...tile,
     id: newId(),
     createdAt: Date.now() + Math.random(),
     layers: tile.layers.map((l) => ({ ...clonePixelLayer(l), id: newId() })),
+    terrain: tile.terrain ? { ...tile.terrain, peeringBits: { ...tile.terrain.peeringBits } } : undefined,
   };
 }
 
@@ -107,6 +115,8 @@ export function cloneDocument(doc: CanvasDocument): CanvasDocument {
     layers: doc.layers.map((layer) => layer.type === 'tile'
       ? { ...layer, tiles: layer.tiles.map(cloneTileInstance) }
       : clonePixelLayer(layer)),
+    terrainSets: doc.terrainSets.map((ts) => ({ ...ts, terrains: ts.terrains.map((t) => ({ ...t, color: [...t.color] as RGBA })) })),
+    tilemaps: doc.tilemaps.map((m) => ({ ...m, layers: m.layers.map((l) => cloneLayerCells(l)) })),
   };
 }
 

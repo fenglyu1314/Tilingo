@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import type { PaletteActionPayload } from '../ipc/panels';
 import { compositeCanvas } from '../model/document';
 import { MAX_SWATCH_SIZE, MIN_SWATCH_SIZE, PALETTE_SORT_MODES, type PaletteSnapshot, type PaletteSortMode } from '../model/palette';
-import type { CanvasLayer, Id, RGBA, TileInstance } from '../types';
+import type { CanvasLayer, Id, RGBA, TerrainSetDef, TileInstance, TileTerrainConfig } from '../types';
+import { TileTerrainEditor } from './tiles/TileTerrainEditor';
 import {
   ColorButton, dragHandlers, hsvToRgb, parseHexColor, rgbToHsv,
   rgbaToCss, rgbaToHex, sameRgba, SliderRow, type ColorTarget, type Hsv,
@@ -387,15 +388,23 @@ export function LayerPanel(props: LayerPanelProps) {
 export interface TileSetPanelProps {
   tiles: TileInstance[];
   activeTileId: Id | null;
+  terrainSets: TerrainSetDef[];
   onSelectTile: (id: Id) => void;
   onEnterEdit: (id: Id) => void;
   onAddTile: () => void;
   onContextMenu: (tileId: Id, x: number, y: number) => void;
+  onTerrainChange: (tileId: Id, config: TileTerrainConfig) => void;
+  onManageTerrainSets: () => void;
 }
 
 export function TileSetPanel(props: TileSetPanelProps) {
+  const active = props.tiles.find((t) => t.id === props.activeTileId) ?? null;
   return (
     <div className="tile-set-panel-body">
+      <div className="tile-set-terrain-bar">
+        <span className="hint">地形集 {props.terrainSets.length} 个</span>
+        <button type="button" className="small-btn" onClick={props.onManageTerrainSets}>地形集…</button>
+      </div>
       <div className="tile-grid">
         {props.tiles.map((tile) => (
           <button
@@ -416,6 +425,12 @@ export function TileSetPanel(props: TileSetPanelProps) {
           <Icon name="plus" size={18} />
         </button>
       </div>
+      <TileTerrainEditor
+        tile={active}
+        terrainSets={props.terrainSets}
+        onChange={props.onTerrainChange}
+        onManageTerrainSets={props.onManageTerrainSets}
+      />
       <div className="panel-hint">单击选中 · 双击单独编辑 · 右键菜单</div>
     </div>
   );

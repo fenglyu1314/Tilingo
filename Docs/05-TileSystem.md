@@ -1,6 +1,6 @@
 # 05 Tile 系统重构方案（图层 / Tile 集 / 自动拼接 / 预览）
 
-> 状态：**架构已拍板**（决策 D-042 ~ D-054，2026-12-29），§13 决策点全部关闭，影响已同步至台账（§14）；实现分期进行（§12），尚未动代码。仍标 `[待定]` / `[待验证]` 的实现细节需在对应阶段核对后落地，不构成约束。
+> 状态：**已被 D-055 ~ D-058 修订**（2026-12-29）：双文档 / Tile 文档、Tileset 统一持有与拼接预览窗口退役等结论改用 `Docs/06-TileArchitecture.md` 的单画布 + 智能对象 tile + 独立 tilemap 窗口方案；像素核、自动拼接引擎与双层 Tilemap 部分仍作依据。仍标 `[待定]` / `[待验证]` 的实现细节需在对应阶段核对后落地，不构成约束。
 > 依据：`Docs/01-MinimalPrototype.md`、`Docs/DecisionLog.md`（D-002、D-003、D-005、D-006、D-007、D-009、D-010、D-030、D-031、D-034，及本次 D-042 ~ D-054）、现行代码（`src/types.ts`、`src/model/document.ts`、`src/renderer/renderer.ts`、`src/renderer/atlas.ts`、`src/preview/PreviewPanel.tsx`、`src/ui/Panels.tsx`）。
 > `Docs/Old/设计纪要.md` 属早期文件，**仅作备份，不作为本方案依据**。
 > 前提：软件尚未正式投入使用，**无历史包袱**，代码与目录结构可整体重构，按最优方案推进（D-042）。
