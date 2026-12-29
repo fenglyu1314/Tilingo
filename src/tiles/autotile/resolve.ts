@@ -99,15 +99,26 @@ export function cellHash(x: number, y: number): number {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-function pickTile(rule: CompiledRule, x: number, y: number): number {
-  if (rule.tiles.length === 1) return rule.tiles[0].index;
-  const total = rule.tiles.reduce((s, t) => s + t.weight, 0);
+/** 按权重以格坐标哈希做稳定随机：同签名多张 tile 的出现比例 = 各自 probability 之比 */
+function pickWeighted(tiles: { index: number; weight: number }[], x: number, y: number): number {
+  if (!tiles.length) return -1;
+  if (tiles.length === 1) return tiles[0].index;
+  const total = tiles.reduce((s, t) => s + t.weight, 0);
   let r = cellHash(x, y) * total;
-  for (const t of rule.tiles) {
+  for (const t of tiles) {
     r -= t.weight;
     if (r < 0) return t.index;
   }
-  return rule.tiles[rule.tiles.length - 1].index;
+  return tiles[tiles.length - 1].index;
+}
+
+/** 取最高特异度的命中规则组，合并同邻域的全部候选 tile 后按概率加权随机 */
+function pickFromHits(c: CompiledRuleset, hits: number[], x: number, y: number): number {
+  if (!hits.length) return -1;
+  let bestSpec = -1;
+  for (const i of hits) bestSpec = Math.max(bestSpec, c.rules[i].specificity);
+  const tiles = hits.filter((i) => c.rules[i].specificity === bestSpec).flatMap((i) => c.rules[i].tiles);
+  return pickWeighted(tiles, x, y);
 }
 
 function terrainAt(grid: TerrainGrid, cx: number, cy: number): TerrainId | null {
@@ -140,8 +151,9 @@ export function resolveCell(c: CompiledRuleset, grid: TerrainGrid, x: number, y:
       corners[k] = v;
       cornerList.push(v);
     }
-    const hit = c.dualRules.find((i) => matchGodot(c.rules[i].rule, rs.baseTerrain, corners));
-    if (hit !== undefined) return [pickTile(c.rules[hit], x, y), false];
+    const hits = c.dualRules.filter((i) => matchGodot(c.rules[i].rule, rs.baseTerrain, corners));
+    const picked = pickFromHits(c, hits, x, y);
+    if (picked >= 0) return [picked, false];
     // 兜底：取四角中出现最多的地形（并列取底地形优先）的代表 tile
     const counts = new Map<TerrainId, number>();
     for (const t of cornerList) counts.set(t, (counts.get(t) ?? 0) + 1);
@@ -159,8 +171,9 @@ export function resolveCell(c: CompiledRuleset, grid: TerrainGrid, x: number, y:
     const t = terrainAt(grid, x + o.cx, y + o.cy);
     neighbors[k] = t === null ? self : t;
   }
-  const hit = (c.byTerrain.get(self) ?? []).find((i) => matchGodot(c.rules[i].rule, self, neighbors));
-  if (hit !== undefined) return [pickTile(c.rules[hit], x, y), false];
+  const hits = (c.byTerrain.get(self) ?? []).filter((i) => matchGodot(c.rules[i].rule, self, neighbors));
+  const picked = pickFromHits(c, hits, x, y);
+  if (picked >= 0) return [picked, false];
   return [c.fallback.get(self) ?? -1, true];
 }
 

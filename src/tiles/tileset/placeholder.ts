@@ -44,48 +44,91 @@ const EDGE_DARK: RGBA = [51, 60, 36, 255];
 const GRASS_HIGHLIGHT: RGBA = [173, 184, 52, 255];
 const DIRT_SHADOW: RGBA = [140, 91, 62, 255];
 
+/** 双网格圆角参数：半径占半格比例（越大越圆），相邻同地形圆角的平滑合并强度 */
+const DUAL_CORNER_RADIUS = 0.45;
+const DUAL_CORNER_BLEND = 0.4;
+
+const DUAL_CORNERS: { key: SampleKey; cx: number; cy: number; bit: number }[] = [
+  { key: 'TL', cx: 0, cy: 0, bit: DUAL_BIT.TL! },
+  { key: 'TR', cx: 1, cy: 0, bit: DUAL_BIT.TR! },
+  { key: 'BL', cx: 0, cy: 1, bit: DUAL_BIT.BL! },
+  { key: 'BR', cx: 1, cy: 1, bit: DUAL_BIT.BR! },
+];
+
+function smoothMin(a: number, b: number, k: number): number {
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k / 4;
+}
+
+function isDualAdjacent(a: SampleKey, b: SampleKey): boolean {
+  const pair = [a, b].sort().join(',');
+  return pair === 'TL,TR' || pair === 'TR,BR' || pair === 'BR,BL' || pair === 'BL,TL';
+}
+
+/** 圆角象限有符号距离：负值表示该像素属于以 (cx, cy) 为角的圆角地块 */
+function roundedCornerDistance(gx: number, gy: number, cx: number, cy: number, r: number): number {
+  const dx = Math.abs(gx - cx);
+  const dy = Math.abs(gy - cy);
+  const c = 0.5 - r;
+  return Math.max(dx - 0.5, dy - 0.5, Math.hypot(Math.max(dx - c, 0), Math.max(dy - c, 0)) - r);
+}
+
+/**
+ * 圆角地形判定：条边分界点固定在边中点（保证任意排布无缝拼接），
+ * 内部由圆弧连接；少数地形的一组角取圆角象限，另一地形取补集，
+ * 相邻两角用平滑最小值消除圆弧交点尖刺，对角不合并以保持分离。
+ */
+function dualCornerIsB(signature: number, gx: number, gy: number): boolean {
+  const bCount = DUAL_CORNERS.reduce((n, c) => n + ((signature & c.bit) ? 1 : 0), 0);
+  if (bCount === 0) return false;
+  if (bCount === 4) return true;
+  const minorityIsB = bCount <= 2;
+  const ds = DUAL_CORNERS.map((c) => roundedCornerDistance(gx, gy, c.cx, c.cy, DUAL_CORNER_RADIUS));
+  const group = DUAL_CORNERS
+    .map((c, i) => ({ c, d: ds[i] }))
+    .filter(({ c }) => Boolean(signature & c.bit) === minorityIsB);
+  const score = group.length === 2 && isDualAdjacent(group[0].c.key, group[1].c.key)
+    ? smoothMin(group[0].d, group[1].d, DUAL_CORNER_BLEND)
+    : Math.min(...group.map(({ d }) => d));
+  const inside = score <= 0;
+  return minorityIsB ? inside : !inside;
+}
+
 function dualCornerPixels(colorA: RGBA, colorB: RGBA, signature: number, w: number, h: number): Uint8ClampedArray {
   const out = new Uint8ClampedArray(w * h * 4);
-  const has = (key: SampleKey) => (signature & DUAL_BIT[key]!) !== 0;
-  const tL = has('TL') ? colorB : colorA;
-  const tR = has('TR') ? colorB : colorA;
-  const bL = has('BL') ? colorB : colorA;
-  const bR = has('BR') ? colorB : colorA;
-  const edge = Math.max(1 / Math.min(w, h), 0.06);
+  const isB = new Uint8Array(w * h);
+  for (let py = 0; py < h; py++) {
+    for (let px = 0; px < w; px++) {
+      isB[py * w + px] = dualCornerIsB(signature, (px + 0.5) / w, (py + 0.5) / h) ? 1 : 0;
+    }
+  }
   const isGrass = (c: RGBA) => c[1] >= c[0];
 
   for (let py = 0; py < h; py++) {
     for (let px = 0; px < w; px++) {
-      const gx = (px + 0.5) / w;
-      const gy = (py + 0.5) / h;
-      const top = gy < 0.5;
-      const left = gx < 0.5;
-      const corner = top ? (left ? tL : tR) : (left ? bL : bR);
-      const otherX = top ? (left ? tR : tL) : (left ? bR : bL);
-      const otherY = top ? (left ? bL : bR) : (left ? tL : tR);
-      let c = corner;
-
-      // 交界描边：在地形不同的象限边缘画 1–2px 暗线，草侧带亮绿点缀，泥侧带暗棕
-      const distX = Math.abs(gx - 0.5);
-      const distY = Math.abs(gy - 0.5);
-      const crossX = corner !== otherX && distX < edge;
-      const crossY = corner !== otherY && distY < edge;
-      if (crossX || crossY) {
-        const t = Math.min(1, (crossX ? distX : distY) / edge);
-        const dark = isGrass(corner) ? mix(EDGE_DARK, shade(corner, 0.7), t) : mix(EDGE_DARK, DIRT_SHADOW, t);
-        c = dark;
-        if (isGrass(corner) && hash(px, py, signature + 17) < 0.35) c = mix(c, GRASS_HIGHLIGHT, 0.55);
+      const i = py * w + px;
+      const b = isB[i] === 1;
+      const c: RGBA = b ? colorB : colorA;
+      const border = (px > 0 && isB[i - 1] !== isB[i])
+        || (px + 1 < w && isB[i + 1] !== isB[i])
+        || (py > 0 && isB[i - w] !== isB[i])
+        || (py + 1 < h && isB[i + w] !== isB[i]);
+      let outC = c;
+      if (border) {
+        // 沿圆角边界描暗线，草侧带亮绿点缀，泥侧带暗棕
+        outC = isGrass(c) ? mix(EDGE_DARK, shade(c, 0.7), 0.4) : mix(EDGE_DARK, DIRT_SHADOW, 0.4);
+        if (isGrass(c) && hash(px, py, signature + 17) < 0.35) outC = mix(outC, GRASS_HIGHLIGHT, 0.55);
       } else {
         // 少量确定性斑点，避免纯色区过于死板
         const n = hash(px, py, signature + 101);
-        if (isGrass(corner)) {
-          if (n < 0.012) c = GRASS_HIGHLIGHT;
-          else if (n < 0.022) c = shade(c, 0.82);
-        } else if (n < 0.014) c = DIRT_SHADOW;
-        else if (n < 0.020) c = shade(c, 1.06);
+        if (isGrass(c)) {
+          if (n < 0.012) outC = GRASS_HIGHLIGHT;
+          else if (n < 0.022) outC = shade(c, 0.82);
+        } else if (n < 0.014) outC = DIRT_SHADOW;
+        else if (n < 0.020) outC = shade(c, 1.06);
       }
-      const i = (py * w + px) * 4;
-      out[i] = c[0]; out[i + 1] = c[1]; out[i + 2] = c[2]; out[i + 3] = c[3];
+      const o = i * 4;
+      out[o] = outC[0]; out[o + 1] = outC[1]; out[o + 2] = outC[2]; out[o + 3] = outC[3];
     }
   }
   return out;

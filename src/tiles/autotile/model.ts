@@ -4,7 +4,7 @@ import type { SampleKey } from '../geometry';
 /**
  * 自动拼接规则表（D-046 / D-048）：「邻域采样 + 谓词 → tile」的声明式数据，随 Tile 文档以 JSON 保存。
  * - edge / blob：自连接模型，谓词为 same / other / any（邻格与本格地形是否相同），每种地形独立一套规则；
- * - dual-corner：双网格过渡模型，谓词为 { terrain } / any（显示格四角逻辑格的地形 id），固定 2 种地形（D-046）。
+ * - dual-corner：双网格过渡模型，谓词为 { terrain } / any（显示格四角逻辑格的地形 id），支持多地形。
  */
 
 export type TerrainId = number;

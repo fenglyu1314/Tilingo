@@ -2,6 +2,7 @@ import type { TerrainSetDef } from '../../types';
 import { BLOB_KEYS, DUAL_KEYS, EDGE_KEYS, type SampleKey } from '../geometry';
 import { compileTerrains, createTerrainSet } from '../terrain/model';
 import { EMPTY_TERRAIN, type AutotileMode, type Rule, type Ruleset } from './model';
+import { BLOB_CORNERS } from './presets';
 
 /**
  * Godot 单值邻接位 → 声明式规则表（D-056）：
@@ -41,7 +42,33 @@ export function defaultTileTerrain(set: GodotTerrainSetInput, terrain: number = 
   return { terrainSetId: set.id, terrain, peeringBits, probability: 1 };
 }
 
-/** 由画布中属于该地形集的 tile 编译规则表 */
+/**
+ * Godot 3×3 minimal 角位归约：角位仅在其两侧边位都等于本格地形（即边位 "on"）时生效，
+ * 否则从规则中省略（视为 any）。与 `presets.ts` 的 `blobMatch` / `reduceBlobMask`（47 签名）一致；
+ * 依据 Godot 3×3 minimal 文档："it makes no sense for a corner bit to be 'on' when either edge bit adjacent to it is not 'on'"
+ * （`https://binotaliu.github.io/godot-docs-zh_TW-nightly/tutorials/2d/using_tilemaps.html` §3x3 (minimal)）。
+ */
+export function cornerReductionActive(
+  terrain: number,
+  peeringBits: Partial<Record<SampleKey, number>>,
+  corner: SampleKey,
+): boolean {
+  const sides = BLOB_CORNERS.find(([c]) => c === corner);
+  if (!sides) return true;
+  return peeringBits[sides[1]] === terrain && peeringBits[sides[2]] === terrain;
+}
+
+/** 当前邻接位配置中被 3×3 minimal 归约掉的角位（供遮罩 UI 灰显） */
+export function reducedCornerKeys(
+  mode: AutotileMode,
+  terrain: number,
+  peeringBits: Partial<Record<SampleKey, number>>,
+): SampleKey[] {
+  if (mode !== 'blob') return [];
+  return BLOB_CORNERS.filter(([c]) => !cornerReductionActive(terrain, peeringBits, c)).map(([c]) => c);
+}
+
+/** 由画布中属于该地形集的 tile 编译规则表（blob 模式按 Godot 3×3 minimal 归约角位） */
 export function compileRulesFromTiles(set: GodotTerrainSetInput, tiles: GodotTileInput[]): Ruleset {
   const terrains = compileTerrains(set);
   const keys = modeKeys(set.mode);
@@ -53,6 +80,7 @@ export function compileRulesFromTiles(set: GodotTerrainSetInput, tiles: GodotTil
     for (const k of keys) {
       const bit = cfg.peeringBits[k];
       if (bit === undefined) continue;
+      if (set.mode === 'blob' && BLOB_CORNERS.some(([c]) => c === k) && !cornerReductionActive(cfg.terrain, cfg.peeringBits, k)) continue;
       match[k] = bit === EMPTY_TERRAIN ? 'empty' : { terrain: bit };
     }
     rules.push({

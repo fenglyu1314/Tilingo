@@ -10,6 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "appDirectoriesOverride": "./app-data",
     "windows": [
       {
         "title": "Tilingo 拼格 · Pixel Autotile & Map Studio",

@@ -36,3 +36,34 @@ export async function readClipboardMarker(): Promise<string> {
   if (!isTauri()) return '';
   return await invoke<string>('read_clipboard_marker');
 }
+
+/** 读取 tile16 模板 PNG（应用配置目录 tile16-template.png；不存在时返回 null） */
+export async function loadTile16Template(): Promise<Uint8Array | null> {
+  if (!isTauri()) return null;
+  const bytes = await invoke<number[] | null>('load_tile16_template');
+  return bytes ? new Uint8Array(bytes) : null;
+}
+
+/** 写入 tile16 模板 PNG，替换后新建模板即使用新图片 */
+export async function saveTile16Template(bytes: Uint8Array): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>('save_tile16_template', { bytes: Array.from(bytes) });
+}
+
+/** 读取模板库 JSON（应用配置目录 templates.json；不存在时返回 null） */
+export async function loadTemplateLibrary(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return await invoke<string | null>('load_templates');
+}
+
+/** 写入模板库 JSON */
+export async function saveTemplateLibrary(content: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>('save_templates', { content });
+}
+
+/** 打开/聚焦模板管理独立窗口 */
+export async function openTemplatesWindow(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>('open_templates_window');
+}

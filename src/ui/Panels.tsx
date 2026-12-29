@@ -3,8 +3,11 @@ import { createPortal } from 'react-dom';
 import type { PaletteActionPayload } from '../ipc/panels';
 import { compositeCanvas } from '../model/document';
 import { MAX_SWATCH_SIZE, MIN_SWATCH_SIZE, PALETTE_SORT_MODES, type PaletteSnapshot, type PaletteSortMode } from '../model/palette';
-import type { CanvasLayer, Id, RGBA, TerrainSetDef, TileInstance, TileTerrainConfig } from '../types';
-import { TileTerrainEditor } from './tiles/TileTerrainEditor';
+import type { CanvasDocument, CanvasLayer, Id, RGBA, TerrainSetDef, TileInstance, TileTerrainConfig } from '../types';
+import {
+  normalizeBrush, TerrainPaintBar, TilePeeringOverlay, TileTerrainEditor, usePeeringPaint,
+  type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint,
+} from './tiles/TileTerrainEditor';
 import {
   ColorButton, dragHandlers, hsvToRgb, parseHexColor, rgbToHsv,
   rgbaToCss, rgbaToHex, sameRgba, SliderRow, type ColorTarget, type Hsv,
@@ -392,36 +395,115 @@ export interface TileSetPanelProps {
   onSelectTile: (id: Id) => void;
   onEnterEdit: (id: Id) => void;
   onAddTile: () => void;
+  onCreateFromTemplate: () => void;
   onContextMenu: (tileId: Id, x: number, y: number) => void;
   onTerrainChange: (tileId: Id, config: TileTerrainConfig) => void;
-  onManageTerrainSets: () => void;
+  onManageTerrainSets: (id?: Id) => void;
+  onReorderTile: (fromIndex: number, toIndex: number) => void;
+  paint: TileTerrainPaint;
+  onPaintChange: (next: TileTerrainPaint) => void;
+  onPaintTile: (tileId: Id, target: TerrainPaintTarget, value: TerrainPaintValue) => void;
+  onPaintBegin?: () => void;
+  onPaintEnd?: () => void;
+  doc?: CanvasDocument | null;
+  onChangeSet?: (set: TerrainSetDef) => void;
+  onCreateSet?: () => void;
+  onDeleteSet?: (id: Id) => void;
+  onSelectSet?: (id: Id) => void;
 }
 
+/** Tile 图集：默认调色板式紧凑排布便于选中；经菜单进入「绘制邻接位」后压暗并叠遮罩 */
 export function TileSetPanel(props: TileSetPanelProps) {
   const active = props.tiles.find((t) => t.id === props.activeTileId) ?? null;
+  const paintSet = props.terrainSets.find((s) => s.id === active?.terrain?.terrainSetId) ?? props.terrainSets[0] ?? null;
+  const painting = props.paint.active && !!paintSet;
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const suppressClickRef = useRef(false);
+  const { swatchDrag } = useSwatchDrag(
+    (fromIndex, toIndex) => props.onReorderTile(fromIndex, toIndex),
+    true,
+    () => {
+      suppressClickRef.current = true;
+      window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+    },
+    { itemSelector: '.tile-slot:not(.add-slot)', ghostClass: 'tile-drag-ghost', keyAttr: 'tileId', requireShift: painting },
+  );
+  const paintHandlers = usePeeringPaint({
+    brush: props.paint.brush,
+    onPaint: (tileId, target, value) => {
+      props.onPaintTile(tileId, target, value);
+      if (tileId !== props.activeTileId) props.onSelectTile(tileId);
+    },
+    onStrokeBegin: props.onPaintBegin,
+    onStrokeEnd: props.onPaintEnd,
+  });
+  const brush = normalizeBrush(props.paint.brush, paintSet);
   return (
     <div className="tile-set-panel-body">
       <div className="tile-set-terrain-bar">
-        <span className="hint">地形集 {props.terrainSets.length} 个</span>
-        <button type="button" className="small-btn" onClick={props.onManageTerrainSets}>地形集…</button>
+        <span className="hint">Tile {props.tiles.length} 个 · 地形集 {props.terrainSets.length} 个</span>
+        <button
+          type="button"
+          className="icon-btn"
+          title="Tile 集菜单"
+          aria-label="Tile 集菜单"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMenu({ x: r.right - 140, y: r.bottom + 2 });
+          }}
+        ><Icon name="chevron" size={12} /></button>
       </div>
-      <div className="tile-grid">
-        {props.tiles.map((tile) => (
-          <button
-            key={tile.id}
-            type="button"
-            className={`tile-slot ${tile.id === props.activeTileId ? 'selected' : ''}`}
-            onClick={() => props.onSelectTile(tile.id)}
-            onDoubleClick={() => props.onEnterEdit(tile.id)}
-            onContextMenu={(e) => { e.preventDefault(); props.onContextMenu(tile.id, e.clientX, e.clientY); }}
-            title={`${tile.name} · ${tile.width}×${tile.height} · ${tile.id.slice(0, 8)}`}
-          >
-            <Thumb pixels={compositeCanvas(tile)} width={tile.width} height={tile.height} size={36} />
-            <span className="tile-slot-name">{tile.name}</span>
-            <span className="tile-slot-size mono">{tile.width}×{tile.height}</span>
-          </button>
-        ))}
-        <button type="button" className="tile-slot add-slot" onClick={props.onAddTile} title="新建 Tile">
+      {menu && (
+        <ContextMenu
+          x={menu.x} y={menu.y}
+          onClose={() => setMenu(null)}
+          items={[
+            { label: '从模板创建 Tile…', action: props.onCreateFromTemplate },
+            { label: 'divider', divider: true },
+            {
+              label: painting ? '✓ 绘制邻接位（退出）' : '绘制邻接位',
+              disabled: !paintSet,
+              action: () => props.onPaintChange({ active: !painting, brush }),
+            },
+          ]}
+        />
+      )}
+      {painting && paintSet && (
+        <TerrainPaintBar set={paintSet} brush={brush} onChange={(b) => props.onPaintChange({ active: true, brush: b })} />
+      )}
+      <div className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
+        {props.tiles.map((tile, index) => {
+          const set = props.terrainSets.find((s) => s.id === tile.terrain?.terrainSetId);
+          const terrainName = tile.terrain ? set?.terrains.find((t) => t.id === tile.terrain?.terrain)?.name ?? `地形 ${tile.terrain.terrain}` : '未归属';
+          const bits = tile.terrain ? Object.values(tile.terrain.peeringBits).filter((v) => v !== undefined) : [];
+          const empty = bits.filter((v) => v === -1).length;
+          const tips = painting
+            ? '左键涂 · Shift+拖动换位 · 右键空白 · Alt+左键任意 · 双击编辑像素'
+            : '单击选中 · 拖动换位 · 双击编辑像素 · 右键菜单';
+          const detail = `${tile.name}\n${tile.width}×${tile.height} px · ID ${tile.id.slice(0, 8)}\n地形集 ${set?.name ?? '无'} · 本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
+          return (
+            <button
+              key={tile.id}
+              type="button"
+              data-tile-id={tile.id}
+              className={`tile-slot ${tile.id === props.activeTileId ? 'selected' : ''}`}
+              {...swatchDrag(index, tile.id)}
+              onClick={() => { if (!suppressClickRef.current) props.onSelectTile(tile.id); }}
+              onDoubleClick={() => props.onEnterEdit(tile.id)}
+              onContextMenu={(e) => {
+                if (painting && (e.target as Element).closest?.('[data-paint-key]')) return;
+                e.preventDefault(); props.onContextMenu(tile.id, e.clientX, e.clientY);
+              }}
+              title={detail}
+            >
+              <span className="tile-thumb-wrap">
+                <Thumb pixels={compositeCanvas(tile)} width={tile.width} height={tile.height} size={40} />
+                {painting && set && <TilePeeringOverlay tile={tile} set={set} />}
+              </span>
+            </button>
+          );
+        })}
+        <button type="button" className="tile-slot add-slot" onClick={props.onAddTile} title="新建单个 Tile">
           <Icon name="plus" size={18} />
         </button>
       </div>
@@ -430,8 +512,15 @@ export function TileSetPanel(props: TileSetPanelProps) {
         terrainSets={props.terrainSets}
         onChange={props.onTerrainChange}
         onManageTerrainSets={props.onManageTerrainSets}
+        paint={props.paint}
+        onPaintChange={props.onPaintChange}
+        showPaintBar={false}
+        doc={props.doc}
+        onChangeSet={props.onChangeSet}
+        onCreateSet={props.onCreateSet}
+        onDeleteSet={props.onDeleteSet}
+        onSelectSet={props.onSelectSet}
       />
-      <div className="panel-hint">单击选中 · 双击单独编辑 · 右键菜单</div>
     </div>
   );
 }
@@ -443,7 +532,10 @@ interface SwatchDragSession {
   container: HTMLElement;
   cells: HTMLElement[];
   fromIndex: number;
-  colorHex: string;
+  itemKey: string;
+  keyAttr: string;
+  itemSelector: string;
+  ghostClass: string;
   slotCount: number;
   cols: number;
   originX: number;
@@ -513,7 +605,7 @@ const cancelSwatchTimers = (d: SwatchDragSession) => {
 
 const clearSwatchLayout = (d: SwatchDragSession) => {
   d.source.style.visibility = '';
-  for (const cell of d.container.querySelectorAll<HTMLElement>('.palette-swatch')) {
+  for (const cell of d.container.querySelectorAll<HTMLElement>(d.itemSelector)) {
     cell.style.transform = '';
     cell.style.transition = '';
   }
@@ -529,7 +621,7 @@ const abortSwatchDrag = (d: SwatchDragSession) => {
 };
 
 const startSwatchDrag = (d: SwatchDragSession, e: PointerEvent): boolean => {
-  const cells = Array.from(d.container.querySelectorAll<HTMLElement>('.palette-swatch'));
+  const cells = Array.from(d.container.querySelectorAll<HTMLElement>(d.itemSelector));
   const from = cells.indexOf(d.source);
   if (from < 0 || cells.length < 2) return false;
   const rects = cells.map((c) => c.getBoundingClientRect());
@@ -555,10 +647,14 @@ const startSwatchDrag = (d: SwatchDragSession, e: PointerEvent): boolean => {
 
   const ghost = d.source.cloneNode(true) as HTMLElement;
   ghost.classList.remove('selected');
-  ghost.classList.add('palette-drag-ghost');
+  ghost.classList.add(d.ghostClass);
   ghost.style.setProperty('--palette-swatch-size', `${d.cellW}px`);
   ghost.style.width = `${d.cellW}px`;
   ghost.style.height = `${d.cellH}px`;
+  // canvas 克隆不携带像素，手动复制缩略图供浮动副本显示
+  const srcCanvas = d.source.querySelector('canvas');
+  const ghostCanvas = ghost.querySelector('canvas');
+  if (srcCanvas && ghostCanvas) ghostCanvas.getContext('2d')?.drawImage(srcCanvas, 0, 0);
   document.body.appendChild(ghost);
   d.ghost = ghost;
   moveSwatchGhost(d, e.clientX - d.grabX, e.clientY - d.grabY);
@@ -614,9 +710,9 @@ const finishSwatchDrag = (d: SwatchDragSession, onReorder: (fromIndex: number, t
   let tries = 40;
   const settle = () => {
     if (d.slot === null) return;
-    const cells = Array.from(d.container.querySelectorAll<HTMLElement>('.palette-swatch'));
+    const cells = Array.from(d.container.querySelectorAll<HTMLElement>(d.itemSelector));
     const hit = cells[toIndex];
-    if (hit === d.source || hit?.dataset.swatchColor === d.colorHex || tries-- <= 0) {
+    if (hit === d.source || hit?.dataset[d.keyAttr] === d.itemKey || tries-- <= 0) {
       clearSwatchLayout(d);
       return;
     }
@@ -626,11 +722,21 @@ const finishSwatchDrag = (d: SwatchDragSession, onReorder: (fromIndex: number, t
   d.ghostTimer = window.setTimeout(() => { d.ghost?.remove(); d.ghost = null; }, SWATCH_DRAG_MS + 20);
 };
 
-/** 色块 2D 拖拽重排序（参照 useLayerDrag）：让位位移 + 浮动副本 + 落位槽位 */
-function useSwatchDrag(onReorder: (fromIndex: number, toIndex: number) => void, enabled: boolean, onDragged: () => void) {
+export interface SwatchDragOptions {
+  itemSelector?: string;
+  ghostClass?: string;
+  keyAttr?: string;
+  requireShift?: boolean;
+}
+
+/** 2D 网格拖拽重排序（参照 useLayerDrag）：让位位移 + 浮动副本 + 落位槽位；Tile 集复用同一套动画 */
+export function useSwatchDrag(onReorder: (fromIndex: number, toIndex: number) => void, enabled: boolean, onDragged: () => void, options: SwatchDragOptions = {}) {
   const dragging = useRef<SwatchDragSession | null>(null);
   const callbacks = useRef({ onReorder, onDragged });
   callbacks.current = { onReorder, onDragged };
+  const itemSelector = options.itemSelector ?? '.palette-swatch';
+  const ghostClass = options.ghostClass ?? 'palette-drag-ghost';
+  const keyAttr = options.keyAttr ?? 'swatchColor';
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => swatchDragMove(e, dragging.current);
@@ -659,9 +765,10 @@ function useSwatchDrag(onReorder: (fromIndex: number, toIndex: number) => void, 
     };
   }, []);
 
-  const swatchDrag = (index: number, colorHex: string) => ({
+  const swatchDrag = (index: number, itemKey: string) => ({
     onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
-      if (!enabled || e.button !== 0 || (e.target as HTMLElement).closest('.palette-swatch-del')) return;
+      if (!enabled || e.button !== 0 || (options.requireShift && !e.shiftKey)
+        || (e.target as HTMLElement).closest('.palette-swatch-del')) return;
       const active = dragging.current;
       if (active?.started) abortSwatchDrag(active);
       const el = e.currentTarget;
@@ -669,7 +776,8 @@ function useSwatchDrag(onReorder: (fromIndex: number, toIndex: number) => void, 
       if (!container) return;
       const rect = el.getBoundingClientRect();
       dragging.current = {
-        source: el, container, cells: [], fromIndex: index, colorHex, slotCount: 0, cols: 1,
+        source: el, container, cells: [], fromIndex: index, itemKey, keyAttr, itemSelector, ghostClass,
+        slotCount: 0, cols: 1,
         originX: 0, originY: 0, stepX: 0, stepY: 0, cellW: 0, cellH: 0,
         baseLefts: [], baseTops: [],
         grabX: e.clientX - rect.left, grabY: e.clientY - rect.top,

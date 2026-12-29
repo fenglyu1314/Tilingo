@@ -1,4 +1,4 @@
-import { useRef, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref } from 'react';
+import { useRef, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref } from 'react';
 import { Icon } from './icons';
 
 export interface DockPanelProps {
@@ -8,6 +8,8 @@ export interface DockPanelProps {
   onToggle: () => void;
   /** 面板总高度（含标题栏），未设置时按内容自适应 */
   height?: number;
+  /** 面板最小高度（含标题栏，D-062） */
+  minHeight?: number;
   /** 填充停靠列剩余高度（最后一个展开的面板） */
   fill?: boolean;
   /** 无画布时禁用面板内容（标题栏仍可调整布局） */
@@ -28,11 +30,14 @@ export function DockPanel(props: DockPanelProps) {
   const downRef = useRef<{ x: number; y: number } | null>(null);
   const open = props.open;
   const sized = open && (props.height !== undefined || props.fill);
+  const style: CSSProperties = {};
+  if (props.minHeight !== undefined) (style as Record<string, string>)['--dock-panel-min-height'] = `${props.minHeight}px`;
+  if (open && !props.fill && props.height !== undefined) style.height = props.height;
   return (
     <section
       ref={props.sectionRef}
       className={`dock-panel ${sized ? 'sized' : ''} ${props.fill ? 'fill' : ''} ${props.dragging ? 'dragging' : ''} ${props.className ?? ''}`}
-      style={open && !props.fill && props.height !== undefined ? { height: props.height } : undefined}
+      style={Object.keys(style).length ? style : undefined}
     >
       <div
         className="dock-header"

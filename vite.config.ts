@@ -23,6 +23,7 @@ export default defineConfig(({ command }) => ({
         main: resolve(root, 'index.html'),
         preview: resolve(root, 'preview.html'),
         settings: resolve(root, 'settings.html'),
+        templates: resolve(root, 'templates.html'),
         panelLayers: resolve(root, 'panel-layers.html'),
         panelTiles: resolve(root, 'panel-tiles.html'),
         panelPalette: resolve(root, 'panel-palette.html'),

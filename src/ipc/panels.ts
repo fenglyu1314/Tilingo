@@ -60,6 +60,17 @@ export const PANEL_IDS: PanelId[] = ['color', 'tiles', 'palette', 'layers'];
 /** 默认停靠顺序：图层在最下面并填满剩余高度（D-026） */
 export const DEFAULT_DOCK_ORDER: PanelId[] = ['color', 'tiles', 'palette', 'layers'];
 
+/** 各停靠面板最小高度（含 26px 标题栏，D-062） */
+export const PANEL_MIN_HEIGHTS: Record<PanelId, number> = {
+  color: 256,
+  layers: 132,
+  tiles: 220,
+  palette: 160,
+};
+
+/** 手动拖动面板高度的上限（D-025 / D-062） */
+export const DOCK_PANEL_MAX_HEIGHT = 1200;
+
 /** 浮动面板拖动时由 Rust 换算的主窗口客户区逻辑坐标（D-025） */
 export interface PanelDragPayload {
   panel: PanelId;
@@ -75,12 +86,18 @@ export type PanelAction =
   | { panel: 'layers'; action: 'opacity'; id: Id; opacity: number }
   | { panel: 'layers'; action: 'select-layer'; id: Id }
   | { panel: 'tiles'; action: 'select-tile'; id: Id }
-  | { panel: 'tiles'; action: 'new-tile' }
+  | { panel: 'tiles'; action: 'add-blank-tile' }
+  | { panel: 'tiles'; action: 'create-from-template' }
   | { panel: 'tiles'; action: 'clone-tile' }
   | { panel: 'tiles'; action: 'delete-tile' }
   | { panel: 'tiles'; action: 'isolate-tile'; id: Id }
   | { panel: 'tiles'; action: 'set-terrain'; id: Id; terrain: TileTerrainConfig }
-  | { panel: 'tiles'; action: 'manage-terrain-sets' }
+  | { panel: 'tiles'; action: 'paint-begin' | 'paint-end' }
+  | { panel: 'tiles'; action: 'reorder-tile'; fromIndex: number; toIndex: number }
+  | { panel: 'tiles'; action: 'manage-terrain-sets'; id?: Id }
+  | { panel: 'tiles'; action: 'create-terrain-set' }
+  | { panel: 'tiles'; action: 'update-terrain-set'; set: TerrainSetDef }
+  | { panel: 'tiles'; action: 'delete-terrain-set'; id: Id }
   | { panel: 'palette'; action: 'set-foreground' | 'set-background'; color: RGBA }
   | { panel: 'palette'; action: 'select-palette'; id: Id }
   | { panel: 'palette'; action: 'create-palette' | 'duplicate-palette' | 'rename-palette' | 'delete-palette' | 'reset-palette' }
@@ -165,7 +182,9 @@ export function parseLayout(text: string): PersistedLayout | null {
   const heights: Partial<Record<PanelId, number>> = {};
   if (o.heights && typeof o.heights === 'object') {
     for (const [k, v] of Object.entries(o.heights as Record<string, unknown>)) {
-      if (isPanelId(k) && isNum(v)) heights[k] = v;
+      if (isPanelId(k) && isNum(v)) {
+        heights[k] = Math.max(PANEL_MIN_HEIGHTS[k], Math.min(DOCK_PANEL_MAX_HEIGHT, v));
+      }
     }
   }
   return { version: LAYOUT_VERSION, dockWidth: o.dockWidth, dockOrder, collapsed: uniq(o.collapsed), heights, floating };

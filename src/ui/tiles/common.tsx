@@ -128,8 +128,8 @@ export function intField(values: FormValues, key: string, min: number, max: numb
   return Number.isInteger(n) && n >= min && n <= max ? n : null;
 }
 
-/** 解码图片文件为 RGBA */
-export async function decodeImageFile(file: File): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
+/** 解码图片文件或 Blob 为 RGBA */
+export async function decodeImageFile(file: Blob): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
   const bitmap = await createImageBitmap(file);
   const c = document.createElement('canvas');
   c.width = bitmap.width;

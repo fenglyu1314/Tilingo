@@ -812,6 +812,22 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 模板管理独立窗口：创建与管理模板库（模板自带槽位与邻接位数据）
+#[tauri::command]
+async fn open_templates_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("templates") {
+        window.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(&app, "templates", WebviewUrl::App("templates.html".into()))
+        .title("Tilingo - 模板管理")
+        .inner_size(760.0, 560.0)
+        .min_inner_size(560.0, 420.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // 浮动面板：无系统边框、自绘标题栏（D-025）。grab_x / grab_y 为光标在面板内的逻辑像素偏移，
 // 给定时窗口按当前光标（桌面物理坐标）定位，使拖出位置与松手位置一致。
 #[tauri::command]
@@ -884,6 +900,8 @@ const LAYOUT_FILE: &str = "layout.json";
 const SETTINGS_FILE: &str = "settings.json";
 const SHORTCUTS_FILE: &str = "shortcuts.json";
 const PALETTES_FILE: &str = "palettes.json";
+const TEMPLATES_FILE: &str = "templates.json";
+const TILE16_TEMPLATE_FILE: &str = "tile16-template.png";
 
 /// 读取面板布局（D-026）。文件不存在时返回 None，由前端使用默认布局。
 #[tauri::command]
@@ -971,6 +989,53 @@ fn save_palettes(app: AppHandle, content: String) -> Result<(), String> {
     let tmp = dir.join("palettes.json.tmp");
     fs::write(&tmp, content).map_err(|e| format!("写入调色板库失败: {e}"))?;
     fs::rename(&tmp, dir.join(PALETTES_FILE)).map_err(|e| format!("替换调色板库文件失败: {e}"))
+}
+
+/// 读取模板库（templates.json）。文件不存在时返回 None，由前端使用内置模板。
+#[tauri::command]
+fn load_templates(app: AppHandle) -> Result<Option<String>, String> {
+    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(TEMPLATES_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取模板库失败: {e}")),
+    }
+}
+
+/// 写入模板库：先校验 JSON，再写临时文件后替换（与 settings.json 一致）。
+#[tauri::command]
+fn save_templates(app: AppHandle, content: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| format!("模板库不是合法 JSON: {e}"))?;
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let tmp = dir.join("templates.json.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("写入模板库失败: {e}"))?;
+    fs::rename(&tmp, dir.join(TEMPLATES_FILE)).map_err(|e| format!("替换模板库文件失败: {e}"))
+}
+
+/// 读取 tile16 双网格模板图片（应用配置目录 tile16-template.png，用户可直接替换该文件自定义模板）
+#[tauri::command]
+fn load_tile16_template(app: AppHandle) -> Result<Option<Vec<u8>>, String> {
+    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(TILE16_TEMPLATE_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取模板图片失败: {e}")),
+    }
+}
+
+/// 写入 tile16 模板图片：校验 PNG 魔数，再写临时文件后替换（与 settings.json 一致）
+#[tauri::command]
+fn save_tile16_template(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if !bytes.starts_with(PNG_SIG) {
+        return Err("模板图片不是合法 PNG".into());
+    }
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let tmp = dir.join("tile16-template.png.tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入模板图片失败: {e}"))?;
+    fs::rename(&tmp, dir.join(TILE16_TEMPLATE_FILE)).map_err(|e| format!("替换模板图片失败: {e}"))
 }
 
 #[derive(Clone, Serialize)]
@@ -1354,6 +1419,7 @@ pub fn run() {
             pick_screen_color,
             open_preview_window,
             open_settings_window,
+            open_templates_window,
             set_main_title,
             open_panel_window,
             close_panel_window,
@@ -1367,6 +1433,10 @@ pub fn run() {
             save_shortcuts,
             load_palettes,
             save_palettes,
+            load_templates,
+            save_templates,
+            load_tile16_template,
+            save_tile16_template,
             write_clipboard_pixels,
             read_clipboard_marker,
             alt_key_held

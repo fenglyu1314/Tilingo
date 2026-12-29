@@ -52,7 +52,6 @@ export function TerrainSetDialog(props: TerrainSetDialogProps) {
         <div className="modal-title">{editing ? `编辑地形集「${initialSet.name}」` : '新建地形集'}</div>
         <div className="modal-description">
           先配置地形种类与颜色，再按模板创建 Tile；地形 id 稳定不复用，删除时保留已有引用并标缺失。
-          {set.mode === 'dual-corner' && ' 双网格角模式固定 2 种地形。'}
         </div>
         <div className="modal-fields">
           <label className="modal-field">

@@ -1,11 +1,14 @@
-import type { RGBA, TileTerrainConfig } from '../../types';
+import { base64ToBytes, bytesToBase64 } from '../../ipc/events';
+import type { RGBA, TerrainSetDef, TileTerrainConfig } from '../../types';
 import { defaultTileTerrain } from '../autotile/godot';
-import { DUAL_BIT, DUAL_SIGNATURES } from '../autotile/presets';
+import { DUAL_BIT } from '../autotile/presets';
+import type { AutotileMode, TerrainId } from '../autotile/model';
+import { modeKeys } from '../autotile/godot';
 import type { SampleKey } from '../geometry';
+import { DIRT_COLOR, GRASS_COLOR } from '../terrain/model';
 import { placeholderPixels } from '../tileset/placeholder';
-import type { TerrainSetDef } from '../../types';
 
-/** 模板产出的一张 tile 草稿：像素已按地形集尺寸生成，邻接位已配好 */
+/** 模板产出的一张 tile 草稿：像素已按目标地形集尺寸生成，邻接位已映射为真实地形 id */
 export interface TileDraft {
   name: string;
   width: number;
@@ -14,61 +17,196 @@ export interface TileDraft {
   terrain: TileTerrainConfig;
 }
 
-export type TileTemplateKind = 'tile16' | 'blank';
-
-export const TEMPLATE_LABELS: Record<TileTemplateKind, string> = {
-  tile16: 'tile16 双网格（16 张 · 4×4）',
-  blank: '空白单张',
-};
-
-/** 双网格两种地形：A = 底地形（若存在），B = 另一种 */
-export function dualTerrainPair(set: TerrainSetDef): [number, number] {
-  const a = set.terrains.some((t) => t.id === set.baseTerrain) ? set.baseTerrain : set.terrains[0].id;
-  const b = set.terrains.find((t) => t.id !== a)?.id ?? a;
-  return [a, b];
+/** 模板自带的地形槽位：不绑定任何地形集，创建时由用户映射到目标地形 */
+export interface TemplateSlot {
+  key: string;
+  label: string;
+  color: RGBA;
 }
 
-/** 由签名推出 4 角邻接位：角为 B 记 1，A 记 0（DUAL_BIT 口径） */
-export function dualPeeringBits(set: TerrainSetDef, signature: number): Partial<Record<SampleKey, number>> {
-  const [a, b] = dualTerrainPair(set);
-  const bits: Partial<Record<SampleKey, number>> = {};
-  for (const key of Object.keys(DUAL_BIT) as SampleKey[]) {
-    bits[key] = (signature & DUAL_BIT[key]!) ? b : a;
-  }
-  return bits;
+/** 模板中的单块 tile：邻接位指向模板槽位 key（不是地形 id） */
+export interface TemplateTile {
+  name: string;
+  corners: Partial<Record<SampleKey, string>>;
+  rgba: Uint8ClampedArray;
 }
 
-/** 空白单张模板：按给定背景色填充，邻接位全指向底地形 */
-export function buildBlankDraft(set: TerrainSetDef, name: string, background: RGBA): TileDraft {
-  const rgba = new Uint8ClampedArray(set.tileWidth * set.tileHeight * 4);
-  for (let i = 0; i < rgba.length; i += 4) {
-    rgba[i] = background[0]; rgba[i + 1] = background[1]; rgba[i + 2] = background[2]; rgba[i + 3] = background[3];
-  }
+/** 独立模板资产：自带槽位、邻接位数据与占位像素 */
+export interface TileTemplate {
+  id: string;
+  name: string;
+  mode: AutotileMode;
+  width: number;
+  height: number;
+  slots: TemplateSlot[];
+  tiles: TemplateTile[];
+  builtin?: boolean;
+}
+
+/** templates.json 持久化格式（rgba 以 base64 保存） */
+export interface SerializedTemplateTile {
+  name: string;
+  corners: Partial<Record<SampleKey, string>>;
+  rgbaBase64: string;
+}
+export interface SerializedTileTemplate {
+  id: string;
+  name: string;
+  mode: AutotileMode;
+  width: number;
+  height: number;
+  slots: TemplateSlot[];
+  tiles: SerializedTemplateTile[];
+  builtin?: boolean;
+}
+
+export const TEMPLATE_FILE_VERSION = 1;
+export interface TemplateLibraryFile {
+  version: number;
+  templates: SerializedTileTemplate[];
+}
+
+export function serializeTemplate(t: TileTemplate): SerializedTileTemplate {
   return {
-    name: name.trim() || '新瓦片',
-    width: set.tileWidth,
-    height: set.tileHeight,
-    rgba,
-    terrain: defaultTileTerrain(set, set.baseTerrain),
+    id: t.id, name: t.name, mode: t.mode, width: t.width, height: t.height,
+    slots: t.slots, builtin: t.builtin,
+    tiles: t.tiles.map((tile) => ({
+      name: tile.name, corners: tile.corners, rgbaBase64: bytesToBase64(tile.rgba),
+    })),
   };
 }
 
-/** tile16 双网格模板：16 张规范组合，按签名升序生成，供 4×4 排布 */
-export function buildTile16Drafts(set: TerrainSetDef, namePrefix: string): TileDraft[] {
-  const [aId, bId] = dualTerrainPair(set);
-  const colorA = set.terrains.find((t) => t.id === aId)?.color ?? [127, 142, 68, 255];
-  const colorB = set.terrains.find((t) => t.id === bId)?.color ?? [198, 133, 86, 255];
-  const prefix = namePrefix.trim() || set.name;
-  return DUAL_SIGNATURES.map((signature) => ({
-    name: `${prefix} ${signature}`,
-    width: set.tileWidth,
-    height: set.tileHeight,
-    rgba: placeholderPixels('ortho', 'dual-corner', signature, colorA, colorB, set.tileWidth, set.tileHeight),
-    terrain: {
-      ...defaultTileTerrain(set, set.baseTerrain),
-      peeringBits: dualPeeringBits(set, signature),
-    },
-  }));
+export function deserializeTemplate(t: SerializedTileTemplate): TileTemplate {
+  return {
+    id: t.id, name: t.name, mode: t.mode, width: t.width, height: t.height,
+    slots: t.slots, builtin: t.builtin,
+    tiles: t.tiles.map((tile) => ({
+      name: tile.name, corners: tile.corners, rgba: base64ToBytes(tile.rgbaBase64),
+    })),
+  };
+}
+
+/** 默认双网格槽位：A = 草色，B = 泥色（与历史 tile16 参考图一致） */
+export const DEFAULT_TILE16_SLOTS: TemplateSlot[] = [
+  { key: 'A', label: '槽位 A', color: GRASS_COLOR },
+  { key: 'B', label: '槽位 B', color: DIRT_COLOR },
+];
+
+/** 默认 tile16 双网格模板的 4×4 排布：格值为规范签名（TL·8+TR·4+BL·2+BR·1，B 为 1） */
+export const DEFAULT_TILE16_GRID: readonly number[] = [
+  13, 10, 4, 12,
+  6, 8, 0, 1,
+  11, 3, 2, 5,
+  15, 14, 9, 7,
+];
+
+/** 内置 tile16 双网格模板：16 片圆角过渡占位图 + 4 角槽位邻接位，完全独立于地形集 */
+export function createBuiltinTile16Template(tileWidth = 32, tileHeight = 32): TileTemplate {
+  const [a, b] = DEFAULT_TILE16_SLOTS;
+  const tiles: TemplateTile[] = DEFAULT_TILE16_GRID.map((signature, i) => {
+    const corners: Partial<Record<SampleKey, string>> = {};
+    for (const [key, bit] of Object.entries(DUAL_BIT) as [SampleKey, number][]) {
+      corners[key] = (signature & bit) ? b.key : a.key;
+    }
+    return {
+      name: `组合 ${i + 1}（签名 ${signature}）`,
+      corners,
+      rgba: placeholderPixels('ortho', 'dual-corner', signature, a.color, b.color, tileWidth, tileHeight),
+    };
+  });
+  return {
+    id: 'builtin-tile16',
+    name: 'tile16 双网格（16 张）',
+    mode: 'dual-corner',
+    width: tileWidth,
+    height: tileHeight,
+    slots: DEFAULT_TILE16_SLOTS.map((s) => ({ ...s })),
+    tiles,
+    builtin: true,
+  };
+}
+
+/** 内置空白单张模板：1 槽位，邻接位全指向该槽位 */
+export function createBuiltinBlankTemplate(tileWidth = 32, tileHeight = 32): TileTemplate {
+  const a: TemplateSlot = { key: 'A', label: '槽位 A', color: GRASS_COLOR };
+  const corners: Partial<Record<SampleKey, string>> = {};
+  for (const key of modeKeys('dual-corner')) corners[key] = a.key;
+  return {
+    id: 'builtin-blank',
+    name: '空白单张（1 张）',
+    mode: 'dual-corner',
+    width: tileWidth,
+    height: tileHeight,
+    slots: [a],
+    tiles: [{ name: '空白', corners, rgba: new Uint8ClampedArray(tileWidth * tileHeight * 4) }],
+    builtin: true,
+  };
+}
+
+export function createBuiltinTemplates(): TileTemplate[] {
+  return [createBuiltinTile16Template(), createBuiltinBlankTemplate()];
+}
+
+/** 模板像素按槽位色替换为映射后的地形色，再最近邻缩放到目标尺寸 */
+function resizeAndRecolor(
+  src: Uint8ClampedArray, sw: number, sh: number, dw: number, dh: number,
+  slots: TemplateSlot[], mapping: Record<string, TerrainId>, set: TerrainSetDef,
+): Uint8ClampedArray {
+  const colorMap = new Map<string, RGBA>();
+  for (const slot of slots) {
+    const tid = mapping[slot.key];
+    const target = set.terrains.find((t) => t.id === tid)?.color;
+    if (target) colorMap.set(`${slot.color[0]},${slot.color[1]},${slot.color[2]},${slot.color[3]}`, target);
+  }
+  const out = new Uint8ClampedArray(dw * dh * 4);
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.floor((y + 0.5) * sh / dh));
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.floor((x + 0.5) * sw / dw));
+      const si = (sy * sw + sx) * 4;
+      const di = (y * dw + x) * 4;
+      const r = src[si], g = src[si + 1], b = src[si + 2], a = src[si + 3];
+      const mapped = a > 0 ? colorMap.get(`${r},${g},${b},${a}`) : undefined;
+      out[di] = mapped ? mapped[0] : r;
+      out[di + 1] = mapped ? mapped[1] : g;
+      out[di + 2] = mapped ? mapped[2] : b;
+      out[di + 3] = a;
+    }
+  }
+  return out;
+}
+
+/** 按映射把模板实例化为可落盘的 TileDraft[]（槽位 key → 目标地形集的具体地形 id） */
+export function instantiateTemplate(
+  template: TileTemplate,
+  set: TerrainSetDef,
+  mapping: Record<string, TerrainId>,
+  tileWidth: number,
+  tileHeight: number,
+  namePrefix = '',
+): TileDraft[] {
+  const keys = modeKeys(template.mode);
+  return template.tiles.map((t, i) => {
+    const peeringBits: Partial<Record<SampleKey, TerrainId>> = {};
+    const counts = new Map<TerrainId, number>();
+    for (const key of keys) {
+      const slotKey = t.corners[key];
+      if (slotKey === undefined) continue;
+      const tid = mapping[slotKey];
+      if (tid === undefined) continue;
+      peeringBits[key] = tid;
+      counts.set(tid, (counts.get(tid) ?? 0) + 1);
+    }
+    const terrain = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? set.baseTerrain;
+    const rgba = resizeAndRecolor(t.rgba, template.width, template.height, tileWidth, tileHeight, template.slots, mapping, set);
+    return {
+      name: `${namePrefix.trim() || template.name} ${t.name || i + 1}`,
+      width: tileWidth,
+      height: tileHeight,
+      rgba,
+      terrain: { ...defaultTileTerrain(set, terrain), peeringBits },
+    };
+  });
 }
 
 /** 4×4 网格排布坐标（紧密相邻，不允许重叠） */

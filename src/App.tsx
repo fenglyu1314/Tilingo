@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
-import { isTauri, loadDocument, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
+import { isTauri, loadDocument, loadTemplateLibrary, openTemplatesWindow, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
 import {
   bytesToBase64,
   deserializeTilemaps,
@@ -37,11 +37,13 @@ import {
 import {
   closePanelWindow,
   DEFAULT_DOCK_ORDER,
+  DOCK_PANEL_MAX_HEIGHT,
   emitPanelSync,
   LAYOUT_VERSION,
   loadLayout,
   openPanelWindow,
   PANEL_IDS,
+  PANEL_MIN_HEIGHTS,
   PANEL_TITLES,
   saveLayout,
   type PanelAction,
@@ -131,8 +133,40 @@ const EMPTY_SELECTION: SelectionMask | null = null;
 
 const DOCK_SNAP_MARGIN = 48;
 const DOCK_DRAG_SLOP = 4;
-const DOCK_PANEL_MIN_HEIGHT = 72;
-const DOCK_PANEL_MAX_HEIGHT = 1200;
+const DOCK_PANEL_GAP = 3; // 与 .dock-column 的 gap 一致
+
+interface DockLayoutResult {
+  /** 固定面板的高度；fill 面板不在此表中，由 flex 吸收剩余高度 */
+  heights: Partial<Record<PanelId, number>>;
+  fillPanel: PanelId | null;
+}
+
+/** 按各面板最小高度求解停靠列高度；总高不足时关闭填充并整列滚动（D-062） */
+function resolveDockLayout(
+  columnHeight: number,
+  order: PanelId[],
+  collapsed: PanelId[],
+  saved: Partial<Record<PanelId, number>>,
+): DockLayoutResult {
+  const visible = order.filter((p) => !collapsed.includes(p));
+  if (visible.length === 0 || columnHeight <= 0) return { heights: {}, fillPanel: null };
+  const desired = (p: PanelId) => Math.min(DOCK_PANEL_MAX_HEIGHT, Math.max(PANEL_MIN_HEIGHTS[p], saved[p] ?? PANEL_MIN_HEIGHTS[p]));
+  const available = columnHeight - (visible.length - 1) * DOCK_PANEL_GAP;
+  const sumMin = visible.reduce((sum, p) => sum + PANEL_MIN_HEIGHTS[p], 0);
+  const heights: Partial<Record<PanelId, number>> = {};
+  if (sumMin > available) {
+    for (const p of visible) heights[p] = desired(p);
+    return { heights, fillPanel: null };
+  }
+  const fixed = visible.slice(0, -1);
+  const fill = visible[visible.length - 1];
+  const slack = available - sumMin;
+  const extras = fixed.map((p) => desired(p) - PANEL_MIN_HEIGHTS[p]);
+  const totalExtra = extras.reduce((sum, v) => sum + v, 0);
+  const scale = totalExtra > slack ? slack / totalExtra : 1;
+  fixed.forEach((p, i) => { heights[p] = Math.floor(PANEL_MIN_HEIGHTS[p] + extras[i] * scale); });
+  return { heights, fillPanel: fill };
+}
 
 interface PasteDestination {
   kind: 'canvas' | 'tile';
@@ -165,8 +199,15 @@ import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels'
 import { ExtractPaletteDialog, type ExtractTarget } from './ui/PaletteDialogs';
 import { StatusBar } from './ui/StatusBar';
 import { TerrainSetDialog } from './ui/tiles/TerrainSetDialog';
+import { paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint } from './ui/tiles/TileTerrainEditor';
+import { defaultTileTerrain } from './tiles/autotile/godot';
+import { countTerrainSetRefs } from './tiles/terrain/model';
 import { NewTileDialog, type NewTileResult } from './ui/tiles/NewTileDialog';
-import { buildBlankDraft, buildTile16Drafts, findTemplateOrigin, templateGridPositions, type TileDraft } from './tiles/templates/model';
+import {
+  createBuiltinBlankTemplate, createBuiltinTemplates, deserializeTemplate, findTemplateOrigin,
+  instantiateTemplate, templateGridPositions, TEMPLATE_FILE_VERSION,
+  type TemplateLibraryFile, type TileDraft, type TileTemplate,
+} from './tiles/templates/model';
 import { createAutoLayer, createTilemap } from './tiles/tilemap/model';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
 import { TOOL_NAMES, ToolRail } from './ui/ToolRail';
@@ -262,6 +303,12 @@ export default function App() {
   const [activeLayerId, setActiveLayerId] = useState<Id | null>(null);
   const [activeTileId, setActiveTileId] = useState<Id | null>(null);
   const [activeTileLayerId, setActiveTileLayerId] = useState<Id | null>(null);
+  /** Tile 集面板的邻接位涂色模式与地形画笔 */
+  const [paintState, setPaintState] = useState<TileTerrainPaint>({ active: false, brush: 0 });
+  /** 模板库（自带槽位与邻接位数据，由模板管理窗口维护） */
+  const [templates, setTemplates] = useState<TileTemplate[]>(() => createBuiltinTemplates());
+  const paintStrokeRef = useRef<CanvasDocument | null>(null);
+  const paintStrokePushedRef = useRef(false);
   /** Tile 单独编辑模式（D-030）：非空时视口只编辑该 Tile，父画布淡化为背景 */
   const [isolatedTileId, setIsolatedTileId] = useState<Id | null>(null);
   const [renderTick, setRenderTick] = useState(0);
@@ -284,6 +331,7 @@ export default function App() {
   const [floatingPanels, setFloatingPanels] = useState<PanelId[]>([]);
   const [panelHeights, setPanelHeights] = useState<Partial<Record<PanelId, number>>>({});
   const [collapsedPanels, setCollapsedPanels] = useState<PanelId[]>([]);
+  const [dockColumnHeight, setDockColumnHeight] = useState(0);
   const [dockDrag, setDockDrag] = useState<DockDragState | null>(null);
 
   const [newCanvasName, setNewCanvasName] = useState('未命名画布');
@@ -292,8 +340,6 @@ export default function App() {
   const [newCanvasBgMode, setNewCanvasBgMode] = useState<NewCanvasBgMode>('transparent');
   const [newCanvasCustomBg, setNewCanvasCustomBg] = useState<RGBA>(DEFAULT_NEW_CANVAS_CUSTOM_BG);
   const newTileName = '草泥';
-  const newTileBgMode: NewCanvasBgMode = 'custom';
-  const newTileCustomBg: RGBA = DEFAULT_NEW_CANVAS_CUSTOM_BG;
   const [newReferenceScale, setNewReferenceScale] = useState('2');
   const [dialogError, setDialogError] = useState('');
 
@@ -403,11 +449,11 @@ export default function App() {
     return true;
   }, []);
 
-  const commit = useCallback((next: CanvasDocument, before?: CanvasDocument) => {
+  const commit = useCallback((next: CanvasDocument, before?: CanvasDocument, skipHistory = false) => {
     // 变换期间任何文档修改（增删图层、显隐、新建 Tile 等）都先结束变换：
     // 否则提交变换时以变换前快照为底，会把这些修改覆盖掉
     dropTransform();
-    historyRef.current.push(before ?? docRef.current!);
+    if (!skipHistory) historyRef.current.push(before ?? docRef.current!);
     setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
     docRef.current = next;
     setRenderTick((t) => t + 1);
@@ -542,17 +588,8 @@ export default function App() {
     setStatus('已关闭画布');
   }
 
-  function handleCreateTile(result: NewTileResult) {
-    if (!doc) return;
-    const { set } = result;
-    let drafts: TileDraft[];
-    if (result.kind === 'tile16') drafts = buildTile16Drafts(set, result.name);
-    else if (result.kind === 'blank') drafts = [buildBlankDraft(set, result.name, result.background)];
-    else drafts = result.imported?.drafts ?? [];
-    if (!drafts.length) {
-      setDialogError('请先选择 PNG 模板图片');
-      return;
-    }
+  function addTileDrafts(set: TerrainSetDef, drafts: TileDraft[], label = '已创建') {
+    if (!doc || !drafts.length) return;
     const next = cloneDocument(doc);
     let layer = findFirstTileLayer(next);
     if (!layer) {
@@ -576,11 +613,25 @@ export default function App() {
     setActiveTileLayerId(created[0].layers[0]?.id ?? null);
     setDialog(null);
     setDialogError('');
-    setStatus(`已按模板创建 ${created.length} 张 ${set.tileWidth}×${set.tileHeight} Tile（4×4 排布）`);
+    setStatus(`${label} ${created.length} 张 ${set.tileWidth}×${set.tileHeight} Tile`);
     broadcastTiles(next, created[0].id);
   }
 
-  function handleTerrainChange(tileId: Id, config: TileTerrainConfig) {
+  function handleCreateTile(result: NewTileResult) {
+    addTileDrafts(result.set, result.drafts, '已按模板创建');
+  }
+
+  /** Tile 集「+」号：默认创建单个空白 Tile（邻接位全指向底地形） */
+  function handleAddBlankTile() {
+    if (!doc) return;
+    const set = doc.terrainSets.find((s) => s.id === activeTile?.terrain?.terrainSetId) ?? doc.terrainSets[0];
+    if (!set) { showNotice('请先创建地形集'); return; }
+    const template = templates.find((t) => t.id === 'builtin-blank') ?? createBuiltinBlankTemplate(set.tileWidth, set.tileHeight);
+    const drafts = instantiateTemplate(template, set, { A: set.baseTerrain }, set.tileWidth, set.tileHeight, `Tile ${allTiles(doc).length + 1}`);
+    addTileDrafts(set, drafts, '已创建');
+  }
+
+  function handleTerrainChange(tileId: Id, config: TileTerrainConfig, inStroke = false) {
     if (!doc) return;
     const next = cloneDocument(doc);
     for (const layer of next.layers) {
@@ -588,8 +639,70 @@ export default function App() {
       const target = layer.tiles.find((t) => t.id === tileId);
       if (target) target.terrain = { ...config, peeringBits: { ...config.peeringBits } };
     }
+    const stroke = paintStrokeRef.current;
+    if (inStroke && stroke && stroke.id === doc.id) {
+      if (!paintStrokePushedRef.current) {
+        historyRef.current.push(stroke);
+        paintStrokePushedRef.current = true;
+      }
+      commit(next, undefined, true);
+    } else {
+      paintStrokeRef.current = null;
+      paintStrokePushedRef.current = false;
+      commit(next);
+    }
+    broadcastTiles(next, activeTileId);
+  }
+
+  function handlePaintBegin() {
+    if (!doc) return;
+    paintStrokeRef.current = cloneDocument(doc);
+    paintStrokePushedRef.current = false;
+  }
+
+  function handlePaintEnd() {
+    paintStrokeRef.current = null;
+    paintStrokePushedRef.current = false;
+  }
+
+  /** Tile 集手动排序：按全局显示顺序重排，保持每张 tile 原属图层不变 */
+  function handleReorderTile(fromIndex: number, toIndex: number) {
+    if (!doc) return;
+    const flat = allTiles(doc);
+    if (fromIndex < 0 || fromIndex >= flat.length || toIndex < 0 || toIndex >= flat.length || fromIndex === toIndex) return;
+    const [moved] = flat.splice(fromIndex, 1);
+    flat.splice(toIndex, 0, moved);
+    const next = cloneDocument(doc);
+    let k = 0;
+    for (const layer of next.layers) {
+      if (layer.type !== 'tile') continue;
+      const count = layer.tiles.length;
+      layer.tiles = flat.slice(k, k + count);
+      k += count;
+    }
     commit(next);
     broadcastTiles(next, activeTileId);
+  }
+
+  function handlePaintTile(tileId: Id, target: TerrainPaintTarget, value: TerrainPaintValue) {
+    if (!doc) return;
+    const tile = allTiles(doc).find((t) => t.id === tileId);
+    const set = doc.terrainSets.find((s) => s.id === tile?.terrain?.terrainSetId)
+      ?? doc.terrainSets.find((s) => s.id === activeTile?.terrain?.terrainSetId)
+      ?? doc.terrainSets[0];
+    if (!set) return;
+    const base: TileTerrainConfig = tile?.terrain ?? defaultTileTerrain(set, set.baseTerrain);
+    const config: TileTerrainConfig = { ...base, peeringBits: { ...base.peeringBits } };
+    const bit = paintValueToBit(value);
+    if (target === 'center') {
+      if (typeof bit === 'number' && bit >= 0) config.terrain = bit;
+      else return;
+    } else if (bit === undefined) {
+      delete config.peeringBits[target];
+    } else {
+      config.peeringBits[target] = bit;
+    }
+    handleTerrainChange(tileId, config, true);
   }
 
   function handleManageTerrainSets(setId: Id | null = null) {
@@ -610,6 +723,19 @@ export default function App() {
     setDialog(null);
     setEditingTerrainSetId(null);
     setStatus(`${exists ? '已更新' : '已创建'}地形集「${set.name}」`);
+  }
+
+  function handleDeleteTerrainSet(id: Id) {
+    if (!doc) return;
+    const refs = countTerrainSetRefs(doc, id);
+    if (refs > 0) { showNotice(`该地形集仍被 ${refs} 处引用，无法删除`); return; }
+    const next: CanvasDocument = {
+      ...cloneDocument(doc),
+      terrainSets: doc.terrainSets.filter((s) => s.id !== id),
+    };
+    commit(next);
+    broadcastTiles(next, activeTileId);
+    setStatus('已删除地形集');
   }
 
   function handleCloneTile() {
@@ -1575,8 +1701,21 @@ export default function App() {
     fillPanel: PanelId | null; fillHeight: number;
   } | null>(null);
 
-  /** 停靠列中最后一个展开的面板填满剩余高度（PS 式停靠） */
-  const fillPanel = [...dockOrder].reverse().find((p) => !collapsedPanels.includes(p)) ?? null;
+  /** 停靠列高度变化与高度求解（D-062）：最小高度之和超出时整列滚动 */
+  useLayoutEffect(() => {
+    const el = dockColumnRef.current;
+    if (!el) return;
+    const measure = () => setDockColumnHeight(el.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const dockLayout = useMemo(
+    () => resolveDockLayout(dockColumnHeight, dockOrder, collapsedPanels, panelHeights),
+    [dockColumnHeight, dockOrder, collapsedPanels, panelHeights],
+  );
 
   /** 命中停靠列（含左侧吸附边距）时返回插入位置，否则返回 null */
   const hitDockIndex = (panel: PanelId, clientX: number, clientY: number): number | null => {
@@ -1704,10 +1843,11 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    const fillEl = fillPanel && fillPanel !== panel ? panelElsRef.current[fillPanel] : null;
+    const fillId = dockLayout.fillPanel;
+    const fillEl = fillId && fillId !== panel ? panelElsRef.current[fillId] : null;
     panelResizeRef.current = {
       panel, startY: e.clientY, startHeight: el.getBoundingClientRect().height,
-      fillPanel: fillEl ? fillPanel : null, fillHeight: fillEl ? fillEl.getBoundingClientRect().height : 0,
+      fillPanel: fillEl ? fillId : null, fillHeight: fillEl ? fillEl.getBoundingClientRect().height : 0,
     };
   };
 
@@ -1722,9 +1862,12 @@ export default function App() {
       const resize = panelResizeRef.current;
       if (resize) {
         const delta = e.clientY - resize.startY;
+        const min = PANEL_MIN_HEIGHTS[resize.panel];
         // 填充面板要保持至少最小高度：限制被拖面板的最大高度，差值由填充面板吸收
-        const maxByFill = resize.fillPanel ? resize.startHeight + (resize.fillHeight - DOCK_PANEL_MIN_HEIGHT) : DOCK_PANEL_MAX_HEIGHT;
-        const h = Math.max(DOCK_PANEL_MIN_HEIGHT, Math.min(DOCK_PANEL_MAX_HEIGHT, maxByFill, resize.startHeight + delta));
+        const maxByFill = resize.fillPanel
+          ? resize.startHeight + (resize.fillHeight - PANEL_MIN_HEIGHTS[resize.fillPanel])
+          : DOCK_PANEL_MAX_HEIGHT;
+        const h = Math.max(min, Math.min(DOCK_PANEL_MAX_HEIGHT, maxByFill, resize.startHeight + delta));
         setPanelHeights((prev) => ({ ...prev, [resize.panel]: Math.round(h) }));
         return;
       }
@@ -2374,12 +2517,19 @@ export default function App() {
       } else if (a.panel === 'tiles') {
         switch (a.action) {
           case 'select-tile': handlePanelSelectTile(a.id); break;
-          case 'new-tile': setDialogError(''); setDialog('new-tile'); break;
+          case 'add-blank-tile': handleAddBlankTile(); break;
+          case 'create-from-template': setDialogError(''); setDialog('new-tile'); break;
           case 'clone-tile': handleCloneTile(); break;
           case 'delete-tile': handleDeleteTile(); break;
           case 'isolate-tile': handleEnterTileIsolation(a.id); break;
-          case 'set-terrain': handleTerrainChange(a.id, a.terrain); break;
-          case 'manage-terrain-sets': handleManageTerrainSets(); break;
+          case 'paint-begin': handlePaintBegin(); break;
+          case 'paint-end': handlePaintEnd(); break;
+          case 'reorder-tile': handleReorderTile(a.fromIndex, a.toIndex); break;
+          case 'set-terrain': handleTerrainChange(a.id, a.terrain, !!paintStrokeRef.current); break;
+          case 'manage-terrain-sets': handleManageTerrainSets(a.id); break;
+          case 'create-terrain-set': handleManageTerrainSets(); break;
+          case 'update-terrain-set': handleSaveTerrainSet(a.set); break;
+          case 'delete-terrain-set': handleDeleteTerrainSet(a.id); break;
         }
       } else if (a.panel === 'palette') {
         handlePaletteAction(a);
@@ -2439,6 +2589,26 @@ export default function App() {
       .finally(() => { if (!cancelled) settingsLoadedRef.current = true; });
     return () => { cancelled = true; };
   }, [applySettings]);
+
+  // 模板库由模板管理窗口写入 templates.json，主窗口监听变更后刷新
+  useEffect(() => {
+    const refresh = async () => {
+      try {
+        const text = await loadTemplateLibrary();
+        if (!text) return;
+        const parsed = JSON.parse(text) as TemplateLibraryFile;
+        if (parsed?.version === TEMPLATE_FILE_VERSION && Array.isArray(parsed.templates)) {
+          const next = parsed.templates.map(deserializeTemplate);
+          if (next.length) setTemplates(next);
+        }
+      } catch { /* 模板库损坏时保留内置模板 */ }
+    };
+    void refresh();
+    if (!isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    void listen('templates://changed', () => { void refresh(); }).then((fn) => { unlisten = fn; });
+    return () => unlisten?.();
+  }, []);
 
   // 首选项窗口就绪时回推当前设置与快捷键；收到修改时即时生效
   useEffect(() => {
@@ -2538,7 +2708,9 @@ export default function App() {
       label: '瓦片',
       items: [
         { label: '地形集…', action: () => handleManageTerrainSets(), disabled: !doc },
-        { label: '新建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
+        { label: '模板管理…', action: () => void openTemplatesWindow() },
+        { label: '+ 新建 Tile', action: handleAddBlankTile, disabled: !doc },
+        { label: '从模板创建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
         isolatedTile
           ? { label: '返回父画布', action: handleExitTileIsolation }
           : { label: '单独编辑 Tile', action: () => activeTile && handleEnterTileIsolation(activeTile.id), disabled: !activeTile },
@@ -2699,8 +2871,9 @@ export default function App() {
           {dockOrder.map((panel) => {
             const common = {
               sectionRef: (el: HTMLElement | null) => { panelElsRef.current[panel] = el; },
-              height: panelHeights[panel],
-              fill: panel === fillPanel,
+              height: dockLayout.heights[panel],
+              minHeight: PANEL_MIN_HEIGHTS[panel],
+              fill: panel === dockLayout.fillPanel,
               bodyInert: !doc,
               open: !collapsedPanels.includes(panel),
               onToggle: () => setCollapsedPanels((prev) => (prev.includes(panel) ? prev.filter((p) => p !== panel) : [...prev, panel])),
@@ -2742,7 +2915,7 @@ export default function App() {
             <DockPanel key={panel} {...common} title="Tile 集" actions={(
               <>
                 <button type="button" className="small-btn" disabled={!doc} onClick={() => handleManageTerrainSets()}>地形集</button>
-                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>+ 新建</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>模板新建…</button>
               </>
             )}>
               <TileSetPanel
@@ -2751,10 +2924,21 @@ export default function App() {
                 terrainSets={doc?.terrainSets ?? []}
                 onSelectTile={handlePanelSelectTile}
                 onEnterEdit={handleEnterTileIsolation}
-                onAddTile={() => { setDialogError(''); setDialog('new-tile'); }}
+                onAddTile={handleAddBlankTile}
+                onCreateFromTemplate={() => { setDialogError(''); setDialog('new-tile'); }}
                 onContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
                 onTerrainChange={handleTerrainChange}
-                onManageTerrainSets={() => handleManageTerrainSets()}
+                onManageTerrainSets={(id) => handleManageTerrainSets(id ?? null)}
+                onReorderTile={handleReorderTile}
+                paint={paintState}
+                onPaintChange={setPaintState}
+                onPaintTile={handlePaintTile}
+                onPaintBegin={handlePaintBegin}
+                onPaintEnd={handlePaintEnd}
+                doc={doc}
+                onChangeSet={handleSaveTerrainSet}
+                onCreateSet={() => handleManageTerrainSets()}
+                onDeleteSet={handleDeleteTerrainSet}
               />
             </DockPanel>
             );
@@ -2819,13 +3003,13 @@ export default function App() {
       {dialog === 'new-tile' && (
         <NewTileDialog
           terrainSets={doc?.terrainSets ?? []}
+          templates={templates}
           initialSetId={activeTile?.terrain?.terrainSetId ?? doc?.terrainSets[0]?.id ?? null}
           defaultName={newTileName}
-          defaultBgMode={newTileBgMode}
-          defaultCustomBg={newTileCustomBg}
           onSave={handleCreateTile}
           onCancel={() => setDialog(null)}
           onManageTerrainSets={() => handleManageTerrainSets()}
+          onManageTemplates={() => void openTemplatesWindow()}
         />
       )}
       {dialog === 'terrain-set' && (

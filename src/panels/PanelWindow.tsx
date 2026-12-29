@@ -14,11 +14,16 @@ import {
   type PanelId,
   type PanelSyncPayload,
 } from '../ipc/panels';
+import { ContextMenu } from '../ui/Dialogs';
 import { Icon } from '../ui/icons';
-import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag } from '../ui/Panels';
-import { TileTerrainEditor } from '../ui/tiles/TileTerrainEditor';
+import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag, useSwatchDrag } from '../ui/Panels';
+import {
+  normalizeBrush, TerrainPaintBar, TilePeeringOverlay, TileTerrainEditor, usePeeringPaint,
+  paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint,
+} from '../ui/tiles/TileTerrainEditor';
+import type { TileTerrainConfig } from '../types';
 
-function Thumb({ rgba, width, height, smooth = false }: { rgba: string; width: number; height: number; smooth?: boolean }) {
+function Thumb({ rgba, width, height, size = 24, smooth = false }: { rgba: string; width: number; height: number; size?: number; smooth?: boolean }) {
   return (
     <canvas
       ref={(node) => {
@@ -28,7 +33,7 @@ function Thumb({ rgba, width, height, smooth = false }: { rgba: string; width: n
       width={width}
       height={height}
       className={`thumb-canvas ${smooth ? 'thumb-smooth' : ''}`}
-      style={{ width: 24, height: 24 }}
+      style={{ width: size, height: size }}
     />
   );
 }
@@ -48,6 +53,42 @@ export function PanelWindow() {
   }, [panel]);
 
   const send = (action: PanelAction) => void emitPanelAction(action);
+  const [paint, setPaint] = useState<TileTerrainPaint>({ active: false, brush: 0 });
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const activeTileSnapshot = state?.tiles.find((t) => t.active) ?? null;
+  const paintSet = state?.terrainSets.find((s) => s.id === activeTileSnapshot?.terrain?.terrainSetId) ?? state?.terrainSets[0] ?? null;
+  const painting = paint.active && !!paintSet;
+  const suppressClickRef = useRef(false);
+  const { swatchDrag } = useSwatchDrag(
+    (fromIndex, toIndex) => send({ panel: 'tiles', action: 'reorder-tile', fromIndex, toIndex }),
+    true,
+    () => {
+      suppressClickRef.current = true;
+      window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+    },
+    { itemSelector: '.tile-slot:not(.add-slot)', ghostClass: 'tile-drag-ghost', keyAttr: 'tileId', requireShift: painting },
+  );
+  const paintHandlers = usePeeringPaint({
+    brush: paint.brush,
+    onPaint: (tileId, target: TerrainPaintTarget, value: TerrainPaintValue) => {
+      const snap = state?.tiles.find((t) => t.id === tileId);
+      const set = state?.terrainSets.find((s) => s.id === snap?.terrain?.terrainSetId) ?? paintSet;
+      if (!set) return;
+      const base: TileTerrainConfig = snap?.terrain ?? { terrainSetId: set.id, terrain: set.baseTerrain, peeringBits: {}, probability: 1 };
+      const next: TileTerrainConfig = { ...base, peeringBits: { ...base.peeringBits } };
+      const bit = paintValueToBit(value);
+      if (target === 'center') {
+        if (typeof bit === 'number' && bit >= 0) next.terrain = bit;
+      } else if (bit === undefined) {
+        delete next.peeringBits[target];
+      } else {
+        next.peeringBits[target] = bit;
+      }
+      send({ panel: 'tiles', action: 'set-terrain', id: tileId, terrain: next });
+    },
+    onStrokeBegin: () => send({ panel: 'tiles', action: 'paint-begin' }),
+    onStrokeEnd: () => send({ panel: 'tiles', action: 'paint-end' }),
+  });
   const { rowDrag } = useLayerDrag(
     (id, toIndex) => send({ panel: 'layers', action: 'reorder-layer', id, toIndex }),
     (id) => send({ panel: 'layers', action: 'select-layer', id }),
@@ -147,43 +188,89 @@ export function PanelWindow() {
         )}
         {panel === 'tiles' && (
           <>
-            <div className="tile-grid">
-              {(state?.tiles ?? []).map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className={`tile-slot ${t.active ? 'selected' : ''}`}
-                  onClick={() => send({ panel: 'tiles', action: 'select-tile', id: t.id })}
-                  onDoubleClick={() => send({ panel: 'tiles', action: 'isolate-tile', id: t.id })}
-                  title={`${t.name} (${t.width}×${t.height})\n双击单独编辑`}
-                >
-                  <canvas
-                    ref={(node) => {
-                      if (!node) return;
-                      node.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(base64ToBytes(t.rgbaBase64)), t.width, t.height), 0, 0);
+            <div className="tile-set-terrain-bar">
+              <span className="hint">Tile {state?.tiles.length ?? 0} 个</span>
+              <button
+                type="button" className="icon-btn" title="Tile 集菜单" aria-label="Tile 集菜单"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setMenu({ x: r.right - 140, y: r.bottom + 2 });
+                }}
+              ><Icon name="chevron" size={12} /></button>
+            </div>
+            {menu && (
+              <ContextMenu
+                x={menu.x} y={menu.y}
+                onClose={() => setMenu(null)}
+                items={[
+                  { label: '从模板创建 Tile…', action: () => send({ panel: 'tiles', action: 'create-from-template' }) },
+                  { label: 'divider', divider: true },
+                  {
+                    label: painting ? '✓ 绘制邻接位（退出）' : '绘制邻接位',
+                    disabled: !paintSet,
+                    action: () => setPaint({ active: !painting, brush: normalizeBrush(paint.brush, paintSet) }),
+                  },
+                ]}
+              />
+            )}
+            {painting && paintSet && (
+              <TerrainPaintBar
+                set={paintSet}
+                brush={normalizeBrush(paint.brush, paintSet)}
+                onChange={(brush) => setPaint({ active: true, brush })}
+              />
+            )}
+            <div className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
+              {(state?.tiles ?? []).map((t, index) => {
+                const set = state?.terrainSets.find((s) => s.id === t.terrain?.terrainSetId);
+                const terrainName = t.terrain ? set?.terrains.find((x) => x.id === t.terrain?.terrain)?.name ?? `地形 ${t.terrain.terrain}` : '未归属';
+                const bits = t.terrain ? Object.values(t.terrain.peeringBits).filter((v) => v !== undefined) : [];
+                const empty = bits.filter((v) => v === -1).length;
+                const tips = painting
+                  ? '左键涂 · Shift+拖动换位 · 右键空白 · Alt+左键任意 · 双击编辑像素'
+                  : '单击选中 · 拖动换位 · 双击编辑像素 · 右键菜单';
+                const detail = `${t.name}\n${t.width}×${t.height} px · ID ${t.id.slice(0, 8)}\n地形集 ${set?.name ?? '无'} · 本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    data-tile-id={t.id}
+                    className={`tile-slot ${t.active ? 'selected' : ''}`}
+                    {...swatchDrag(index, t.id)}
+                    onClick={() => { if (!suppressClickRef.current) send({ panel: 'tiles', action: 'select-tile', id: t.id }); }}
+                    onDoubleClick={() => send({ panel: 'tiles', action: 'isolate-tile', id: t.id })}
+                    onContextMenu={(e) => {
+                      if (painting && (e.target as Element).closest?.('[data-paint-key]')) return;
+                      e.preventDefault();
                     }}
-                    width={t.width}
-                    height={t.height}
-                    className="thumb-canvas"
-                    style={{ width: 36, height: 36 }}
-                  />
-                  <span className="tile-slot-name">{t.name}</span>
-                  <span className="tile-slot-size mono">{t.width}×{t.height}</span>
-                </button>
-              ))}
-              <button type="button" className="tile-slot add-slot" onClick={() => send({ panel: 'tiles', action: 'new-tile' })}><Icon name="plus" size={18} /></button>
+                    title={detail}
+                  >
+                    <span className="tile-thumb-wrap">
+                      <Thumb rgba={t.rgbaBase64} width={t.width} height={t.height} size={40} />
+                      {painting && set && <TilePeeringOverlay tile={t} set={set} />}
+                    </span>
+                  </button>
+                );
+              })}
+              <button type="button" className="tile-slot add-slot" onClick={() => send({ panel: 'tiles', action: 'add-blank-tile' })} title="新建单个 Tile"><Icon name="plus" size={18} /></button>
             </div>
             <div className="panel-footer two-actions">
               <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'clone-tile' })}>复制</button>
               <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'delete-tile' })}>删除</button>
             </div>
             <TileTerrainEditor
-              tile={(state?.tiles ?? []).find((t) => t.active) ?? null}
+              tile={activeTileSnapshot}
               terrainSets={state?.terrainSets ?? []}
               onChange={(id, terrain) => send({ panel: 'tiles', action: 'set-terrain', id, terrain })}
-              onManageTerrainSets={() => send({ panel: 'tiles', action: 'manage-terrain-sets' })}
+              onManageTerrainSets={(id) => send({ panel: 'tiles', action: 'manage-terrain-sets', id })}
+              paint={paint}
+              onPaintChange={setPaint}
+              showPaintBar={false}
+              tileRefCount={(setId) => (state?.tiles ?? []).filter((t) => t.terrain?.terrainSetId === setId).length}
+              onChangeSet={(set) => send({ panel: 'tiles', action: 'update-terrain-set', set })}
+              onCreateSet={() => send({ panel: 'tiles', action: 'create-terrain-set' })}
+              onDeleteSet={(id) => send({ panel: 'tiles', action: 'delete-terrain-set', id })}
             />
-            <div className="panel-hint">单击选中 · 双击单独编辑</div>
           </>
         )}
         {panel === 'palette' && (

@@ -212,7 +212,8 @@ select:disabled { opacity: 0.6; }
 .dock-column {
   flex: 0 0 var(--dock-width, 300px); width: var(--dock-width, 300px); min-width: 0; min-height: 0;
   border-left: 1px solid var(--border); background: var(--bg-dock);
-  display: flex; flex-direction: column; overflow: hidden; position: relative;
+  display: flex; flex-direction: column; overflow-x: hidden; overflow-y: auto;
+  scrollbar-gutter: stable; position: relative;
 }
 .dock-column.snap-target { box-shadow: inset 0 0 0 2px rgba(91, 156, 255, 0.55); }
 .dock-splitter { width: 5px; flex-shrink: 0; cursor: col-resize; background: var(--bg-inset); border-left: 1px solid var(--border); }
@@ -244,10 +245,10 @@ select:disabled { opacity: 0.6; }
 .dock-panel:hover .dock-tab, .dock-panel.dragging .dock-tab { box-shadow: inset 0 2px 0 var(--accent); }
 /* 设置高度后面板内容按高度伸缩（D-025） */
 .dock-panel.sized { display: flex; flex-direction: column; overflow: hidden; }
-/* 显式高度的面板在窗口变矮时可被压缩，至少保留标题栏 + 少量内容 */
-.dock-panel.sized:not(.fill) { flex-shrink: 1; min-height: 72px; }
-/* 最后一个展开的面板填满停靠列剩余高度 */
-.dock-panel.fill { flex: 1 1 0; min-height: 72px; }
+/* 面板不可被压缩到最小高度以下；总高不足时停靠列整列滚动（D-062） */
+.dock-panel.sized:not(.fill) { flex-shrink: 0; min-height: var(--dock-panel-min-height, 72px); }
+/* 空间充足时最后一个展开的面板填满停靠列剩余高度 */
+.dock-panel.fill { flex: 1 1 0; min-height: var(--dock-panel-min-height, 72px); }
 .dock-panel.sized > .dock-header { flex-shrink: 0; }
 .dock-panel.sized > .dock-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
 .dock-panel.sized .layer-panel-body,
@@ -297,17 +298,20 @@ select:disabled { opacity: 0.6; }
 .panel-footer { padding: 4px 8px; border-top: 1px solid var(--border); }
 .panel-footer button { width: 100%; padding: 3px 6px; display: flex; align-items: center; justify-content: center; gap: 4px; }
 
-/* Tile 集 */
-.tile-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; padding: 8px; }
+/* Tile 集：调色板式紧凑自适应网格（固定正方形槽位，无 4×4 限制） */
+.tile-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, var(--tile-slot-size, 44px));
+  grid-auto-rows: var(--tile-slot-size, 44px); gap: 2px; padding: 6px 8px;
+  align-content: start; user-select: none; overflow: auto;
+}
 .tile-slot {
-  display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 2px;
+  display: flex; align-items: center; justify-content: center; padding: 0;
   background: var(--bg-bar); border: 1px solid var(--border);
 }
 .tile-slot:hover { border-color: var(--border-strong); }
-.tile-slot.selected { border-color: var(--select); }
+.tile-slot.selected { border-color: var(--select); outline: 1px solid var(--select); z-index: 1; }
 .tile-slot.editing { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.tile-slot-name { font-size: 10px; color: var(--text-muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.add-slot { justify-content: center; color: var(--text-muted); min-height: 62px; }
+.add-slot { justify-content: center; color: var(--text-muted); }
 .panel-hint { padding: 0 8px 6px; color: var(--text-muted); font-size: 10px; }
 
 /* 调色板（D-037 / D-038） */
@@ -380,12 +384,14 @@ button.palette-swatch.alpha-checker:hover:not(:disabled) {
 }
 .palette-add:hover { color: var(--accent); border-color: var(--accent); outline: none; }
 /* 色块拖拽：浮动副本 + 落位槽位（参照图层拖拽动画） */
-.palette-drag-ghost {
+.palette-drag-ghost, .tile-drag-ghost {
   position: fixed; left: 0; top: 0; z-index: 300;
   width: var(--palette-swatch-size, 24px); height: var(--palette-swatch-size, 24px);
   pointer-events: none; border: 2px solid var(--accent); opacity: 0.9;
   box-shadow: 0 6px 18px rgba(0,0,0,0.55); will-change: transform;
 }
+.tile-drag-ghost { display: flex; align-items: center; justify-content: center; }
+.tile-drag-ghost .thumb-canvas { width: 100%; height: 100%; }
 .palette-drop-slot {
   position: fixed; left: 0; top: 0; z-index: 250; pointer-events: none;
   border: 1px dashed var(--accent); background: var(--accent-bg);
@@ -708,15 +714,61 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 
 /* 逐 tile 地形邻接位编辑（D-056） */
 .tile-terrain-editor { border-top: 1px solid var(--border); margin-top: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+.dock-panel.sized .tile-terrain-editor { flex: 0 1 auto; min-height: 0; overflow: auto; }
 .tile-terrain-editor .studio-side-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; }
 .terrain-set-form { display: flex; flex-direction: column; gap: 5px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar-alt); }
 .terrain-set-form label { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--text-muted); }
 .terrain-row { display: flex; gap: 6px; }
 .terrain-row .mini-field { flex: 1; }
-.terracing-matrix { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; max-width: 150px; }
-.terracing-cell { height: 26px; border: 1px solid var(--border-strong); border-radius: 3px; background: var(--bg-bar); color: var(--text); font-size: 10px; cursor: pointer; }
-.terracing-cell:hover { border-color: var(--accent); }
-.terracing-cell.empty { visibility: hidden; }
+.terrain-editor-actions { display: inline-flex; gap: 4px; align-items: center; }
+.terrain-editor-actions .small-btn.active, .tile-set-terrain-bar .small-btn.active { border-color: var(--accent); color: var(--accent); }
+.terrain-paint-bar { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar-alt); }
+.terrain-paint-swatches { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.terrain-paint-swatch { width: 24px; height: 24px; padding: 0; border: 2px solid var(--border-strong); border-radius: 4px; cursor: pointer; }
+.terrain-paint-swatch.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.terrain-paint-special { height: 24px; padding: 0 6px; font-size: 10px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar); color: var(--text); cursor: pointer; }
+.terrain-paint-special.active { border-color: var(--accent); color: var(--accent); }
+.terrain-paint-bar .panel-hint { padding: 0; line-height: 1.35; }
+/* 地形配置内的地形集列表：地形颜色决定邻接位遮罩覆盖色 */
+.terrain-set-list { display: flex; flex-direction: column; gap: 4px; padding: 5px 6px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar-alt); }
+.terrain-set-list-items { display: flex; flex-direction: column; gap: 3px; max-height: 180px; overflow-y: auto; }
+.terrain-set-item { border: 1px solid var(--border); border-radius: 3px; background: var(--bg-bar); }
+.terrain-set-item.active { border-color: var(--accent); }
+.terrain-set-item-head { display: flex; align-items: center; gap: 5px; padding: 3px 5px; cursor: pointer; user-select: none; }
+.terrain-set-item-head:hover { background: var(--hover-soft); }
+.terrain-set-caret { display: flex; color: var(--text-muted); }
+.terrain-set-caret.expanded { transform: rotate(90deg); }
+.terrain-set-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.terrain-set-item-body { display: flex; flex-direction: column; gap: 3px; padding: 4px 5px 5px; border-top: 1px solid var(--border); }
+.terrain-set-name-input { height: 22px; padding: 0 6px; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong); border-radius: 3px; font-size: 11px; }
+.terrain-set-list-row { display: flex; align-items: center; gap: 4px; }
+.terrain-set-list-row .terrain-name { flex: 1; min-width: 40px; height: 22px; padding: 0 5px; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong); border-radius: 3px; font-size: 11px; }
+.terrain-set-list .icon-btn { padding: 2px; }
+.terrain-set-list .check-label { font-size: 10px; }
+/* 绘制邻接位态：压暗 Tile 本体，再叠邻接位遮罩 */
+.tile-thumb-wrap { position: relative; display: block; width: 100%; height: 100%; line-height: 0; }
+.tile-thumb-wrap .thumb-canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+.tile-grid.painting .tile-thumb-wrap::after {
+  content: ''; position: absolute; inset: 0; z-index: 1;
+  background: rgba(0, 0, 0, 0.55); pointer-events: none;
+}
+.tile-peering-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+.peering-region { fill-opacity: 0.62; stroke-opacity: 0.95; pointer-events: all; cursor: crosshair; }
+.peering-region.any { fill-opacity: 0; stroke-dasharray: 3 2; }
+.peering-region.reduced { fill-opacity: 0.18; stroke-opacity: 0.35; }
+.peering-region:hover { fill-opacity: 0.85; stroke-opacity: 1; }
+
+/* 模板管理独立窗口 */
+.template-slot-list { display: flex; flex-direction: column; gap: 4px; }
+.template-slot-row { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.template-preview-canvas { width: 224px; height: auto; border: 1px solid var(--border-strong); image-rendering: pixelated; }
+.template-select-row { display: flex; gap: 6px; align-items: center; }
+.template-select-row select { flex: 1; }
+.template-mapping-list { display: flex; flex-direction: column; gap: 5px; padding: 6px 0; }
+.template-mapping-row { display: flex; align-items: center; gap: 8px; }
+.template-mapping-swatch { width: 18px; height: 18px; border: 1px solid var(--border-strong); border-radius: 2px; }
+.template-mapping-key { width: 68px; font-size: 11px; }
+.template-mapping-row select { min-width: 120px; }
 
 /* 地形集管理 / 模板化新建 Tile */
 .tile-set-terrain-bar { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; border-bottom: 1px solid var(--border); }

@@ -39,7 +39,7 @@
 | ④ | 文档标签栏 | Document Tab Bar | 中央区顶部；画布标签的切换与关闭、`+` 新建画布按钮、当前图层模式提示 | `src/App.tsx` 中的 `.doc-tabs` |
 | ⑥ | 画布视口 | Canvas Viewport | 显示并编辑画布的可视区域；编辑器舞台 `.editor-stage` 由 18px 横向 / 纵向标尺与 `.editor-viewport` 构成，视口内是绘制用的 `<canvas>`，另有选区行军蚁覆盖层与视口提示 | `src/editor/EditorPanel.tsx`、`src/ui/Ruler.tsx`、`src/styles.css` 中的 `.selection-march` / `.viewport-hint` |
 | ④⑥ | 文档区 / 工作区 | Document Area / Workspace | 中央一栏的统称（不含 ⑤ 工具选项栏）；无画布时显示空状态 | `src/App.tsx` 中的 `.center-area` |
-| ⑦ | 停靠区 | Dock / Dock Column | 右侧容纳面板的栏位；顺序、宽度、面板高度与折叠状态持久化到 `layout.json`，最后一个展开的面板填满剩余高度 | `src/App.tsx` 中的 `.dock-column`、`src/ipc/panels.ts` |
+| ⑦ | 停靠区 | Dock / Dock Column | 右侧容纳面板的栏位；顺序、宽度、面板高度与折叠状态持久化到 `layout.json`，空间充足时最后一个展开的面板填满剩余高度；各面板有最小高度，总高不足时停靠列出现纵向滚动条（D-062） | `src/App.tsx` 中的 `.dock-column`、`src/ipc/panels.ts` |
 | ⑦ | 面板 | Panel | 停靠区里的功能块：图层、Tile 集、调色板 | `src/ui/DockPanel.tsx`、`src/ui/Panels.tsx` |
 | ⑦ | 浮动面板 | Floating Panel | 从停靠区拖出的面板，是无系统边框、自绘标题栏的独立窗口；拖回停靠列即吸附，关闭后可经「窗口」菜单重新显示（D-025） | `src/panels/PanelWindow.tsx`、`src/ipc/panels.ts` |
 | ⑧ | 状态栏 | Status Bar | 横跨窗口底部；依次显示状态提示、画布坐标 `X`、Tile 内像素坐标 `PX`、缩放百分比、当前 Tile 名、当前图层名、Tile 块数 / 放置格数、当前图层模式 | `src/ui/StatusBar.tsx` |
@@ -49,7 +49,7 @@
 
 | 中文 | 英文 | 说明 |
 |---|---|---|
-| 面板标题头 | Panel Header / Tab Header | `.dock-header`：深色标题条含拖动握把、标签式标题、折叠箭头与操作区；点击折叠 / 展开，拖动重排或拖出浮动；底边 `.dock-resize-handle` 拖动调整面板高度（D-025 / D-026） |
+| 面板标题头 | Panel Header / Tab Header | `.dock-header`：深色标题条含拖动握把、标签式标题、折叠箭头与操作区；点击折叠 / 展开，拖动重排或拖出浮动；底边 `.dock-resize-handle` 拖动调整面板高度，不小于该面板最小高度（D-025 / D-026 / D-062） |
 | 工具组 | Tool Group | 工具箱按组排列，组间 `.rail-divider` 分隔；按钮右下角显示单键快捷键徽标 |
 | 选区行军蚁 | Marching Ants | `.selection-march`：PS 式黑白虚线选区边框，按画布世界像素坐标定位并随视图缩放平移；用 CSS 动画实现，不触发画布重绘 |
 | 视口提示 | Viewport Hint | `.viewport-hint`：视口左下角的当前图层、临时工具与操作提示文字 |

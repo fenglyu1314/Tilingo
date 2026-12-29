@@ -15,7 +15,8 @@ export const BLOB_BIT: Partial<Record<SampleKey, number>> = { N: 1, NE: 2, E: 4,
 /** 双网格规范索引（§7.3）：index = TL·8 + TR·4 + BL·2 + BR·1，某角为地形 B 记 1；0 = 纯 A，15 = 纯 B */
 export const DUAL_BIT: Partial<Record<SampleKey, number>> = { TL: 8, TR: 4, BL: 2, BR: 1 };
 
-const BLOB_CORNERS: [SampleKey, SampleKey, SampleKey][] = [['NE', 'N', 'E'], ['SE', 'S', 'E'], ['SW', 'S', 'W'], ['NW', 'N', 'W']];
+/** blob 角位及其两侧边位：[角位, 边位 A, 边位 B]；Godot 3×3 minimal 归约共用 */
+export const BLOB_CORNERS: [SampleKey, SampleKey, SampleKey][] = [['NE', 'N', 'E'], ['SE', 'S', 'E'], ['SW', 'S', 'W'], ['NW', 'N', 'W']];
 
 /** blob 约简：角位只在其两侧边位都为 1 时保留 */
 export function reduceBlobMask(mask: number): number {

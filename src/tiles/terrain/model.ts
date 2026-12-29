@@ -28,10 +28,9 @@ export function createTerrainSet(
   tileHeight: number,
   terrainNames?: string[],
 ): TerrainSetDef {
-  const names = terrainNames && terrainNames.length
+  const finalNames = terrainNames && terrainNames.length
     ? terrainNames.slice()
     : mode === 'dual-corner' ? ['草', '泥'] : ['地形 0'];
-  const finalNames = mode === 'dual-corner' ? [names[0] || '草', names[1] || '泥'] : names;
   const terrains: TerrainDef[] = finalNames.map((n, i) => ({
     id: i,
     name: n.trim() || `地形 ${i}`,
@@ -48,13 +47,13 @@ export function createTerrainSet(
   };
 }
 
-/** 双网格固定 2 种地形（D-046），不允许增减；其它模式至少保留 1 种 */
-export function canAddTerrain(set: TerrainSetDef): boolean {
-  return set.mode !== 'dual-corner';
+/** 所有模式均可自由增删地形（至少保留 1 种，避免空地形集） */
+export function canAddTerrain(_set: TerrainSetDef): boolean {
+  return true;
 }
 
 export function canRemoveTerrain(set: TerrainSetDef): boolean {
-  return set.mode !== 'dual-corner' && set.terrains.length > 1;
+  return set.terrains.length > 1;
 }
 
 export function addTerrain(set: TerrainSetDef, name?: string, color?: RGBA): TerrainSetDef {
@@ -117,6 +116,19 @@ export function countTerrainRefs(doc: CanvasDocument, set: TerrainSetDef, terrai
     }
   }
   return { tiles, peeringBits, cells, total: tiles + peeringBits + cells };
+}
+
+/** 统计地形集在 Tile 与 Tilemap 自动层中的引用数（删除地形集前校验） */
+export function countTerrainSetRefs(doc: CanvasDocument, setId: Id): number {
+  let count = 0;
+  for (const layer of doc.layers) {
+    if (layer.type !== 'tile') continue;
+    for (const t of layer.tiles) if (t.terrain?.terrainSetId === setId) count++;
+  }
+  for (const map of doc.tilemaps) {
+    for (const l of map.layers) if (l.mode === 'auto' && l.tilesetId === setId) count += l.cells.length;
+  }
+  return count;
 }
 
 /** 供规则解算器消费的 Terrain[]（颜色直接来自地形定义） */
