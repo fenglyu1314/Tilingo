@@ -56,7 +56,7 @@ export function PanelWindow() {
   const [paint, setPaint] = useState<TileTerrainPaint>({ active: false, brush: 0 });
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const activeTileSnapshot = state?.tiles.find((t) => t.active) ?? null;
-  const paintSet = state?.terrainSets.find((s) => s.id === activeTileSnapshot?.terrain?.terrainSetId) ?? state?.terrainSets[0] ?? null;
+  const paintSet = state?.terrainSet ?? null;
   const painting = paint.active && !!paintSet;
   const suppressClickRef = useRef(false);
   const { swatchDrag } = useSwatchDrag(
@@ -72,7 +72,7 @@ export function PanelWindow() {
     brush: paint.brush,
     onPaint: (tileId, target: TerrainPaintTarget, value: TerrainPaintValue) => {
       const snap = state?.tiles.find((t) => t.id === tileId);
-      const set = state?.terrainSets.find((s) => s.id === snap?.terrain?.terrainSetId) ?? paintSet;
+      const set = paintSet;
       if (!set) return;
       const base: TileTerrainConfig = snap?.terrain ?? { terrainSetId: set.id, terrain: set.baseTerrain, peeringBits: {}, probability: 1 };
       const next: TileTerrainConfig = { ...base, peeringBits: { ...base.peeringBits } };
@@ -222,14 +222,14 @@ export function PanelWindow() {
             )}
             <div className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
               {(state?.tiles ?? []).map((t, index) => {
-                const set = state?.terrainSets.find((s) => s.id === t.terrain?.terrainSetId);
+                const set = paintSet;
                 const terrainName = t.terrain ? set?.terrains.find((x) => x.id === t.terrain?.terrain)?.name ?? `地形 ${t.terrain.terrain}` : '未归属';
                 const bits = t.terrain ? Object.values(t.terrain.peeringBits).filter((v) => v !== undefined) : [];
                 const empty = bits.filter((v) => v === -1).length;
                 const tips = painting
                   ? '左键涂 · Shift+拖动换位 · 右键空白 · Alt+左键任意 · 双击编辑像素'
                   : '单击选中 · 拖动换位 · 双击编辑像素 · 右键菜单';
-                const detail = `${t.name}\n${t.width}×${t.height} px · ID ${t.id.slice(0, 8)}\n地形集 ${set?.name ?? '无'} · 本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
+                const detail = `${t.name}\n${t.width}×${t.height} px · ID ${t.id.slice(0, 8)}\n本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
                 return (
                   <button
                     key={t.id}
@@ -260,16 +260,13 @@ export function PanelWindow() {
             </div>
             <TileTerrainEditor
               tile={activeTileSnapshot}
-              terrainSets={state?.terrainSets ?? []}
+              terrainSet={paintSet}
               onChange={(id, terrain) => send({ panel: 'tiles', action: 'set-terrain', id, terrain })}
-              onManageTerrainSets={(id) => send({ panel: 'tiles', action: 'manage-terrain-sets', id })}
+              onManageTerrainSet={() => send({ panel: 'tiles', action: 'manage-terrain-set' })}
               paint={paint}
               onPaintChange={setPaint}
               showPaintBar={false}
-              tileRefCount={(setId) => (state?.tiles ?? []).filter((t) => t.terrain?.terrainSetId === setId).length}
               onChangeSet={(set) => send({ panel: 'tiles', action: 'update-terrain-set', set })}
-              onCreateSet={() => send({ panel: 'tiles', action: 'create-terrain-set' })}
-              onDeleteSet={(id) => send({ panel: 'tiles', action: 'delete-terrain-set', id })}
             />
           </>
         )}

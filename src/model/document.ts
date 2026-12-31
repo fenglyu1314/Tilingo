@@ -1,4 +1,5 @@
 import { cloneLayerCells } from '../tiles/tilemap/model';
+import { createTerrainSet } from '../tiles/terrain/model';
 import type { AffineMatrix, BrushShape, CanvasBase, CanvasDocument, CanvasLayer, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TileLayer, TransformSession } from '../types';
 
 export const MAX_RESOLUTION_SCALE = 8;
@@ -63,7 +64,7 @@ export function createEmptyDocument(name: string, width: number, height: number,
     gridSize,
     showGrid: true,
     layers: [base],
-    terrainSets: [],
+    terrainSet: createTerrainSet('dual-corner', 32, 32),
     tilemaps: [],
   };
 }
@@ -115,7 +116,7 @@ export function cloneDocument(doc: CanvasDocument): CanvasDocument {
     layers: doc.layers.map((layer) => layer.type === 'tile'
       ? { ...layer, tiles: layer.tiles.map(cloneTileInstance) }
       : clonePixelLayer(layer)),
-    terrainSets: doc.terrainSets.map((ts) => ({ ...ts, terrains: ts.terrains.map((t) => ({ ...t, color: [...t.color] as RGBA })) })),
+    terrainSet: { ...doc.terrainSet, terrains: doc.terrainSet.terrains.map((t) => ({ ...t, color: [...t.color] as RGBA })) },
     tilemaps: doc.tilemaps.map((m) => ({ ...m, layers: m.layers.map((l) => cloneLayerCells(l)) })),
   };
 }

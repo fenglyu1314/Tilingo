@@ -1,6 +1,6 @@
 # 06 单画布 + 智能对象 Tile 改造方案
 
-> 状态：**已落地**（决策 `D-055`～`D-058`，状态只在 `Docs/DecisionLog.md` 维护；原 `Docs/05-TileSystem.md` 的 `D-042`～`D-054` 中双文档与预览窗口退役相关条目由本方案修订；实施结果见 §5.1，未验证项见 §6）。
+> 状态：**已落地**（决策 `D-055`～`D-058`，地形集单值化修订见 `D-063`，状态只在 `Docs/DecisionLog.md` 维护；原 `Docs/05-TileSystem.md` 的 `D-042`～`D-054` 中双文档与预览窗口退役相关条目由本方案修订；实施结果见 §5.1，未验证项见 §6）。
 > 依据：`Docs/DecisionLog.md`（D-002～D-054）、`Docs/05-TileSystem.md`、Godot 4 官方文档（`https://docs.godotengine.org/zh-cn/4.5/tutorials/2d/using_tilesets.html`、`https://docs.godotengine.org/zh-cn/latest/classes/class_tiledata.html`、`https://docs.godotengine.org/zh-cn/latest/classes/class_tileset.html`）、现行代码（工作区未提交重构与 HEAD 基线）。
 > 定位：绘画是软件核心，Tilemap 是附加功能，用于解决传统绘画软件无法观察自动地块拼贴效果的问题；主要服务 Godot 项目（含自研双网格系统）。
 
@@ -13,7 +13,7 @@
 - 右侧停靠区提供「Tile 集」块，创建、复制、管理当前画布的 tile，并编辑每张 tile 的地形配置与邻接位。
 - **独立 tilemap 窗口**引用画布上的 tile 对象，只读其合成后的 RGBA 做自动/手动拼贴预览；tileset 归属当前画布，不跨画布共享。
 
-与 Godot 的差别只在入口：Godot 是「图集 → 切分 tile → 配地形集」，本软件每个 tile 本身就是独立子画布，**没有切图步骤**，地形集由用户把画布中的 tile 按 `terrainSetId` 组合形成。
+与 Godot 的差别只在入口：Godot 是「图集 → 切分 tile → 配地形集」，本软件每个 tile 本身就是独立子画布，**没有切图步骤**；每个画布只有一套地形集（`CanvasDocument.terrainSet`，D-063），新建画布自动生成，画布内全部 tile 归属该地形集。
 
 ## 2. 概念模型
 
@@ -47,7 +47,7 @@ Tile
 
 ### 2.3 地形集与邻接位（Godot 单值口径）
 
-地形集由画布中 `terrainSetId` 相同的全部 tile 自然构成，配置包含 `mode` 与地形列表（草/泥/水等，各带 id、名称、标识色）。每个邻接位只填一个地形 id 或 `-1`（空白），**不做「每方向多地形集合」**（依据 Godot `TileData.set_terrain_peering_bit` 与 `https://docs.godotengine.org/zh-cn/4.5/tutorials/2d/using_tilesets.html` 的「地形邻接值」说明）。
+地形集为画布级单一属性 `CanvasDocument.terrainSet`（D-063），画布内全部 tile 归属该地形集，配置包含 `mode` 与地形列表（草/泥/水等，各带 id、名称、标识色）；不提供多地形集的新建与选择。每个邻接位只填一个地形 id 或 `-1`（空白），**不做「每方向多地形集合」**（依据 Godot `TileData.set_terrain_peering_bit` 与 `https://docs.godotengine.org/zh-cn/4.5/tutorials/2d/using_tilesets.html` 的「地形邻接值」说明）。
 
 模式以 Godot 三种 `TerrainMode` 为 UI 口径，与现有 `src/tiles/autotile/model.ts:22` 的 `AutotileMode` 映射如下（语义接近但**不硬套**，实施时按 Godot 文档对齐位映射与归约规则）：
 
@@ -61,7 +61,7 @@ Tile
 
 ### 2.4 tilemap 系统与双层
 
-- 独立窗口内的 tilemap 系统持有若干地形集配置与若干 Tilemap；**tileset 归属当前画布**，不跨画布共享。
+- 独立窗口内的 tilemap 系统消费当前画布的单一地形集与若干 Tilemap；**tileset 归属当前画布**，不跨画布共享。
 - 每个 Tilemap 可有若干层，按层区分模式（对应 `src/tiles/tilemap/model.ts:36` 的 `AutoTilemapLayer | ManualTilemapLayer`）：
   - **自动地块层**：统一 tile/格尺寸，刷地形；按绑定地形集与各 tile 邻接位解算显示哪张 tile。自动 tile 尺寸应统一（建议画布级统一一个尺寸 `[待定]`）。
   - **手动层**：直接刷单张 tile；尺寸可与自动层不同，用于道具类物件（如地面树木），按锚点对齐并支持翻转/旋转（`src/tiles/tilemap/model.ts:168` 的 `ManualCell` 已有 flip/rot，需补跨格尺寸与锚点）。
@@ -86,7 +86,7 @@ Tile
 
 ## 4. UI 形态与窗口同步
 
-- **画布右侧停靠「Tile 集」块**：接入既有停靠/浮动面板体系（HEAD 的 `src/ui/Panels.tsx`、`DockPanel.tsx`、`PanelWindow.tsx`），列出当前画布全部 tile；支持新建、复制、双击进入编辑会话，以及选中 tile 后编辑 `terrainSetId`、`terrain` 与 3×3/4 角邻接位（为每个方向刷草/泥/水或 `-1` 空白）与变体概率。
+- **画布右侧停靠「Tile 集」块**：接入既有停靠/浮动面板体系（HEAD 的 `src/ui/Panels.tsx`、`DockPanel.tsx`、`PanelWindow.tsx`），列出当前画布全部 tile；支持新建、复制、双击进入编辑会话，以及选中 tile 后编辑 `terrain` 与 3×3/4 角邻接位（为每个方向刷草/泥/水或 `-1` 空白）与变体概率；单一地形集的设置入口保留，但不提供新建与选择。
 - **独立 tilemap 窗口**：恢复 HEAD 的 `preview.html` / `src/preview/` 窗口框架与 `src/ipc/events.ts` 的 `emitTo`、`open_preview_window` 通道；窗口内渲染换用 `src/ui/tiles/TilemapView.tsx` + `Atlas` + `TileRenderer` 的自动拼接实现。
 - **同步方向**：主窗口为权威，持有画布文档（含 tile 子画布、地形配置与 tilemap 格数据）；tile 像素与配置变更经事件推送到 tilemap 窗口，窗口内的地形/放置操作回传主窗口落盘后广播，避免双写冲突。跨窗口延迟与内存开销 `[待验证]`（`L0-203`，需实测后给出条件与数据）。
 

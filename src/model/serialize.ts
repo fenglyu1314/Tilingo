@@ -1,7 +1,7 @@
 import type { AutotileMode, TerrainId } from '../tiles/autotile/model';
 import type { GridKind } from '../tiles/geometry';
 import type { ManualCell, Tilemap, TilemapLayer } from '../tiles/tilemap/model';
-import { migrateTerrainSet } from '../tiles/terrain/model';
+import { createTerrainSet, migrateTerrainSet } from '../tiles/terrain/model';
 import type { CanvasDocument, CanvasLayer, Id, LayerRole, PixelLayer, RGBA, TerrainDef, TileInstance, TileLayer, TileTerrainConfig } from '../types';
 
 interface SerializedPixelLayer {
@@ -49,7 +49,6 @@ interface SerializedTileLayer {
 
 interface SerializedTerrainSetDef {
   id: Id;
-  name: string;
   mode: AutotileMode;
   terrains?: TerrainDef[];
   terrainNames?: string[]; // v4 及以前：下标即地形 id
@@ -83,7 +82,7 @@ type SerializedCanvasLayer = SerializedPixelLayer | SerializedTileLayer;
 
 interface SerializedDocument {
   format: 'tilingo-canvas';
-  version: 2 | 3 | 4 | 5;
+  version: 2 | 3 | 4 | 5 | 6;
   id: Id;
   name: string;
   savePath: string;
@@ -92,7 +91,8 @@ interface SerializedDocument {
   gridSize: number;
   showGrid: boolean;
   layers: SerializedCanvasLayer[];
-  terrainSets?: SerializedTerrainSetDef[];
+  terrainSet?: SerializedTerrainSetDef;
+  terrainSets?: SerializedTerrainSetDef[]; // v5 及以前：多地形集列表，迁移取首项
   tilemaps?: SerializedTilemap[];
 }
 
@@ -217,7 +217,7 @@ function decodeTilemap(data: SerializedTilemap): Tilemap {
 export function serializeDocument(doc: CanvasDocument): string {
   const payload: SerializedDocument = {
     format: 'tilingo-canvas',
-    version: 5,
+    version: 6,
     id: doc.id,
     name: doc.name,
     savePath: doc.savePath,
@@ -226,7 +226,7 @@ export function serializeDocument(doc: CanvasDocument): string {
     gridSize: doc.gridSize,
     showGrid: doc.showGrid,
     layers: doc.layers.map(encodeCanvasLayer),
-    terrainSets: doc.terrainSets.map((ts) => ({ ...ts, terrains: ts.terrains.map((t) => ({ ...t, color: [...t.color] as RGBA })) })),
+    terrainSet: { ...doc.terrainSet, terrains: doc.terrainSet.terrains.map((t) => ({ ...t, color: [...t.color] as RGBA })) },
     tilemaps: doc.tilemaps.map((m) => ({
       id: m.id, name: m.name, geometry: m.geometry,
       cellWidth: m.cellWidth, cellHeight: m.cellHeight,
@@ -239,8 +239,18 @@ export function serializeDocument(doc: CanvasDocument): string {
 
 export function deserializeDocument(json: string): CanvasDocument {
   const data = JSON.parse(json) as SerializedDocument;
-  if (data.format !== 'tilingo-canvas' || ![2, 3, 4, 5].includes(data.version)) {
+  if (data.format !== 'tilingo-canvas' || ![2, 3, 4, 5, 6].includes(data.version)) {
     throw new Error('不支持的画布格式或版本');
+  }
+  const rawSet = data.terrainSet ?? data.terrainSets?.[0];
+  const terrainSet = rawSet ? migrateTerrainSet(rawSet) : createTerrainSet('dual-corner', 32, 32);
+  const layers = data.layers.map(decodeCanvasLayer);
+  // 旧版多地形集文件中残留的其他 terrainSetId 统一归到当前画布唯一地形集
+  for (const layer of layers) {
+    if (layer.type !== 'tile') continue;
+    for (const tile of layer.tiles) {
+      if (tile.terrain) tile.terrain = { ...tile.terrain, terrainSetId: terrainSet.id };
+    }
   }
   return {
     id: data.id,
@@ -250,8 +260,8 @@ export function deserializeDocument(json: string): CanvasDocument {
     height: data.height,
     gridSize: data.gridSize,
     showGrid: data.showGrid,
-    layers: data.layers.map(decodeCanvasLayer),
-    terrainSets: (data.terrainSets ?? []).map((ts) => migrateTerrainSet(ts)),
+    layers,
+    terrainSet,
     tilemaps: (data.tilemaps ?? []).map(decodeTilemap),
   };
 }

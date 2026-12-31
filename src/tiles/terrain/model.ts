@@ -4,7 +4,7 @@ import { DEFAULT_TERRAIN_COLORS, type AutotileMode, type Terrain, type TerrainId
 
 /**
  * 地形集模型与纯操作（稳定 id + 引用提示）：
- * 画布级权威数据为 CanvasDocument.terrainSets，主窗口写入，tilemap 窗口只读消费。
+ * 画布级权威数据为 CanvasDocument.terrainSet（单一地形集，D-063），主窗口写入，tilemap 窗口只读消费。
  */
 
 /** 与用户草+泥 tile16 图一致的默认地形配色 */
@@ -22,7 +22,6 @@ export function nextTerrainId(set: TerrainSetDef): TerrainId {
 }
 
 export function createTerrainSet(
-  name: string,
   mode: AutotileMode,
   tileWidth: number,
   tileHeight: number,
@@ -38,7 +37,6 @@ export function createTerrainSet(
   }));
   return {
     id: newId(),
-    name: name.trim() || '地形集',
     mode,
     terrains,
     baseTerrain: terrains[0].id,
@@ -118,30 +116,16 @@ export function countTerrainRefs(doc: CanvasDocument, set: TerrainSetDef, terrai
   return { tiles, peeringBits, cells, total: tiles + peeringBits + cells };
 }
 
-/** 统计地形集在 Tile 与 Tilemap 自动层中的引用数（删除地形集前校验） */
-export function countTerrainSetRefs(doc: CanvasDocument, setId: Id): number {
-  let count = 0;
-  for (const layer of doc.layers) {
-    if (layer.type !== 'tile') continue;
-    for (const t of layer.tiles) if (t.terrain?.terrainSetId === setId) count++;
-  }
-  for (const map of doc.tilemaps) {
-    for (const l of map.layers) if (l.mode === 'auto' && l.tilesetId === setId) count += l.cells.length;
-  }
-  return count;
-}
-
 /** 供规则解算器消费的 Terrain[]（颜色直接来自地形定义） */
 export function compileTerrains(set: Pick<TerrainSetDef, 'terrains'>): Terrain[] {
   return set.terrains.map((t) => ({ id: t.id, name: t.name, color: t.color }));
 }
 
 /** 兼容旧版 terrainNames 数组的反序列化迁移 */
-export function migrateTerrainSet(raw: Partial<TerrainSetDef> & { id: Id; name: string; mode: AutotileMode; tileWidth: number; tileHeight: number; terrainNames?: string[] }): TerrainSetDef {
+export function migrateTerrainSet(raw: Partial<TerrainSetDef> & { id: Id; mode: AutotileMode; tileWidth: number; tileHeight: number; terrainNames?: string[] }): TerrainSetDef {
   if (Array.isArray(raw.terrains) && raw.terrains.length) {
     return {
       id: raw.id,
-      name: raw.name,
       mode: raw.mode,
       terrains: raw.terrains.map((t) => ({ id: t.id, name: t.name, color: t.color })),
       baseTerrain: raw.baseTerrain ?? raw.terrains[0].id,
@@ -150,5 +134,5 @@ export function migrateTerrainSet(raw: Partial<TerrainSetDef> & { id: Id; name: 
     };
   }
   const names = raw.terrainNames && raw.terrainNames.length ? raw.terrainNames : ['草', '泥'];
-  return createTerrainSet(raw.name, raw.mode, raw.tileWidth, raw.tileHeight, names);
+  return createTerrainSet(raw.mode, raw.tileWidth, raw.tileHeight, names);
 }

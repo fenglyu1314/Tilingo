@@ -75,7 +75,7 @@ export function deserializeTilemaps(maps: SerializedTilemap[]): Tilemap[] {
 export interface TilesUpdatedPayload {
   docId: Id;
   docName: string;
-  terrainSets: TerrainSetDef[];
+  terrainSet: TerrainSetDef | null;
   tilemaps: SerializedTilemap[];
   tiles: SerializedTileAsset[];
   selectedTileId: string | null;
@@ -86,7 +86,7 @@ export interface TilemapUpdatePayload {
   tilemaps: SerializedTilemap[];
 }
 
-/** tilemap 窗口 → 主窗口：新建 Tilemap（地形集与 Tilemap 解耦，仍由主窗口落盘） */
+/** tilemap 窗口 → 主窗口：新建 Tilemap（绑定画布唯一地形集，仍由主窗口落盘） */
 export interface CreateTilemapPayload {
   docId: Id;
   name: string;
@@ -94,7 +94,6 @@ export interface CreateTilemapPayload {
   height: number;
   cellWidth: number;
   cellHeight: number;
-  terrainSetId: Id;
 }
 
 export function bytesToBase64(bytes: Uint8ClampedArray): string {

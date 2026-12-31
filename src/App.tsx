@@ -56,7 +56,7 @@ import {
   type PersistedLayout,
 } from './ipc/panels';
 import { loadPaletteLibrary, savePaletteLibrary } from './ipc/palettes';
-import { DEFAULT_CANVAS_SIZE, DEFAULT_CHECKER_SIZE, DEFAULT_GRID_COLOR, DEFAULT_GRID_SIZE, DEFAULT_UNDO_DEPTH, loadSettings, saveSettings, type AppSettings } from './ipc/settings';
+import { DEFAULT_CANVAS_SIZE, DEFAULT_CHECKER_SIZE, DEFAULT_GRID_COLOR, DEFAULT_GRID_SIZE, DEFAULT_SETTINGS, DEFAULT_UNDO_DEPTH, loadSettings, saveSettings, type AppSettings } from './ipc/settings';
 import { applyCheckerSize, applyGridSize, applyTheme, emitCheckerChanged, emitGridSizeChanged, emitThemeChanged, resolveFromSettings } from './theme/store';
 import type { ThemePreset } from './theme/presets';
 import type { ThemeTokens } from './theme/tokens';
@@ -201,7 +201,6 @@ import { StatusBar } from './ui/StatusBar';
 import { TerrainSetDialog } from './ui/tiles/TerrainSetDialog';
 import { paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint } from './ui/tiles/TileTerrainEditor';
 import { defaultTileTerrain } from './tiles/autotile/godot';
-import { countTerrainSetRefs } from './tiles/terrain/model';
 import { NewTileDialog, type NewTileResult } from './ui/tiles/NewTileDialog';
 import {
   createBuiltinBlankTemplate, createBuiltinTemplates, deserializeTemplate, findTemplateOrigin,
@@ -324,7 +323,6 @@ export default function App() {
   const [viewCommand, setViewCommand] = useState<ViewCommand | undefined>(undefined);
   const [transform, setTransform] = useState<TransformSession | null>(null);
   const [dialog, setDialog] = useState<'new-canvas' | 'new-tile' | 'new-reference' | 'terrain-set' | null>(null);
-  const [editingTerrainSetId, setEditingTerrainSetId] = useState<Id | null>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; tileId: Id } | null>(null);
   const [dockWidth, setDockWidth] = useState(300);
   const [dockOrder, setDockOrder] = useState<PanelId[]>(DEFAULT_DOCK_ORDER);
@@ -473,7 +471,7 @@ export default function App() {
     void emitTilesUpdated({
       docId: target.id,
       docName: target.name,
-      terrainSets: target.terrainSets,
+      terrainSet: target.terrainSet,
       tilemaps: serializeTilemaps(target.tilemaps),
       tiles: assets,
       selectedTileId: tileId,
@@ -498,8 +496,7 @@ export default function App() {
   useEffect(() => listenCreateTilemap((payload) => {
     const cur = docRef.current;
     if (!cur || payload.docId !== cur.id) return;
-    const set = cur.terrainSets.find((s) => s.id === payload.terrainSetId);
-    if (!set) return;
+    const set = cur.terrainSet;
     const map = createTilemap({
       name: payload.name,
       geometry: 'ortho',
@@ -512,7 +509,7 @@ export default function App() {
     const next: CanvasDocument = { ...cur, tilemaps: [...cur.tilemaps, map] };
     commit(next);
     broadcastTiles(next, activeTileId);
-    setStatus(`已新建 Tilemap「${map.name}」并绑定地形集「${set.name}」`);
+    setStatus(`已新建 Tilemap「${map.name}」`);
   }), [commit, broadcastTiles, activeTileId]);
 
   // 单独编辑的 Tile 不复存在（被删除、撤销到创建前、切换 / 关闭画布）时自动退出
@@ -624,8 +621,7 @@ export default function App() {
   /** Tile 集「+」号：默认创建单个空白 Tile（邻接位全指向底地形） */
   function handleAddBlankTile() {
     if (!doc) return;
-    const set = doc.terrainSets.find((s) => s.id === activeTile?.terrain?.terrainSetId) ?? doc.terrainSets[0];
-    if (!set) { showNotice('请先创建地形集'); return; }
+    const set = doc.terrainSet;
     const template = templates.find((t) => t.id === 'builtin-blank') ?? createBuiltinBlankTemplate(set.tileWidth, set.tileHeight);
     const drafts = instantiateTemplate(template, set, { A: set.baseTerrain }, set.tileWidth, set.tileHeight, `Tile ${allTiles(doc).length + 1}`);
     addTileDrafts(set, drafts, '已创建');
@@ -687,10 +683,7 @@ export default function App() {
   function handlePaintTile(tileId: Id, target: TerrainPaintTarget, value: TerrainPaintValue) {
     if (!doc) return;
     const tile = allTiles(doc).find((t) => t.id === tileId);
-    const set = doc.terrainSets.find((s) => s.id === tile?.terrain?.terrainSetId)
-      ?? doc.terrainSets.find((s) => s.id === activeTile?.terrain?.terrainSetId)
-      ?? doc.terrainSets[0];
-    if (!set) return;
+    const set = doc.terrainSet;
     const base: TileTerrainConfig = tile?.terrain ?? defaultTileTerrain(set, set.baseTerrain);
     const config: TileTerrainConfig = { ...base, peeringBits: { ...base.peeringBits } };
     const bit = paintValueToBit(value);
@@ -705,37 +698,18 @@ export default function App() {
     handleTerrainChange(tileId, config, true);
   }
 
-  function handleManageTerrainSets(setId: Id | null = null) {
+  function handleManageTerrainSet() {
     if (!doc) return;
-    setEditingTerrainSetId(setId);
     setDialog('terrain-set');
   }
 
   function handleSaveTerrainSet(set: TerrainSetDef) {
     if (!doc) return;
-    const exists = doc.terrainSets.some((s) => s.id === set.id);
-    const next: CanvasDocument = {
-      ...cloneDocument(doc),
-      terrainSets: exists ? doc.terrainSets.map((s) => (s.id === set.id ? set : s)) : [...doc.terrainSets, set],
-    };
+    const next: CanvasDocument = { ...cloneDocument(doc), terrainSet: set };
     commit(next);
     broadcastTiles(next, activeTileId);
     setDialog(null);
-    setEditingTerrainSetId(null);
-    setStatus(`${exists ? '已更新' : '已创建'}地形集「${set.name}」`);
-  }
-
-  function handleDeleteTerrainSet(id: Id) {
-    if (!doc) return;
-    const refs = countTerrainSetRefs(doc, id);
-    if (refs > 0) { showNotice(`该地形集仍被 ${refs} 处引用，无法删除`); return; }
-    const next: CanvasDocument = {
-      ...cloneDocument(doc),
-      terrainSets: doc.terrainSets.filter((s) => s.id !== id),
-    };
-    commit(next);
-    broadcastTiles(next, activeTileId);
-    setStatus('已删除地形集');
+    setStatus('已更新地形集');
   }
 
   function handleCloneTile() {
@@ -1674,7 +1648,7 @@ export default function App() {
         rgbaBase64: bytesToBase64(compositeCanvas(t)), active: t.id === activeTileId, terrain: t.terrain,
       })) : [],
       activeTileId,
-      terrainSets: current?.terrainSets ?? [],
+      terrainSet: current?.terrainSet ?? null,
       foreground,
       background,
       palette: paletteSnapshot(paletteLib),
@@ -2526,10 +2500,8 @@ export default function App() {
           case 'paint-end': handlePaintEnd(); break;
           case 'reorder-tile': handleReorderTile(a.fromIndex, a.toIndex); break;
           case 'set-terrain': handleTerrainChange(a.id, a.terrain, !!paintStrokeRef.current); break;
-          case 'manage-terrain-sets': handleManageTerrainSets(a.id); break;
-          case 'create-terrain-set': handleManageTerrainSets(); break;
+          case 'manage-terrain-set': handleManageTerrainSet(); break;
           case 'update-terrain-set': handleSaveTerrainSet(a.set); break;
-          case 'delete-terrain-set': handleDeleteTerrainSet(a.id); break;
         }
       } else if (a.panel === 'palette') {
         handlePaletteAction(a);
@@ -2566,10 +2538,11 @@ export default function App() {
     setGridColor(s.gridColor);
   }, []);
 
-  // 设置变化时持久化到 settings.json，同步给首选项窗口，并广播主题到全部窗口
+  // 设置变化时持久化到 settings.json，同步给首选项窗口，并应用与广播主题到全部窗口
   useEffect(() => {
     if (!settingsLoadedRef.current) return;
     const settings = settingsRef.current;
+    applyTheme(resolveFromSettings(settings));
     void saveSettings(settings).catch((err) => setStatus(`保存设置失败：${String(err)}`));
     void emitSettingsSync(settings);
     void emitThemeChanged(resolveFromSettings(settings));
@@ -2577,14 +2550,14 @@ export default function App() {
     void emitGridSizeChanged(settings.gridSize);
   }, [themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor]);
 
-  // 启动时从 settings.json 加载设置
+  // 启动时从 settings.json 加载设置；文件缺失时仍应用默认设置，避免画布沿用内置暗色主题的淡网格线
   useEffect(() => {
     let cancelled = false;
     void loadSettings()
       .catch(() => null)
       .then((settings) => {
-        if (cancelled || !settings) return;
-        applySettings(settings);
+        if (cancelled) return;
+        applySettings(settings ?? DEFAULT_SETTINGS);
       })
       .finally(() => { if (!cancelled) settingsLoadedRef.current = true; });
     return () => { cancelled = true; };
@@ -2707,7 +2680,7 @@ export default function App() {
     {
       label: '瓦片',
       items: [
-        { label: '地形集…', action: () => handleManageTerrainSets(), disabled: !doc },
+        { label: '地形集设置…', action: handleManageTerrainSet, disabled: !doc },
         { label: '模板管理…', action: () => void openTemplatesWindow() },
         { label: '+ 新建 Tile', action: handleAddBlankTile, disabled: !doc },
         { label: '从模板创建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
@@ -2914,21 +2887,21 @@ export default function App() {
             if (panel === 'tiles') return (
             <DockPanel key={panel} {...common} title="Tile 集" actions={(
               <>
-                <button type="button" className="small-btn" disabled={!doc} onClick={() => handleManageTerrainSets()}>地形集</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={handleManageTerrainSet}>地形集设置…</button>
                 <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>模板新建…</button>
               </>
             )}>
               <TileSetPanel
                 tiles={doc ? allTiles(doc) : []}
                 activeTileId={activeTileId}
-                terrainSets={doc?.terrainSets ?? []}
+                terrainSet={doc?.terrainSet ?? null}
                 onSelectTile={handlePanelSelectTile}
                 onEnterEdit={handleEnterTileIsolation}
                 onAddTile={handleAddBlankTile}
                 onCreateFromTemplate={() => { setDialogError(''); setDialog('new-tile'); }}
                 onContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
                 onTerrainChange={handleTerrainChange}
-                onManageTerrainSets={(id) => handleManageTerrainSets(id ?? null)}
+                onManageTerrainSet={handleManageTerrainSet}
                 onReorderTile={handleReorderTile}
                 paint={paintState}
                 onPaintChange={setPaintState}
@@ -2937,8 +2910,6 @@ export default function App() {
                 onPaintEnd={handlePaintEnd}
                 doc={doc}
                 onChangeSet={handleSaveTerrainSet}
-                onCreateSet={() => handleManageTerrainSets()}
-                onDeleteSet={handleDeleteTerrainSet}
               />
             </DockPanel>
             );
@@ -3002,22 +2973,20 @@ export default function App() {
       )}
       {dialog === 'new-tile' && (
         <NewTileDialog
-          terrainSets={doc?.terrainSets ?? []}
+          terrainSet={doc?.terrainSet ?? null}
           templates={templates}
-          initialSetId={activeTile?.terrain?.terrainSetId ?? doc?.terrainSets[0]?.id ?? null}
           defaultName={newTileName}
           onSave={handleCreateTile}
           onCancel={() => setDialog(null)}
-          onManageTerrainSets={() => handleManageTerrainSets()}
           onManageTemplates={() => void openTemplatesWindow()}
         />
       )}
-      {dialog === 'terrain-set' && (
+      {dialog === 'terrain-set' && doc && (
         <TerrainSetDialog
           doc={doc}
-          initialSet={doc?.terrainSets.find((s) => s.id === editingTerrainSetId) ?? null}
+          set={doc.terrainSet}
           onSave={handleSaveTerrainSet}
-          onCancel={() => { setDialog(null); setEditingTerrainSetId(null); }}
+          onCancel={() => setDialog(null)}
         />
       )}
       {dialog === 'new-reference' && (

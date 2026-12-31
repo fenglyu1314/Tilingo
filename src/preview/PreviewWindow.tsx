@@ -32,7 +32,7 @@ export function PreviewWindow() {
     void listen<TilesUpdatedPayload>('tiles://updated', (event) => {
       workingRef.current = null;
       setPayload(event.payload);
-      setStatus(`已同步 ${event.payload.tiles.length} 个 Tile · ${event.payload.terrainSets.length} 个地形集`);
+      setStatus(`已同步 ${event.payload.tiles.length} 个 Tile · ${event.payload.terrainSet ? '地形集已就绪' : '无地形集'}`);
       setRenderTick((t) => t + 1);
     }).then((fn) => { disposeUpdate = fn; });
     void emitTilemapReady();
@@ -49,25 +49,22 @@ export function PreviewWindow() {
 
   const tileDoc: TileDocument | null = useMemo(() => {
     if (!payload) return null;
-    const tilesets: Tileset[] = payload.terrainSets.map((set) => {
-      const members = payload.tiles.filter((t) => t.terrain?.terrainSetId === set.id);
-      const inputs: GodotTileInput[] = members.map((t) => ({ id: t.id, terrain: t.terrain }));
-      return {
-        id: set.id,
-        name: set.name,
-        geometry: 'ortho',
-        tileWidth: set.tileWidth,
-        tileHeight: set.tileHeight,
-        anchor: { x: 0, y: 0 },
-        tiles: members.map((t) => {
-          const surface = createSurface(t.width, t.height);
-          fillLayer(surface.layers[0], [0, 0, 0, 0]);
-          surface.layers[0].rgba = base64ToBytes(t.rgba);
-          return { id: t.id, name: t.name, surface };
-        }),
-        ruleset: compileRulesFromTiles(set, inputs),
-      };
-    });
+    const set = payload.terrainSet;
+    const tilesets: Tileset[] = set ? [{
+      id: set.id,
+      name: '地形集',
+      geometry: 'ortho',
+      tileWidth: set.tileWidth,
+      tileHeight: set.tileHeight,
+      anchor: { x: 0, y: 0 },
+      tiles: payload.tiles.map((t) => {
+        const surface = createSurface(t.width, t.height);
+        fillLayer(surface.layers[0], [0, 0, 0, 0]);
+        surface.layers[0].rgba = base64ToBytes(t.rgba);
+        return { id: t.id, name: t.name, surface };
+      }),
+      ruleset: compileRulesFromTiles(set, payload.tiles.map((t): GodotTileInput => ({ id: t.id, terrain: t.terrain }))),
+    }] : [];
     return { ...createTileDocument(payload.docName), id: payload.docId, name: payload.docName, tilesets, tilemaps: deserializeTilemaps(payload.tilemaps) };
   }, [payload]);
 
@@ -126,7 +123,7 @@ export function PreviewWindow() {
 
   const maps = tileDoc?.tilemaps ?? [];
   const map = maps.find((m) => m.id === activeMapId) ?? maps[0] ?? null;
-  const terrainSets = payload?.terrainSets ?? [];
+  const terrainSet = payload?.terrainSet ?? null;
 
   const confirmNewMap = (v: FormValues): string | void => {
     const cur = payloadRef.current;
@@ -136,12 +133,10 @@ export function PreviewWindow() {
     const cw = intField(v, 'cw', 1, 1024);
     const ch = intField(v, 'ch', 1, 1024);
     if (w === null || h === null || cw === null || ch === null) return '宽高需为 1–1024 的整数';
-    const setId = String(v.terrainSetId ?? '');
-    if (!terrainSets.some((s) => s.id === setId)) return '请先在主窗口创建地形集';
     void emitCreateTilemap({
       docId: cur.docId,
       name: String(v.name).trim() || '新 Tilemap',
-      width: w, height: h, cellWidth: cw, cellHeight: ch, terrainSetId: setId,
+      width: w, height: h, cellWidth: cw, cellHeight: ch,
     });
     setShowNewMap(false);
     setStatus('已请求主窗口新建 Tilemap');
@@ -157,8 +152,8 @@ export function PreviewWindow() {
             {maps.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
           </select>
         )}
-        <button type="button" className="small-btn" disabled={!terrainSets.length}
-          title={terrainSets.length ? '新建 Tilemap 并绑定地形集' : '请先在主窗口创建地形集'}
+        <button type="button" className="small-btn" disabled={!terrainSet}
+          title={terrainSet ? '新建 Tilemap 并绑定当前地形集' : '等待主窗口同步地形集'}
           onClick={() => setShowNewMap(true)}>+ 新地图</button>
         <span className="tab-spacer" />
         <button type="button" className={useWebGL2 ? 'active' : ''} onClick={() => setUseWebGL2((v) => !v)} title="切换渲染器"><Icon name="eye" size={14} /></button>
@@ -168,20 +163,19 @@ export function PreviewWindow() {
       ) : (
         <div className="empty-workspace">
           <div className="empty-workspace-title">Tilemap</div>
-          <p>{terrainSets.length
+          <p>{terrainSet
             ? '地形集已就绪，新建一张 Tilemap 即可绘制预览地形。'
-            : '请先在主窗口创建地形集，再回到此处新建 Tilemap。'}</p>
-          <button type="button" className="primary" disabled={!terrainSets.length} onClick={() => setShowNewMap(true)}>新建 Tilemap</button>
+            : '等待主窗口同步地形集…'}</p>
+          <button type="button" className="primary" disabled={!terrainSet} onClick={() => setShowNewMap(true)}>新建 Tilemap</button>
         </div>
       )}
       <div className="standalone-status">{status}</div>
       {showNewMap && (
         <FormDialog
           title="新建 Tilemap"
-          description="Tilemap 与地形集解耦：选择要绑定的地形集，自动层将以其底地形填充。"
+          description="自动层将使用当前地形集的底地形填充。"
           fields={[
             { key: 'name', label: '名称', kind: 'text' },
-            { key: 'terrainSetId', label: '地形集', kind: 'select', options: terrainSets.map((s) => ({ value: s.id, label: `${s.name} (${s.tileWidth}×${s.tileHeight})` })) },
             { key: 'w', label: '宽（格）', kind: 'number' },
             { key: 'h', label: '高（格）', kind: 'number' },
             { key: 'cw', label: '格宽', kind: 'number', hint: 'px' },
@@ -189,17 +183,9 @@ export function PreviewWindow() {
           ]}
           initial={{
             name: '新 Tilemap',
-            terrainSetId: terrainSets[0]?.id ?? '',
             w: '16', h: '12',
-            cw: String(terrainSets[0]?.tileWidth ?? 32),
-            ch: String(terrainSets[0]?.tileHeight ?? 32),
-          }}
-          onChange={(v, key) => {
-            if (key === 'terrainSetId') {
-              const s = terrainSets.find((x) => x.id === v.terrainSetId);
-              if (s) return { cw: String(s.tileWidth), ch: String(s.tileHeight) };
-            }
-            return undefined;
+            cw: String(terrainSet?.tileWidth ?? 32),
+            ch: String(terrainSet?.tileHeight ?? 32),
           }}
           confirmLabel="创建"
           onCancel={() => setShowNewMap(false)}

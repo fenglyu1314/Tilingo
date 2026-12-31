@@ -5,38 +5,36 @@ import {
   addTerrain, canAddTerrain, canRemoveTerrain, countTerrainRefs, createTerrainSet,
   removeTerrain, renameTerrain, setBaseTerrain,
 } from '../../tiles/terrain/model';
+import { allTiles } from '../../model/document';
 import { ColorButton } from '../ColorPicker';
 import { intField } from './common';
 import type { CanvasDocument } from '../../types';
 
 export interface TerrainSetDialogProps {
   doc: CanvasDocument | null;
-  /** 传入为编辑模式；null 为新建 */
-  initialSet: TerrainSetDef | null;
+  set: TerrainSetDef;
   onSave: (set: TerrainSetDef) => void;
   onCancel: () => void;
 }
 
-/** 独立地形集管理对话框（稳定 id + 引用提示）；主窗口权威写入 */
+/** 单一地形集设置对话框（主窗口权威写入；无新建 / 删除地形集入口） */
 export function TerrainSetDialog(props: TerrainSetDialogProps) {
-  const { initialSet } = props;
-  const editing = !!initialSet;
-  const [name, setName] = useState(initialSet?.name ?? '地形集');
-  const [mode, setMode] = useState<AutotileMode>(initialSet?.mode ?? 'dual-corner');
-  const [tw, setTw] = useState(String(initialSet?.tileWidth ?? 32));
-  const [th, setTh] = useState(String(initialSet?.tileHeight ?? 32));
-  const [set, setSet] = useState<TerrainSetDef>(() => initialSet ?? createTerrainSet('地形集', 'dual-corner', 32, 32));
+  const initialSet = props.set;
+  const [mode, setMode] = useState<AutotileMode>(initialSet.mode);
+  const [tw, setTw] = useState(String(initialSet.tileWidth));
+  const [th, setTh] = useState(String(initialSet.tileHeight));
+  const [set, setSet] = useState<TerrainSetDef>(initialSet);
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  // 已有 Tile 或 Tilemap 时锁定模式与 tile 尺寸，避免与既有像素格尺寸冲突
+  const locked = !!props.doc && (allTiles(props.doc).length > 0 || props.doc.tilemaps.length > 0);
 
   const refs = (id: number) => props.doc ? countTerrainRefs(props.doc, set, id) : { tiles: 0, peeringBits: 0, cells: 0, total: 0 };
   const save = () => {
     const w = intField({ tw }, 'tw', 1, 1024);
     const h = intField({ th }, 'th', 1, 1024);
     if (w === null || h === null) { setError('tile 宽高需为 1–1024 的整数'); return; }
-    if (!name.trim()) { setError('请输入地形集名称'); return; }
-    const finalSet: TerrainSetDef = { ...set, name: name.trim(), tileWidth: w!, tileHeight: h! };
-    props.onSave(finalSet);
+    props.onSave({ ...set, tileWidth: w!, tileHeight: h! });
   };
 
   const updateTerrain = (id: number, patch: Partial<TerrainDef>) => {
@@ -49,34 +47,29 @@ export function TerrainSetDialog(props: TerrainSetDialogProps) {
   return (
     <div className="modal-backdrop">
       <div className="modal-box modal-box-wide terrain-set-dialog" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">{editing ? `编辑地形集「${initialSet.name}」` : '新建地形集'}</div>
+        <div className="modal-title">地形集设置</div>
         <div className="modal-description">
-          先配置地形种类与颜色，再按模板创建 Tile；地形 id 稳定不复用，删除时保留已有引用并标缺失。
+          每个画布只有一套地形集。先配置地形种类与颜色，再按模板创建 Tile；地形 id 稳定不复用，删除时保留已有引用并标缺失。
         </div>
         <div className="modal-fields">
           <label className="modal-field">
-            <span>名称</span>
-            <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <label className="modal-field">
             <span>模式</span>
-            <select value={mode} disabled={editing} onChange={(e) => {
+            <select value={mode} disabled={locked} title={locked ? '已有 Tile 或 Tilemap，模式已锁定' : undefined} onChange={(e) => {
               const next = e.target.value as AutotileMode;
               setMode(next);
-              const fresh = createTerrainSet(name, next, Number(tw) || 32, Number(th) || 32);
-              setSet(fresh);
+              setSet((prev) => ({ ...createTerrainSet(next, Number(tw) || 32, Number(th) || 32), id: prev.id }));
             }}>
               {(Object.keys(AUTOTILE_MODE_LABELS) as AutotileMode[]).map((m) => <option key={m} value={m}>{AUTOTILE_MODE_LABELS[m]}</option>)}
             </select>
           </label>
           <label className="modal-field">
             <span>tile 宽</span>
-            <input type="text" inputMode="numeric" value={tw} disabled={editing} onChange={(e) => setTw(e.target.value)} />
+            <input type="text" inputMode="numeric" value={tw} disabled={locked} title={locked ? '已有 Tile 或 Tilemap，尺寸已锁定' : undefined} onChange={(e) => setTw(e.target.value)} />
             <span className="hint">px</span>
           </label>
           <label className="modal-field">
             <span>tile 高</span>
-            <input type="text" inputMode="numeric" value={th} disabled={editing} onChange={(e) => setTh(e.target.value)} />
+            <input type="text" inputMode="numeric" value={th} disabled={locked} title={locked ? '已有 Tile 或 Tilemap，尺寸已锁定' : undefined} onChange={(e) => setTh(e.target.value)} />
             <span className="hint">px</span>
           </label>
         </div>
@@ -125,7 +118,7 @@ export function TerrainSetDialog(props: TerrainSetDialogProps) {
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">
           <button type="button" onClick={props.onCancel}>取消</button>
-          <button type="button" className="primary" onClick={save}>{editing ? '保存' : '创建'}</button>
+          <button type="button" className="primary" onClick={save}>保存</button>
         </div>
       </div>
     </div>

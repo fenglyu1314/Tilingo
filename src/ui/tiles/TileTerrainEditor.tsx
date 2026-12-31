@@ -5,7 +5,7 @@ import type { CanvasDocument, Id, TerrainSetDef, TileTerrainConfig } from '../..
 import { reducedCornerKeys } from '../../tiles/autotile/godot';
 import { EMPTY_TERRAIN, type TerrainId } from '../../tiles/autotile/model';
 import {
-  addTerrain, canAddTerrain, canRemoveTerrain, countTerrainRefs, countTerrainSetRefs,
+  addTerrain, canAddTerrain, canRemoveTerrain, countTerrainRefs,
   removeTerrain, renameTerrain, setBaseTerrain, setTerrainColor,
 } from '../../tiles/terrain/model';
 import { ColorButton } from '../ColorPicker';
@@ -29,20 +29,16 @@ export interface TileTerrainPaint {
 
 export interface TileTerrainEditorProps {
   tile: TerrainEditableTile | null;
-  terrainSets: TerrainSetDef[];
+  terrainSet: TerrainSetDef | null;
   onChange: (tileId: Id, config: TileTerrainConfig) => void;
-  onManageTerrainSets: (id?: Id) => void;
+  onManageTerrainSet: () => void;
   paint?: TileTerrainPaint | null;
   onPaintChange?: (next: TileTerrainPaint) => void;
   /** 外部（Tile 网格顶部）已提供画笔条时隐藏重复控件 */
   showPaintBar?: boolean;
-  /** 地形集列表管理（颜色即绘制邻接位时的覆盖颜色） */
+  /** 单一地形集编辑（颜色即绘制邻接位时的覆盖颜色） */
   doc?: CanvasDocument | null;
-  tileRefCount?: (setId: Id) => number;
   onChangeSet?: (set: TerrainSetDef) => void;
-  onCreateSet?: () => void;
-  onDeleteSet?: (id: Id) => void;
-  onSelectSet?: (id: Id) => void;
 }
 
 const MODE_LABELS: Record<TerrainSetDef['mode'], string> = {
@@ -92,7 +88,7 @@ export function bitToPaintValue(value: TerrainId | undefined): TerrainPaintValue
   return value === undefined ? 'any' : value === EMPTY_TERRAIN ? 'empty' : value;
 }
 
-/** 切换地形集后修正失效画笔（保留空白 / 任意工具） */
+/** 地形集地形变动后修正失效画笔（保留空白 / 任意工具） */
 export function normalizeBrush(brush: TerrainPaintValue, set: TerrainSetDef | null): TerrainPaintValue {
   if (!set || brush === 'empty' || brush === 'any') return brush;
   return set.terrains.some((t) => t.id === brush) ? brush : set.baseTerrain;
@@ -122,7 +118,7 @@ export interface TilePeeringOverlayProps {
 /** 涂在 tile 缩略图上的半透明邻接位遮罩（Tiled 风格色块 + Godot 单值语义） */
 export function TilePeeringOverlay({ tile, set, enabled = true }: TilePeeringOverlayProps) {
   const cfg = tile.terrain;
-  if (!enabled || !cfg || cfg.terrainSetId !== set.id) return null;
+  if (!enabled || !cfg) return null;
   const reduced = new Set(reducedCornerKeys(set.mode, cfg.terrain, cfg.peeringBits));
   const baseName = set.terrains.find((t) => t.id === cfg.terrain)?.name ?? String(cfg.terrain);
   return (
@@ -270,107 +266,68 @@ const SET_MODE_LABELS: Record<TerrainSetDef['mode'], string> = {
   edge: '4边',
 };
 
-export interface TerrainSetListProps {
-  terrainSets: TerrainSetDef[];
-  activeSetId: Id | null;
+export interface TerrainSetEditorProps {
+  set: TerrainSetDef;
   doc?: CanvasDocument | null;
-  tileRefCount?: (setId: Id) => number;
   onChangeSet: (set: TerrainSetDef) => void;
-  onCreateSet: () => void;
-  onDeleteSet: (id: Id) => void;
-  onSelectSet?: (id: Id) => void;
-  onManageSet?: (id: Id) => void;
+  onManageSet?: () => void;
 }
 
-/** 地形集列表：每项为地形集，展开管理地形种类与颜色（颜色决定邻接位遮罩覆盖色） */
-export function TerrainSetList(props: TerrainSetListProps) {
-  const { terrainSets, activeSetId, doc, onChangeSet, onCreateSet, onDeleteSet, onManageSet } = props;
-  const [expanded, setExpanded] = useState<Id | null>(activeSetId ?? terrainSets[0]?.id ?? null);
-  const [confirmTerrain, setConfirmTerrain] = useState<{ setId: Id; terrainId: TerrainId } | null>(null);
-  const refCount = (setId: Id) => doc ? countTerrainSetRefs(doc, setId) : props.tileRefCount?.(setId) ?? 0;
+/** 单一地形集编辑：管理地形种类与颜色（颜色决定邻接位遮罩覆盖色） */
+export function TerrainSetEditor(props: TerrainSetEditorProps) {
+  const { set, doc, onChangeSet, onManageSet } = props;
+  const [confirmTerrain, setConfirmTerrain] = useState<TerrainId | null>(null);
 
   return (
     <div className="terrain-set-list">
       <div className="studio-section-head">
         <strong>地形集</strong>
+        <span className="hint mono">{SET_MODE_LABELS[set.mode]} · {set.tileWidth}×{set.tileHeight}</span>
         <span className="tab-spacer" />
-        <button type="button" className="small-btn" title="新建地形集" onClick={onCreateSet}>+ 新建</button>
-        {onManageSet && activeSetId && (
-          <button type="button" className="small-btn" title="设置地形集模式与 tile 尺寸" onClick={() => onManageSet(activeSetId)}>设置…</button>
+        {onManageSet && (
+          <button type="button" className="small-btn" title="设置地形集模式与 tile 尺寸" onClick={onManageSet}>设置…</button>
         )}
       </div>
-      <div className="terrain-set-list-items">
-        {terrainSets.map((set) => {
-          const open = expanded === set.id;
-          const refs = refCount(set.id);
+      <div className="terrain-set-item-body">
+        {set.terrains.map((t) => {
+          const tRefs = doc ? countTerrainRefs(doc, set, t.id).total : 0;
+          const confirming = confirmTerrain === t.id;
           return (
-            <div key={set.id} className={`terrain-set-item ${activeSetId === set.id ? 'active' : ''}`}>
-              <div
-                className="terrain-set-item-head"
-                onClick={() => { setExpanded(open ? null : set.id); props.onSelectSet?.(set.id); }}
-                title={refs > 0 ? `被 ${refs} 处引用 · 点击${open ? '折叠' : '展开'}` : `点击${open ? '折叠' : '展开'}`}
-              >
-                <span className={`terrain-set-caret ${open ? 'expanded' : ''}`}><Icon name="chevron" size={10} /></span>
-                <span className="terrain-set-item-name">{set.name}</span>
-                <span className="hint mono">{SET_MODE_LABELS[set.mode]}</span>
+            <div key={t.id} className="terrain-set-list-row">
+              <ColorButton
+                value={t.color}
+                onChange={(color) => onChangeSet(setTerrainColor(set, t.id, color))}
+                title={`设置「${t.name}」的覆盖颜色（决定绘制邻接位时的遮罩颜色）`}
+              />
+              <input
+                type="text" className="terrain-name" value={t.name}
+                onChange={(e) => onChangeSet(renameTerrain(set, t.id, e.target.value))}
+              />
+              <label className="check-label" title="底地形：新建 Tilemap 自动层的填充地形">
+                <input
+                  type="radio" name={`base-${set.id}`}
+                  checked={set.baseTerrain === t.id}
+                  onChange={() => onChangeSet(setBaseTerrain(set, t.id))}
+                />底
+              </label>
+              {canRemoveTerrain(set) && (confirming ? (
+                <span className="terrain-delete-confirm">
+                  <button type="button" className="small-btn" onClick={() => { onChangeSet(removeTerrain(set, t.id)); setConfirmTerrain(null); }}>确认</button>
+                  <button type="button" className="small-btn" onClick={() => setConfirmTerrain(null)}>取消</button>
+                </span>
+              ) : (
                 <button
-                  type="button" className="icon-btn terrain-set-del"
-                  disabled={refs > 0}
-                  title={refs > 0 ? `该地形集被 ${refs} 处引用，无法删除` : '删除地形集'}
-                  onClick={(e) => { e.stopPropagation(); onDeleteSet(set.id); }}
+                  type="button" className="icon-btn"
+                  title={tRefs > 0 ? `被 ${tRefs} 处引用，删除后按缺失兜底` : '删除地形（id 不复用）'}
+                  onClick={() => tRefs > 0 ? setConfirmTerrain(t.id) : onChangeSet(removeTerrain(set, t.id))}
                 ><Icon name="trash" size={11} /></button>
-              </div>
-              {open && (
-                <div className="terrain-set-item-body">
-                  <input
-                    type="text" className="terrain-set-name-input" value={set.name}
-                    title="地形集名称"
-                    onChange={(e) => { const name = e.target.value.trim(); if (name) onChangeSet({ ...set, name }); }}
-                  />
-                  {set.terrains.map((t) => {
-                    const tRefs = doc ? countTerrainRefs(doc, set, t.id).total : 0;
-                    const confirming = confirmTerrain?.setId === set.id && confirmTerrain.terrainId === t.id;
-                    return (
-                      <div key={t.id} className="terrain-set-list-row">
-                        <ColorButton
-                          value={t.color}
-                          onChange={(color) => onChangeSet(setTerrainColor(set, t.id, color))}
-                          title={`设置「${t.name}」的覆盖颜色（决定绘制邻接位时的遮罩颜色）`}
-                        />
-                        <input
-                          type="text" className="terrain-name" value={t.name}
-                          onChange={(e) => onChangeSet(renameTerrain(set, t.id, e.target.value))}
-                        />
-                        <label className="check-label" title="底地形：新建 Tilemap 自动层的填充地形">
-                          <input
-                            type="radio" name={`base-${set.id}`}
-                            checked={set.baseTerrain === t.id}
-                            onChange={() => onChangeSet(setBaseTerrain(set, t.id))}
-                          />底
-                        </label>
-                        {canRemoveTerrain(set) && (confirming ? (
-                          <span className="terrain-delete-confirm">
-                            <button type="button" className="small-btn" onClick={() => { onChangeSet(removeTerrain(set, t.id)); setConfirmTerrain(null); }}>确认</button>
-                            <button type="button" className="small-btn" onClick={() => setConfirmTerrain(null)}>取消</button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button" className="icon-btn"
-                            title={tRefs > 0 ? `被 ${tRefs} 处引用，删除后按缺失兜底` : '删除地形（id 不复用）'}
-                            onClick={() => tRefs > 0 ? setConfirmTerrain({ setId: set.id, terrainId: t.id }) : onChangeSet(removeTerrain(set, t.id))}
-                          ><Icon name="trash" size={11} /></button>
-                        ))}
-                      </div>
-                    );
-                  })}
-                  {canAddTerrain(set) && (
-                    <button type="button" className="small-btn" onClick={() => onChangeSet(addTerrain(set))}>+ 地形</button>
-                  )}
-                </div>
-              )}
+              ))}
             </div>
           );
         })}
+        {canAddTerrain(set) && (
+          <button type="button" className="small-btn" onClick={() => onChangeSet(addTerrain(set))}>+ 地形</button>
+        )}
       </div>
     </div>
   );
@@ -378,10 +335,10 @@ export function TerrainSetList(props: TerrainSetListProps) {
 
 /** 逐 tile 地形配置（D-056）：涂色模式下直接在 Tile 缩略图覆盖遮罩，不再逐格点击循环 */
 export function TileTerrainEditor(props: TileTerrainEditorProps) {
-  const { tile, terrainSets, onChange, onManageTerrainSets, paint, onPaintChange } = props;
+  const { tile, terrainSet, onChange, onManageTerrainSet, paint, onPaintChange } = props;
   const showBar = props.showPaintBar !== false;
   const cfg = tile?.terrain;
-  const set = terrainSets.find((s) => s.id === cfg?.terrainSetId);
+  const set = terrainSet;
   const painting = !!paint?.active && !!onPaintChange && !!set;
 
   function update(patch: Partial<TileTerrainConfig>) {
@@ -393,35 +350,22 @@ export function TileTerrainEditor(props: TileTerrainEditorProps) {
     <div className="tile-terrain-editor">
       <div className="studio-side-head">
         <strong>地形配置</strong>
-        <button type="button" className="small-btn" onClick={() => onManageTerrainSets()}>地形集…</button>
+        <button type="button" className="small-btn" onClick={onManageTerrainSet}>地形集…</button>
       </div>
-      {props.onChangeSet && props.onCreateSet && props.onDeleteSet && (
-        <TerrainSetList
-          terrainSets={terrainSets}
-          activeSetId={cfg?.terrainSetId ?? terrainSets[0]?.id ?? null}
+      {props.onChangeSet && set && (
+        <TerrainSetEditor
+          set={set}
           doc={props.doc}
-          tileRefCount={props.tileRefCount}
           onChangeSet={props.onChangeSet}
-          onCreateSet={props.onCreateSet}
-          onDeleteSet={props.onDeleteSet}
-          onSelectSet={props.onSelectSet}
-          onManageSet={onManageTerrainSets}
+          onManageSet={onManageTerrainSet}
         />
       )}
       {!tile && <div className="panel-hint">先选中一个 Tile 以设置其地形与邻接位</div>}
       {tile && !cfg && (
-        <div className="panel-hint">该 Tile 尚未归属地形集，请新建地形集后再按模板创建 Tile</div>
+        <div className="panel-hint">该 Tile 尚未配置地形，请按模板创建 Tile 或进入「绘制邻接位」</div>
       )}
       {tile && cfg && set && (
         <>
-          <label className="mini-field">地形集
-            <select value={cfg.terrainSetId} onChange={(e) => {
-              const nextSet = terrainSets.find((s) => s.id === e.target.value);
-              if (nextSet) onChange(tile.id, { ...cfg, terrainSetId: nextSet.id, terrain: nextSet.baseTerrain, peeringBits: {} });
-            }}>
-              {terrainSets.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </label>
           <div className="terrain-row">
             <label className="mini-field">本格地形
               <select value={cfg.terrain} onChange={(e) => update({ terrain: Number(e.target.value) })}>

@@ -31,8 +31,8 @@ export function modeKeys(mode: AutotileMode): SampleKey[] {
   return EDGE_KEYS;
 }
 
-export function createTerrainSetDef(name: string, mode: AutotileMode, terrainNames: string[], tileWidth: number, tileHeight: number): GodotTerrainSetDef {
-  return createTerrainSet(name, mode, tileWidth, tileHeight, terrainNames);
+export function createTerrainSetDef(mode: AutotileMode, terrainNames: string[], tileWidth: number, tileHeight: number): GodotTerrainSetDef {
+  return createTerrainSet(mode, tileWidth, tileHeight, terrainNames);
 }
 
 /** 新建 tile 的默认地形配置：所有有效邻接位刷为本地形（Godot 纯色块语义） */

@@ -48,7 +48,7 @@ export interface PanelSyncPayload {
   allowTileLayer?: boolean;
   tiles: PanelTileSnapshot[];
   activeTileId: Id | null;
-  terrainSets: TerrainSetDef[];
+  terrainSet: TerrainSetDef | null;
   foreground: RGBA;
   background: RGBA;
   /** 调色板库快照（D-037） */
@@ -94,10 +94,8 @@ export type PanelAction =
   | { panel: 'tiles'; action: 'set-terrain'; id: Id; terrain: TileTerrainConfig }
   | { panel: 'tiles'; action: 'paint-begin' | 'paint-end' }
   | { panel: 'tiles'; action: 'reorder-tile'; fromIndex: number; toIndex: number }
-  | { panel: 'tiles'; action: 'manage-terrain-sets'; id?: Id }
-  | { panel: 'tiles'; action: 'create-terrain-set' }
+  | { panel: 'tiles'; action: 'manage-terrain-set' }
   | { panel: 'tiles'; action: 'update-terrain-set'; set: TerrainSetDef }
-  | { panel: 'tiles'; action: 'delete-terrain-set'; id: Id }
   | { panel: 'palette'; action: 'set-foreground' | 'set-background'; color: RGBA }
   | { panel: 'palette'; action: 'select-palette'; id: Id }
   | { panel: 'palette'; action: 'create-palette' | 'duplicate-palette' | 'rename-palette' | 'delete-palette' | 'reset-palette' }

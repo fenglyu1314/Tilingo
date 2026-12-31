@@ -99,10 +99,9 @@ export interface TerrainDef {
   color: RGBA;
 }
 
-/** 地形集定义（Godot TerrainMode 口径，画布级；tile 由 terrainSetId 组合形成） */
+/** 地形集定义（Godot TerrainMode 口径，画布级单一实例；tile 由 terrainSetId 指向所属地形集） */
 export interface TerrainSetDef {
   id: Id;
-  name: string;
   mode: AutotileMode;
   terrains: TerrainDef[];
   baseTerrain: TerrainId;
@@ -135,8 +134,8 @@ export interface CanvasDocument extends CanvasBase<CanvasLayer> {
   id: Id;
   name: string;
   savePath: string;
-  /** 画布级地形集定义 */
-  terrainSets: TerrainSetDef[];
+  /** 画布级唯一地形集定义（D-063） */
+  terrainSet: TerrainSetDef;
   /** 归属画布的 Tilemap 数据，供独立 tilemap 窗口预览与编辑 */
   tilemaps: Tilemap[];
 }

@@ -13,13 +13,11 @@ export interface NewTileResult {
 }
 
 export interface NewTileDialogProps {
-  terrainSets: TerrainSetDef[];
+  terrainSet: TerrainSetDef | null;
   templates: TileTemplate[];
-  initialSetId: string | null;
   defaultName: string;
   onSave: (result: NewTileResult) => void;
   onCancel: () => void;
-  onManageTerrainSets: () => void;
   onManageTemplates: () => void;
 }
 
@@ -56,13 +54,12 @@ function defaultMapping(template: TileTemplate, set: TerrainSetDef): Record<stri
   return map;
 }
 
-/** 新建 Tile：选地形集 + 模板库模板 + 槽位映射（单组），不再绑定 PNG 模板 */
+/** 新建 Tile：画布唯一地形集 + 模板库模板 + 槽位映射（单组），不再绑定 PNG 模板 */
 export function NewTileDialog(props: NewTileDialogProps) {
-  const [setId, setSetId] = useState<string>(props.initialSetId ?? props.terrainSets[0]?.id ?? '');
   const [templateId, setTemplateId] = useState<string>(props.templates[0]?.id ?? '');
   const [name, setName] = useState(props.defaultName);
   const [error, setError] = useState('');
-  const set = props.terrainSets.find((s) => s.id === setId) ?? null;
+  const set = props.terrainSet;
   const template = props.templates.find((t) => t.id === templateId) ?? props.templates[0] ?? null;
   const [mapping, setMapping] = useState<Record<string, TerrainId>>(() =>
     template && set ? defaultMapping(template, set) : {},
@@ -77,7 +74,7 @@ export function NewTileDialog(props: NewTileDialogProps) {
     : [];
 
   const confirm = () => {
-    if (!set) { setError('请先创建地形集'); return; }
+    if (!set) { setError('当前画布没有地形集'); return; }
     if (!template || !drafts.length) { setError('请先选择模板'); return; }
     props.onSave({ set, template, name: name.trim(), drafts });
   };
@@ -87,13 +84,10 @@ export function NewTileDialog(props: NewTileDialogProps) {
       <div className="modal-box modal-box-wide new-tile-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="modal-title">新建 Tile</div>
         <div className="modal-description">
-          选择地形集与模板库中的模板，再把模板自带的地形槽位映射到该地形集的地形，即可批量创建并写入邻接位。
+          选择模板库中的模板，再把模板自带的地形槽位映射到当前地形集的地形，即可批量创建并写入邻接位。
         </div>
-        {!props.terrainSets.length ? (
-          <div className="empty-template">
-            <p>当前画布还没有地形集，无法为 Tile 设置邻接位。</p>
-            <button type="button" className="primary" onClick={props.onManageTerrainSets}>创建地形集…</button>
-          </div>
+        {!set ? (
+          <div className="empty-template"><p>当前画布没有地形集。</p></div>
         ) : !props.templates.length ? (
           <div className="empty-template">
             <p>模板库为空，请先创建模板。</p>
@@ -104,15 +98,7 @@ export function NewTileDialog(props: NewTileDialogProps) {
             <div className="modal-fields">
               <label className="modal-field">
                 <span>地形集</span>
-                <select value={setId} onChange={(e) => {
-                  setSetId(e.target.value);
-                  const next = props.terrainSets.find((s) => s.id === e.target.value);
-                  if (next && template) setMapping(defaultMapping(template, next));
-                  setError('');
-                }}>
-                  {props.terrainSets.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                </select>
-                {set && <span className="hint">{AUTOTILE_MODE_LABELS[set.mode]} · {set.tileWidth}×{set.tileHeight} · {set.terrains.map((t) => t.name).join(' / ')}</span>}
+                <span className="hint">{AUTOTILE_MODE_LABELS[set.mode]} · {set.tileWidth}×{set.tileHeight} · {set.terrains.map((t) => t.name).join(' / ')}</span>
               </label>
               <label className="modal-field">
                 <span>模板</span>

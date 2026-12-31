@@ -391,14 +391,14 @@ export function LayerPanel(props: LayerPanelProps) {
 export interface TileSetPanelProps {
   tiles: TileInstance[];
   activeTileId: Id | null;
-  terrainSets: TerrainSetDef[];
+  terrainSet: TerrainSetDef | null;
   onSelectTile: (id: Id) => void;
   onEnterEdit: (id: Id) => void;
   onAddTile: () => void;
   onCreateFromTemplate: () => void;
   onContextMenu: (tileId: Id, x: number, y: number) => void;
   onTerrainChange: (tileId: Id, config: TileTerrainConfig) => void;
-  onManageTerrainSets: (id?: Id) => void;
+  onManageTerrainSet: () => void;
   onReorderTile: (fromIndex: number, toIndex: number) => void;
   paint: TileTerrainPaint;
   onPaintChange: (next: TileTerrainPaint) => void;
@@ -407,15 +407,12 @@ export interface TileSetPanelProps {
   onPaintEnd?: () => void;
   doc?: CanvasDocument | null;
   onChangeSet?: (set: TerrainSetDef) => void;
-  onCreateSet?: () => void;
-  onDeleteSet?: (id: Id) => void;
-  onSelectSet?: (id: Id) => void;
 }
 
 /** Tile 图集：默认调色板式紧凑排布便于选中；经菜单进入「绘制邻接位」后压暗并叠遮罩 */
 export function TileSetPanel(props: TileSetPanelProps) {
   const active = props.tiles.find((t) => t.id === props.activeTileId) ?? null;
-  const paintSet = props.terrainSets.find((s) => s.id === active?.terrain?.terrainSetId) ?? props.terrainSets[0] ?? null;
+  const paintSet = props.terrainSet;
   const painting = props.paint.active && !!paintSet;
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const suppressClickRef = useRef(false);
@@ -441,7 +438,7 @@ export function TileSetPanel(props: TileSetPanelProps) {
   return (
     <div className="tile-set-panel-body">
       <div className="tile-set-terrain-bar">
-        <span className="hint">Tile {props.tiles.length} 个 · 地形集 {props.terrainSets.length} 个</span>
+        <span className="hint">Tile {props.tiles.length} 个 · 地形集</span>
         <button
           type="button"
           className="icon-btn"
@@ -473,14 +470,14 @@ export function TileSetPanel(props: TileSetPanelProps) {
       )}
       <div className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
         {props.tiles.map((tile, index) => {
-          const set = props.terrainSets.find((s) => s.id === tile.terrain?.terrainSetId);
+          const set = paintSet;
           const terrainName = tile.terrain ? set?.terrains.find((t) => t.id === tile.terrain?.terrain)?.name ?? `地形 ${tile.terrain.terrain}` : '未归属';
           const bits = tile.terrain ? Object.values(tile.terrain.peeringBits).filter((v) => v !== undefined) : [];
           const empty = bits.filter((v) => v === -1).length;
           const tips = painting
             ? '左键涂 · Shift+拖动换位 · 右键空白 · Alt+左键任意 · 双击编辑像素'
             : '单击选中 · 拖动换位 · 双击编辑像素 · 右键菜单';
-          const detail = `${tile.name}\n${tile.width}×${tile.height} px · ID ${tile.id.slice(0, 8)}\n地形集 ${set?.name ?? '无'} · 本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
+          const detail = `${tile.name}\n${tile.width}×${tile.height} px · ID ${tile.id.slice(0, 8)}\n本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
           return (
             <button
               key={tile.id}
@@ -509,17 +506,14 @@ export function TileSetPanel(props: TileSetPanelProps) {
       </div>
       <TileTerrainEditor
         tile={active}
-        terrainSets={props.terrainSets}
+        terrainSet={props.terrainSet}
         onChange={props.onTerrainChange}
-        onManageTerrainSets={props.onManageTerrainSets}
+        onManageTerrainSet={props.onManageTerrainSet}
         paint={props.paint}
         onPaintChange={props.onPaintChange}
         showPaintBar={false}
         doc={props.doc}
         onChangeSet={props.onChangeSet}
-        onCreateSet={props.onCreateSet}
-        onDeleteSet={props.onDeleteSet}
-        onSelectSet={props.onSelectSet}
       />
     </div>
   );
