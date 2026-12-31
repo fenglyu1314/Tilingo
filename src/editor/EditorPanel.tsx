@@ -39,6 +39,7 @@ export interface EditorPanelProps {
   activeTileId: Id | null;
   activeTileLayerId: Id | null;
   renderTick: number;
+  hideReferences: boolean;
   showGrid: boolean;
   brushSize: number;
   brushShape: BrushShape;
@@ -589,6 +590,7 @@ export function EditorPanel(props: EditorPanelProps) {
     const pv = transformPreview;
     const drawPixelLayer = (layer: PixelLayer, x: number, y: number) => {
       const shown = pv && pv.layer.id === layer.id ? pv.layer : layer;
+      if (props.hideReferences && isReferenceLayer(shown)) return;
       const n = shown.resolutionScale || 1;
       ctx.globalAlpha = shown.opacity;
       ctx.imageSmoothingEnabled = isReferenceLayer(shown);
@@ -827,7 +829,7 @@ export function EditorPanel(props: EditorPanelProps) {
         ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();

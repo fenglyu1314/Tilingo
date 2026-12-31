@@ -821,3 +821,20 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .studio-palette-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
 .studio-checks { display: flex; flex-direction: column; gap: 4px; }
 .num-input { width: 44px; height: 22px; padding: 0 4px; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border-strong); border-radius: 3px; }
+
+/* 画布会话与预览 */
+.unsaved-dot { color: var(--accent); font-size: 10px; }
+.compare-reference { margin: 3px 0; padding: 0 8px; white-space: nowrap; }
+.compare-reference[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
+.missing-count { color: var(--danger); font-weight: 600; }
+.save-dialog {
+  width: min(400px, 90vw); color: var(--text); background: var(--surface-raised);
+  padding: 20px; border: 1px solid var(--border-strong); border-radius: 6px;
+  box-shadow: 0 16px 52px #0008;
+}
+.save-dialog::backdrop { background: #0007; }
+.save-dialog h2 { font-size: 15px; margin: 0 0 14px; }
+.save-dialog ul { background: var(--bg-inset); padding: 10px 14px; list-style: none; max-height: 40vh; overflow: auto; line-height: 1.8; overflow-wrap: anywhere; }
+.save-dialog p { color: var(--text-subtle); }
+.save-dialog button { min-width: 72px; padding: 5px 12px; }
+.save-dialog button:first-child:nth-last-child(3) { margin-right: auto; color: var(--danger); }

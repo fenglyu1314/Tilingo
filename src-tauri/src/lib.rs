@@ -1,3 +1,4 @@
+mod file_dialog;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -20,7 +21,30 @@ fn save_document(path: String, content: String) -> Result<(), String> {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
     }
-    fs::write(target, content).map_err(|e| format!("保存文件失败: {e}"))
+    replace_file(target, content.as_bytes())
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = Path::new(&name);
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(tmp)
+        .map_err(|e| format!("无法创建临时文件: {e}"))?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    result.and_then(|_| fs::rename(tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        format!("保存失败: {e}")
+    })
+}
+
+#[tauri::command]
+fn save_png(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    if !bytes.starts_with(PNG_SIG) || !path.to_ascii_lowercase().ends_with(".png") {
+        return Err("PNG 编码或扩展名错误".into());
+    }
+    replace_file(Path::new(&path), &bytes)
 }
 
 #[tauri::command]
@@ -1568,6 +1592,9 @@ pub fn run() {
                         let _ = templates.unminimize();
                         let _ = templates.set_focus();
                         let _ = window.app_handle().emit_to("templates", "templates://close-request", true);
+                    } else {
+                        api.prevent_close();
+                        let _ = window.emit("canvas://exit", ());
                     }
                 }
             }
@@ -1607,6 +1634,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             save_document,
+            save_png,
+            file_dialog::choose_file,
+            file_dialog::finish_exit,
             load_document,
             document_saved,
             pick_screen_color,
@@ -1644,4 +1674,25 @@ pub fn run() {
         .expect("Tilingo 应用启动失败");
     #[cfg(target_os = "windows")]
     alt_key_hook::uninstall();
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+
+    #[test]
+    fn png_roundtrip_and_invalid_write_preserves_original() {
+        let dir = std::env::temp_dir().join(format!("tilingo-test-{}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("拼格.png").to_string_lossy().into_owned();
+        let png = include_bytes!("../resources/templates/builtin-tile16.png");
+        save_png(path.clone(), png.to_vec()).unwrap();
+        assert!(save_png(path.clone(), b"iVBORw0KGgo=".to_vec()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), png);
+        let blank = include_bytes!("../resources/templates/builtin-blank.png");
+        save_png(path.clone(), blank.to_vec()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), blank);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

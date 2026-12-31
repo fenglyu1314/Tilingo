@@ -160,7 +160,7 @@ export async function emitSettingsReady(): Promise<void> {
   if (isTauri()) await emitTo('main', 'settings://ready');
 }
 
-export async function emitTilesUpdated(payload: TilesUpdatedPayload): Promise<void> {
+export async function emitTilesUpdated(payload: TilesUpdatedPayload | null): Promise<void> {
   if (isTauri()) await emitTo('preview', 'tiles://updated', payload);
 }
 

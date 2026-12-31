@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
-import { isTauri, loadDocument, loadTemplateLibraryModels, openTemplatesWindow, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
+import { chooseFile, isTauri, loadDocument, loadTemplateLibraryModels, openTemplatesWindow, readClipboardMarker, saveDocument, savePng, writeClipboardPixels } from './ipc/commands';
 import {
   bytesToBase64,
   deserializeTilemaps,
@@ -70,7 +70,7 @@ import {
   clearPixels,
   compositeCanvas,
   compositeCanvasDocument,
-  createEmptyDocument,
+  createEmptyDocument, newId,
   createPixelLayer,
   createReferenceLayer,
   createTileInstance,
@@ -94,7 +94,7 @@ import {
   translateSelection,
   type PixelWriteMask,
 } from './model/document';
-import { History } from './model/history';
+import { DocumentSessions } from './model/history';
 import {
   activePalette, appendPaletteColor, createPalette, defaultPaletteLibrary,
   clampSwatchSize, DEFAULT_PALETTE_HEX, makePalettePreview, MAX_PALETTE_COLORS,
@@ -350,7 +350,14 @@ export default function App() {
   const pasteInPlaceGuardRef = useRef(0);
   const toolBeforeTransformRef = useRef<EditorTool>('select');
   const commandSeq = useRef(0);
-  const historyRef = useRef(new History<CanvasDocument>(100));
+  const [sessions] = useState(() => new DocumentSessions());
+  const historyRef = useRef(sessions.get(''));
+  historyRef.current = sessions.get(activeDocId ?? '');
+  const strokeRef = useRef<{ layer: PixelLayer; before: Uint8ClampedArray; tileId?: Id; docId: Id } | null>(null);
+  const dirty = (id: Id) => sessions.get(id).dirty || (id === activeDocId && !!(transform || floating));
+  useEffect(() => {
+    if (activeDocId) sessions.get(activeDocId).activeLayer = activeLayerId;
+  }, [activeDocId, activeLayerId, sessions]);
   const [, forceHistoryState] = useState(0);
   const refreshHistory = () => forceHistoryState((v) => v + 1);
 
@@ -358,7 +365,7 @@ export default function App() {
   const swapColors = () => { setForeground(background); setBackground(foreground); };
   const docRef = useRef(doc);
   docRef.current = doc;
-  const docTitleName = doc?.name ?? null;
+  const docTitleName = doc ? doc.name + (dirty(doc.id) ? ' *' : '') : null;
   useEffect(() => { void setMainTitle(docTitleName).catch(() => {}); }, [docTitleName]);
   const documentsRef = useRef(documents);
   documentsRef.current = documents;
@@ -408,6 +415,14 @@ export default function App() {
   const activeTileLayer = isolatedTile
     ? (isolatedTile.layers.find((l) => l.id === activeTileLayerId) ?? isolatedTile.layers[isolatedTile.layers.length - 1])
     : undefined;
+  const [hideReferences, setHideReferences] = useState(false);
+  useEffect(() => setHideReferences(false), [activeDocId, isolatedTileId, transform?.targetLayerId]);
+  const editLayer = isolatedTile ? activeTileLayer : activeLayer;
+  const editMode = !doc ? '无画布' : !editLayer ? '未选择图层' : editLayer.type === 'tile' ? 'Tile 图层'
+    : editLayer.role === 'reference' ? '参考图 ' + editLayer.resolutionScale + '× · 不参与导出' : '像素图层';
+  useEffect(() => {
+    if (doc && !activeLayer && doc.layers.length) setActiveLayerId(doc.layers.at(-1)!.id);
+  }, [doc, activeLayer]);
   const canPaint = !!doc && (isolatedTile ? !isReferenceLayer(activeTileLayer) : !isReferenceLayer(activeLayer));
   const transformRef = useRef(transform);
   transformRef.current = transform;
@@ -460,7 +475,7 @@ export default function App() {
   }, []);
 
   const broadcastTiles = useCallback((target: CanvasDocument | null, tileId: Id | null = null) => {
-    if (!target) return;
+    if (!target) { void emitTilesUpdated(null); return; }
     const assets: SerializedTileAsset[] = allTiles(target).map((t) => ({
       id: t.id,
       name: t.name,
@@ -485,15 +500,34 @@ export default function App() {
     if (target) setActiveTileLayerId(target.layers[target.layers.length - 1]?.id ?? null);
   }, []);
 
+  // 地图不改像素。同步临时操作的基准，避免地图更新取消变换或在确认时被旧快照覆盖。
+  const commitMaps = useCallback((current: CanvasDocument, next: CanvasDocument) => {
+    historyRef.current.pushMaps(current.tilemaps);
+    const t = transformRef.current;
+    if (t && t.beforeDoc.id === current.id) {
+      const updated = { ...t, beforeDoc: { ...t.beforeDoc, tilemaps: next.tilemaps } };
+      transformRef.current = updated;
+      setTransform(updated);
+    }
+    const f = floatingRef.current;
+    if (f?.beforeDoc && f.docId === current.id) {
+      const updated = { ...f, beforeDoc: { ...f.beforeDoc, tilemaps: next.tilemaps } };
+      floatingRef.current = updated;
+      setFloating(updated);
+    }
+    docRef.current = next;
+    setDocuments(prev => prev.map(d => d.id === next.id ? next : d));
+    broadcastTiles(next, activeTileId);
+  }, [broadcastTiles, activeTileId]);
+
   // 独立 tilemap 窗口就绪 / 回传地图修改（D-057）：主窗口为权威
   useEffect(() => listenTilemapReady(() => broadcastTiles(docRef.current, activeTileId)), [broadcastTiles, activeTileId]);
   useEffect(() => listenTilemapUpdate((payload) => {
     const cur = docRef.current;
     if (!cur || payload.docId !== cur.id) return;
     const next: CanvasDocument = { ...cur, tilemaps: deserializeTilemaps(payload.tilemaps) };
-    commit(next);
-    broadcastTiles(next, activeTileId);
-  }), [commit, broadcastTiles, activeTileId]);
+    commitMaps(cur, next);
+  }), [commitMaps]);
   useEffect(() => listenCreateTilemap((payload) => {
     const cur = docRef.current;
     if (!cur || payload.docId !== cur.id) return;
@@ -508,10 +542,9 @@ export default function App() {
     });
     map.layers.push(createAutoLayer(map, set.id, '自动地块', set.baseTerrain));
     const next: CanvasDocument = { ...cur, tilemaps: [...cur.tilemaps, map] };
-    commit(next);
-    broadcastTiles(next, activeTileId);
+    commitMaps(cur, next);
     setStatus(`已新建 Tilemap「${map.name}」`);
-  }), [commit, broadcastTiles, activeTileId]);
+  }), [commitMaps]);
 
   // 单独编辑的 Tile 不复存在（被删除、撤销到创建前、切换 / 关闭画布）时自动退出
   useEffect(() => {
@@ -545,6 +578,7 @@ export default function App() {
       setDialogError('宽高需为 1–8192 的整数像素');
       return;
     }
+    if (transformRef.current) { setDialogError('请先确认或取消自由变换'); return; }
     exitTransientStates('commit');
     // gridSize 由首选项「网格」页全局控制，文档字段仅保留以兼容已存文件
     const bg = newCanvasBgMode === 'custom' ? newCanvasCustomBg : NEW_CANVAS_BG_COLORS[newCanvasBgMode];
@@ -554,7 +588,6 @@ export default function App() {
     setActiveLayerId(created.layers[created.layers.length - 1]?.id ?? null);
     setActiveTileId(null);
     setActiveTileLayerId(null);
-    historyRef.current.clear();
     refreshHistory();
     setDialog(null);
     setDialogError('');
@@ -567,6 +600,7 @@ export default function App() {
     if (activeDocId === id) exitTransientStates('drop');
     else setContextMenu(null);
     const remaining = documents.filter((d) => d.id !== id);
+    sessions.close(id);
     setDocuments(remaining);
     setSelectionByDoc((prev) => {
       if (!(id in prev)) return prev;
@@ -577,10 +611,10 @@ export default function App() {
     if (activeDocId === id) {
       const next = remaining[remaining.length - 1] ?? null;
       setActiveDocId(next?.id ?? null);
-      setActiveLayerId(next?.layers[next.layers.length - 1]?.id ?? null);
+      setActiveLayerId(next ? sessions.get(next.id).activeLayer ?? next.layers.at(-1)?.id ?? null : null);
       setActiveTileId(null);
       setActiveTileLayerId(null);
-      historyRef.current.clear();
+      broadcastTiles(next);
       refreshHistory();
     }
     setStatus('已关闭画布');
@@ -665,11 +699,11 @@ export default function App() {
   /** Tile 集手动排序：按全局显示顺序重排，保持每张 tile 原属图层不变 */
   function handleReorderTile(fromIndex: number, toIndex: number) {
     if (!doc) return;
-    const flat = allTiles(doc);
+    const next = cloneDocument(doc);
+    const flat = allTiles(next);
     if (fromIndex < 0 || fromIndex >= flat.length || toIndex < 0 || toIndex >= flat.length || fromIndex === toIndex) return;
     const [moved] = flat.splice(fromIndex, 1);
     flat.splice(toIndex, 0, moved);
-    const next = cloneDocument(doc);
     let k = 0;
     for (const layer of next.layers) {
       if (layer.type !== 'tile') continue;
@@ -791,7 +825,8 @@ export default function App() {
     const next = cloneDocument(doc);
     mutate(next);
     commit(next);
-    setActiveLayerId(next.layers[next.layers.length - 1]?.id ?? null);
+    const added = next.layers.find(l => !doc.layers.some(old => old.id === l.id));
+    setActiveLayerId(added?.id ?? next.layers.find(l => l.id === activeLayerId)?.id ?? next.layers.at(-1)?.id ?? null);
     broadcastTiles(next, activeTileId);
   }
 
@@ -871,6 +906,11 @@ export default function App() {
     }
     handleLayerChange((d) => { const l = findCanvasLayerById(d.layers, id); if (l) l.opacity = opacity; });
   };
+
+  const refFrame = isolatedTile ?? doc;
+  const refScale = Number(newReferenceScale);
+  const refEstimate = refFrame && Number.isInteger(refScale) && refScale >= 2 && refScale <= MAX_RESOLUTION_SCALE
+    ? (refFrame.width * refFrame.height * refScale * refScale * 4 / 1048576).toFixed(1) : null;
 
   function handleAddReferenceLayer() {
     if (!doc) return;
@@ -969,18 +1009,28 @@ export default function App() {
     targetDoc: CanvasDocument, source: TransformSource, scale: number, name: string,
     centerWorld?: { x: number; y: number },
   ) {
-    const layer = createReferenceLayer(targetDoc, scale, name.replace(/\.[^.]+$/, '').slice(0, 40) || '参考图');
-    const fit = Math.min(targetDoc.width / source.width, targetDoc.height / source.height, 1);
+    const tile = isolatedTileRef.current;
+    const frame = tile ?? targetDoc;
+    let layer: PixelLayer;
+    try {
+      layer = createReferenceLayer(frame, scale, name.replace(/\.[^.]+$/, '').slice(0, 40) || '参考图');
+    } catch {
+      importQueueRef.current = [];
+      showNotice('无法分配参考层，请降低倍率或画布尺寸');
+      return;
+    }
+    const fit = Math.min(frame.width / source.width, frame.height / source.height, 1);
     const w = source.width * fit;
     const h = source.height * fit;
     setTransform({
       source,
       matrix: {
         a: w, b: 0, c: 0, d: h,
-        e: centerWorld ? centerWorld.x - w / 2 : (targetDoc.width - w) / 2,
-        f: centerWorld ? centerWorld.y - h / 2 : (targetDoc.height - h) / 2,
+        e: centerWorld ? centerWorld.x - w / 2 : (tile?.x ?? 0) + (frame.width - w) / 2,
+        f: centerWorld ? centerWorld.y - h / 2 : (tile?.y ?? 0) + (frame.height - h) / 2,
       },
       targetLayerId: layer.id,
+      targetTile: tile ? { tileId: tile.id, layerId: layer.id } : undefined,
       replace: true,
       beforeDoc: cloneDocument(targetDoc),
       newLayer: layer,
@@ -1089,7 +1139,9 @@ export default function App() {
     historyRef.current.push(t.beforeDoc);
     setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
     docRef.current = next;
+    const remainingImports = importQueueRef.current;
     dropTransform();
+    importQueueRef.current = remainingImports;
     // 选区随变换（旋转 / 斜切后为精确形状）
     if (t.selection) updateSelection(nextSelection);
     setRenderTick((v) => v + 1);
@@ -1100,7 +1152,7 @@ export default function App() {
     if (queued) {
       if (queued.destination) {
         startPasteSession(next, queued.source, queued.visualWidth, queued.visualHeight, queued.destination, queued.name, queued.centerWorld);
-      } else if (!t.targetTile) {
+      } else {
         startImportTransform(next, queued.source, queued.scale ?? t.newLayer?.resolutionScale ?? 2, queued.name, queued.centerWorld);
       }
     } else {
@@ -1206,7 +1258,7 @@ export default function App() {
   function handleBucketFill(target: StrokeTarget, x: number, y: number, source: StrokeColorSource) {
     const current = docRef.current;
     if (!current) return;
-    const next = cloneDocument(current);
+    const next = { ...current, layers: [...current.layers] };
     const tile = target.kind === 'tile' ? getTileById(next, target.tileId) : undefined;
     const layer = target.kind === 'tile'
       ? findLayerById(tile?.layers ?? [], target.layerId)
@@ -1215,10 +1267,12 @@ export default function App() {
     const mask = selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1);
     const fillColor = source === 'background' ? backgroundRef.current : foregroundRef.current;
     const colorName = source === 'background' ? '背景色' : '前景色';
+    const before = layer.rgba.slice();
     const changed = floodFill(layer, x, y, fillColor, bucketToleranceRef.current, bucketContiguousRef.current, mask);
     if (!changed) { setStatus(`油漆桶：该处已是${colorName}或位于选区外，无像素被修改`); return; }
-    commit(next);
-    broadcastTiles(next, tile?.id ?? activeTileId);
+    if (!historyRef.current.pushPixels(layer, before, tile?.id)) return;
+    commit(next, undefined, true);
+    if (tile) broadcastTiles(next, tile.id);
     setStatus(`油漆桶已填充${selectionRef.current ? '（仅限选区内）' : ''}`);
   }
 
@@ -1246,12 +1300,17 @@ export default function App() {
   }
 
   /** 通用粘贴：写入当前激活的可编辑像素层或 Tile 内部层，无目标时才新建参考图图层；centerWorld 为空时按画布居中 */
-  async function importImageFiles(files: File[], centerWorld?: { x: number; y: number }) {
+  async function importImageFiles(files: File[], centerWorld?: { x: number; y: number }, asReference = false) {
     const current = docRef.current;
     if (!current || !files.length) return;
+    const tileId = isolatedTileRef.current?.id;
     const decoded = await decodeImageFiles(files);
     if (!decoded.length) return;
-    const dest = getPasteDestination(current);
+    if (transformRef.current || floatingRef.current || docRef.current !== current || tileId !== isolatedTileRef.current?.id) {
+      showNotice('编辑目标已变化，请重新导入');
+      return;
+    }
+    const dest = asReference ? null : getPasteDestination(current);
     const scale = Math.max(2, Math.min(MAX_RESOLUTION_SCALE, Math.round(Number(newReferenceScale) || 2)));
     toolBeforeTransformRef.current = toolRef.current === 'transform' ? 'select' : toolRef.current;
     if (dest) {
@@ -1952,8 +2011,7 @@ export default function App() {
   function handleStrokeStart(color: StrokeColorSource) {
     if (!doc) return;
     strokeColorRef.current = color === 'background' ? backgroundRef.current : foregroundRef.current;
-    historyRef.current.push(cloneDocument(doc));
-    refreshHistory();
+    strokeRef.current = null;
   }
 
   function strokeLayerOf(target: StrokeTarget): { layer: PixelLayer; mask: ReturnType<typeof selectionMask> } | null {
@@ -1963,6 +2021,7 @@ export default function App() {
       : doc.layers.find((l): l is PixelLayer => l.id === target.layerId && l.type === 'pixel');
     if (!layer) return null;
     const tile = target.kind === 'tile' ? getTileById(doc, target.tileId) : undefined;
+    strokeRef.current ??= { layer, before: layer.rgba.slice(), tileId: tile?.id, docId: doc.id };
     return { layer, mask: selectionMask(selectionRef.current, tile?.x ?? 0, tile?.y ?? 0, layer.resolutionScale || 1) };
   }
 
@@ -1980,7 +2039,7 @@ export default function App() {
     const { layer } = hit;
     let base = lineBaseRef.current;
     if (!base || base.layer !== layer) {
-      base = { layer, rgba: new Uint8ClampedArray(layer.rgba), dirty: null };
+      base = { layer, rgba: strokeRef.current!.before, dirty: null };
       lineBaseRef.current = base;
     }
     const w = layer.width;
@@ -2006,9 +2065,13 @@ export default function App() {
 
   function handleStrokeEnd() {
     lineBaseRef.current = null;
-    if (!doc) return;
-    setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
-    broadcastTiles(doc, activeTileId);
+    const stroke = strokeRef.current;
+    strokeRef.current = null;
+    if (!stroke || !doc || stroke.docId !== doc.id) return;
+    if (!historyRef.current.pushPixels(stroke.layer, stroke.before, stroke.tileId)) return;
+    const next = { ...(docRef.current ?? doc), layers: [...doc.layers] };
+    commit(next, undefined, true);
+    if (stroke.tileId) broadcastTiles(next, stroke.tileId);
   }
 
   function handleUndo() {
@@ -2022,6 +2085,7 @@ export default function App() {
       return;
     }
     if (!doc) return;
+    if (strokeRef.current) return;
     const previous = historyRef.current.undo(doc);
     if (!previous) return;
     setDocuments((prev) => prev.map((d) => (d.id === previous.id ? previous : d)));
@@ -2039,6 +2103,7 @@ export default function App() {
     else discardFloating(true);
     const current = docRef.current;
     if (!current) return;
+    if (strokeRef.current) return;
     const next = historyRef.current.redo(current);
     if (!next) return;
     setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
@@ -2049,41 +2114,121 @@ export default function App() {
     setStatus('已重做');
   }
 
-  async function handleSave() {
-    // 保存所见即所得：未提交的变换与悬浮像素先写入再保存
-    if (transformRef.current) commitTransform();
-    commitFloating();
-    const doc = docRef.current;
-    if (!doc) return;
+  function pathOwner(path: string) {
+    const key = path.toLowerCase();
+    return documentsRef.current.find(d => sessions.get(d.id).path?.toLowerCase() === key);
+  }
+
+  async function handleSave(asCopy = false, id = docRef.current?.id): Promise<boolean> {
+    if (!id) return false;
+    const session = sessions.get(id);
+    if (session.saving || strokeRef.current) return false;
+    session.saving = true;
     try {
-      await saveDocument(doc.savePath, serializeDocument(doc));
-      setStatus(`已保存 ${doc.savePath}`);
-    } catch (e) {
-      setStatus(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+      const initial = documentsRef.current.find(d => d.id === id);
+      if (!initial) return false;
+      const path = !asCopy && session.path ? session.path :
+        await chooseFile('save', initial.name + '.tilingo.json');
+      if (!path) return false;
+      if (!/\.json$/i.test(path)) throw new Error('画布文件请使用 .json 扩展名');
+      const owner = pathOwner(path);
+      if (owner && owner.id !== id) throw new Error('此文件已在其他标签打开，请另选路径');
+      if (docRef.current?.id === id) {
+        if (importQueueRef.current.length) throw new Error('请先完成多张图片的导入');
+        if (transformRef.current) commitTransform();
+        commitFloating();
+      }
+      const current = docRef.current?.id === id ? docRef.current : documentsRef.current.find(d => d.id === id);
+      if (!current) return false;
+      const revision = session.revision;
+      await saveDocument(path, serializeDocument({ ...current, savePath: path }));
+      session.markSaved(path, revision);
+      refreshHistory();
+      setStatus('已保存 ' + path);
+      return !session.dirty;
+    } catch (error) {
+      const message = '保存失败 · ' + String(error);
+      showNotice(message);
+      setCloseError(message);
+      return false;
+    } finally {
+      session.saving = false;
     }
   }
 
   async function handleLoad() {
-    if (!doc) return;
+    if (transformRef.current) { showNotice('请先确认或取消变换'); return; }
     try {
-      const json = await loadDocument(doc.savePath);
-      const loaded = deserializeDocument(json);
-      loaded.id = doc.id;
-      // 加载成功后整份文档被替换：旧文档上的变换 / 悬浮像素 / 单独编辑等临时状态全部丢弃
-      exitTransientStates('drop');
-      setSelectionByDoc((prev) => ({ ...prev, [doc.id]: EMPTY_SELECTION }));
-      historyRef.current.clear();
-      setDocuments((prev) => prev.map((d) => (d.id === loaded.id ? loaded : d)));
-      docRef.current = loaded;
-      setActiveLayerId(loaded.layers[loaded.layers.length - 1]?.id ?? null);
+      const path = await chooseFile('open');
+      if (!path) return;
+      const loaded = deserializeDocument(await loadDocument(path));
+      if (pathOwner(path)) { showNotice('此文件已打开'); return; }
+      if (transformRef.current || strokeRef.current) { showNotice('请先完成当前编辑'); return; }
+      loaded.id = newId();
+      loaded.savePath = path;
+      exitTransientStates('commit');
+      sessions.get(loaded.id).markSaved(path, 0);
+      setDocuments(prev => [...prev, loaded]);
+      setActiveDocId(loaded.id);
+      setActiveLayerId(loaded.layers.at(-1)?.id ?? null);
       setActiveTileId(null);
       setActiveTileLayerId(null);
-      setRenderTick((t) => t + 1);
-      refreshHistory();
       broadcastTiles(loaded);
-      setStatus(`已加载 ${doc.savePath}`);
-    } catch (e) {
-      setStatus(`加载失败：${e instanceof Error ? e.message : String(e)}`);
+      setStatus('已打开 ' + path);
+    } catch (error) {
+      showNotice('打开失败 · ' + String(error));
+    }
+  }
+
+  const [closing, setClosing] = useState<{ id?: Id } | null>(null);
+  const [closeBusy, setCloseBusy] = useState(false);
+  const [closeError, setCloseError] = useState('');
+  const closeDialog = useRef<HTMLDialogElement>(null);
+  const pending = documents.filter(d => (!closing?.id || d.id === closing.id) && dirty(d.id));
+  const requestClose = (id?: Id) => {
+    if (closing) return;
+    if (strokeRef.current || documents.some(d => sessions.get(d.id).saving)) {
+      showNotice('请等待当前绘制或保存结束');
+      return;
+    }
+    if (!id && !documents.some(d => dirty(d.id))) {
+      void invoke('finish_exit').catch(e => showNotice(String(e)));
+      return;
+    }
+    if (id && !dirty(id)) { handleCloseCanvas(id); return; }
+    setCloseError('');
+    setClosing({ id });
+  };
+  const requestExit = useRef(requestClose);
+  requestExit.current = requestClose;
+  useEffect(() => {
+    if (!isTauri()) return;
+    const stop = listen('canvas://exit', () => requestExit.current());
+    return () => { void stop.then(fn => fn()); };
+  }, []);
+  useEffect(() => {
+    if (closing) closeDialog.current?.showModal();
+  }, [closing]);
+
+  async function finishClose(save: boolean) {
+    if (!closing || closeBusy) return;
+    setCloseBusy(true);
+    setCloseError('');
+    try {
+      if (save) {
+        for (const item of pending) if (!await handleSave(false, item.id)) return;
+        if (documentsRef.current.some(d => (!closing.id || closing.id === d.id) && sessions.get(d.id).dirty)) {
+          setCloseError('保存期间画布有新修改，请再次保存');
+          return;
+        }
+      }
+      if (closing.id) handleCloseCanvas(closing.id);
+      else await invoke('finish_exit');
+      setClosing(null);
+    } catch (error) {
+      setCloseError(String(error));
+    } finally {
+      setCloseBusy(false);
     }
   }
 
@@ -2093,23 +2238,12 @@ export default function App() {
     commitFloating();
     const doc = docRef.current;
     if (!doc) return;
-    const pixels = compositeCanvasDocument(doc);
-    const canvas = document.createElement('canvas');
-    canvas.width = doc.width;
-    canvas.height = doc.height;
-    canvas.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(pixels), doc.width, doc.height), 0, 0);
-    const dataUrl = canvas.toDataURL('image/png');
-    const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-    const path = doc.savePath.replace(/\.json$/, '') + '.png';
+    const path = (sessions.get(doc.id).path ?? doc.savePath).replace(/\.json$/i, '') + '.png';
     try {
-      await invoke('save_document', { path, content: base64 });
-      setStatus(`已按画布尺寸导出 PNG：${path}`);
-    } catch {
-      const a = document.createElement('a');
-      a.href = dataUrl;
-      a.download = path.split(/[\\/]/).pop() || 'canvas.png';
-      a.click();
-      setStatus('已按画布尺寸导出 PNG');
+      const saved = await savePng(path, compositeCanvasDocument(doc), doc.width, doc.height);
+      if (saved) setStatus('已导出 PNG（不含参考层） · ' + saved);
+    } catch (error) {
+      showNotice('导出失败 · ' + String(error));
     }
   }
 
@@ -2154,6 +2288,7 @@ export default function App() {
     const nativeManaged = (binding: string | null) => binding === 'Alt' && nativeAltRef.current !== null;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (closing) return;
       // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
       if (e.key === 'Alt') e.preventDefault();
       const target = e.target as HTMLElement | null;
@@ -2166,13 +2301,14 @@ export default function App() {
       const cmd = commandBindingFromEvent(e);
       const is = (id: ShortcutId) => !!cmd && cmd === sc[id];
       if (transformRef.current) {
-        // 变换中只响应：提交、取消、撤销（= 取消）与切换工具（= 取消后切换）；其余命令一律忽略
+        // 保存时提交当前变换，撤销或切换工具时取消。
         const toolKeys: [ShortcutId, EditorTool][] = [
           ['tool.select', 'select'], ['tool.marquee', 'marquee'], ['tool.hand', 'hand'], ['tool.bucket', 'bucket'],
           ['tool.brush', 'brush'], ['tool.line', 'line'], ['tool.eraser', 'eraser'], ['tool.picker', 'picker'],
         ];
         const toolHit = toolKeys.find(([id]) => is(id));
-        if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
+        if (is('edit.save')) { e.preventDefault(); void handleSave(); }
+        else if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
         else if (is('transform.cancel') || is('edit.undo')) { e.preventDefault(); cancelTransform(); }
         else if (is('edit.deletePixels')) { e.preventDefault(); dropTransform(); setStatus('已删除浮动内容'); }
         else if (toolHit) { e.preventDefault(); handleSelectTool(toolHit[1]); }
@@ -2528,7 +2664,7 @@ export default function App() {
     applyTheme(resolveFromSettings(s));
     applyCheckerSize(s.checkerSize);
     setUndoDepth(s.undoDepth);
-    historyRef.current.setLimit(s.undoDepth);
+    sessions.setLimit(s.undoDepth);
     setDefaultCanvasWidth(s.defaultCanvasWidth);
     setDefaultCanvasHeight(s.defaultCanvasHeight);
     setNewCanvasWidth(String(s.defaultCanvasWidth));
@@ -2673,10 +2809,11 @@ export default function App() {
         { label: '新建画布…', action: () => { setDialogError(''); setDialog('new-canvas'); } },
         { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
         { label: `保存画布  ${keyLabel('edit.save')}`, action: () => void handleSave(), disabled: !doc },
-        { label: '加载画布', action: () => void handleLoad(), disabled: !doc },
+        { label: '画布另存为…', action: () => void handleSave(true), disabled: !doc },
+        { label: '打开画布…', action: () => void handleLoad() },
         { label: '导出 PNG（按画布尺寸）', action: () => void handleExportPng(), disabled: !doc },
         { label: 'divider', divider: true },
-        { label: '关闭当前画布', action: () => doc && handleCloseCanvas(doc.id), disabled: !doc },
+        { label: '关闭当前画布', action: () => doc && requestClose(doc.id), disabled: !doc },
       ],
     },
     {
@@ -2757,6 +2894,24 @@ export default function App() {
 
   return (
     <div className="app">
+      {closing && (
+        <dialog ref={closeDialog} className="save-dialog" aria-labelledby="save-title"
+          onCancel={e => { e.preventDefault(); if (!closeBusy) setClosing(null); }}>
+          <h2 id="save-title">{pending.length ? '保存画布中的更改？' : '退出 Tilingo？'}</h2>
+          {pending.length > 0 && <>
+            <ul>{pending.map(d => <li key={d.id}>{d.name} · {d.width} × {d.height}</li>)}</ul>
+            <p>不保存将丢失以上画布的未保存更改。</p>
+          </>}
+          {closeError && <div className="modal-error" role="alert">{closeError}</div>}
+          <div className="modal-actions">
+            {!!pending.length && <button disabled={closeBusy} onClick={() => void finishClose(false)}>不保存</button>}
+            <button disabled={closeBusy} onClick={() => setClosing(null)}>取消</button>
+            <button className="primary" autoFocus disabled={closeBusy} onClick={() => void finishClose(true)}>
+              {closeBusy ? '处理中…' : pending.length > 1 ? '全部保存' : pending.length ? '保存' : '退出'}
+            </button>
+          </div>
+        </dialog>
+      )}
       <MenuBar groups={menuGroups} />
       <ToolOptionsBar
         tool={toolState.effectiveTool}
@@ -2797,21 +2952,27 @@ export default function App() {
                 <button type="button" className="tab-label" onClick={() => {
                   // 点击当前标签不算切换，避免误清理会话与撤销历史
                   if (d.id === activeDocId) return;
+                  if (transformRef.current) { showNotice('请先确认或取消自由变换'); return; }
                   exitTransientStates('commit');
                   setActiveDocId(d.id);
-                  setActiveLayerId(d.layers[d.layers.length - 1]?.id ?? null);
+                  setActiveLayerId(sessions.get(d.id).activeLayer ?? d.layers.at(-1)?.id ?? null);
                   setActiveTileId(null);
                   setActiveTileLayerId(null);
-                  historyRef.current.clear();
                   refreshHistory();
                   broadcastTiles(d);
-                }}>{d.name} <span className="mono">{d.width}×{d.height}</span></button>
-                <button type="button" className="tab-close" title="关闭画布" onClick={() => handleCloseCanvas(d.id)}>×</button>
+                }}>{d.name}{dirty(d.id) && <span className="unsaved-dot" title="未保存"> ●</span>} <span className="mono">{d.width}×{d.height}</span></button>
+                <button type="button" className="tab-close" title="关闭画布" onClick={() => requestClose(d.id)}>×</button>
               </div>
             ))}
             <button type="button" className="tab-add" onClick={() => { setDialogError(''); setDialog('new-canvas'); }} title="新建画布">+</button>
             <span className="tab-spacer" />
-            <span className="tab-mode">{doc ? (activeLayer?.type === 'tile' ? 'Tile 图层' : activeLayer?.type === 'pixel' && activeLayer.role === 'reference' ? `参考图 ${activeLayer.resolutionScale}×` : '像素图层') : '无画布'}</span>
+            {(isolatedTile ?? doc)?.layers.some(isReferenceLayer) && (
+              <button type="button" className="compare-reference" aria-pressed={hideReferences}
+                title="仅切换参考图预览，不修改图层或撤销记录" onClick={() => setHideReferences(v => !v)}>
+                {hideReferences ? '显示参考图' : '隐藏参考图'}
+              </button>
+            )}
+            <span className="tab-mode">{isolatedTile && isolatedTile.name + ' › '}{editMode}</span>
           </div>
           {doc ? (
             <EditorPanel
@@ -2824,6 +2985,7 @@ export default function App() {
               activeTileId={activeTileId}
               activeTileLayerId={activeTileLayerId}
               renderTick={renderTick}
+              hideReferences={hideReferences}
               showGrid={doc.showGrid}
               brushSize={brushSize}
               brushShape={brushShape}
@@ -2992,10 +3154,9 @@ export default function App() {
           baseToolName: toolState.temporary ? TOOL_NAMES[toolState.baseTool] : undefined,
           tempKey: toolState.tempKey,
           tileName: activeTile?.name ?? '—',
-          layerName: activeLayer?.name ?? '—',
+          layerName: editLayer?.name ?? '—',
           tileCount: doc ? allTiles(doc).length : 0,
-          placedCount: 0,
-          mode: doc ? (activeLayer?.type === 'tile' ? 'Tile 图层' : activeLayer?.type === 'pixel' && activeLayer.role === 'reference' ? `参考图 ${activeLayer.resolutionScale}×` : '像素图层') : '无画布',
+          mode: editMode,
         }}
       />
       {dialog === 'new-canvas' && (
@@ -3035,6 +3196,8 @@ export default function App() {
       {dialog === 'new-reference' && (
         <ModalDialog
           title="新增参考图图层"
+          description={refFrame && refEstimate ? (refFrame.width * refScale) + ' × ' + (refFrame.height * refScale) +
+            ' 像素 · 单层 RGBA 约 ' + refEstimate + ' MiB，不含历史和预览。参考图不会参与导出。' : undefined}
           confirmLabel="创建图层"
           onCancel={() => setDialog(null)}
           onConfirm={() => {
@@ -3043,9 +3206,13 @@ export default function App() {
               setDialogError(`分辨率倍率需为 2–${MAX_RESOLUTION_SCALE} 的整数`);
               return;
             }
-            setDialog(null);
-            setDialogError('');
-            handleAddReferenceLayer();
+            try {
+              handleAddReferenceLayer();
+              setDialog(null);
+              setDialogError('');
+            } catch {
+              setDialogError('无法创建参考层，请降低倍率或画布尺寸');
+            }
           }}
           error={dialogError}
           fields={[
@@ -3102,7 +3269,7 @@ export default function App() {
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []);
           e.target.value = '';
-          void importImageFiles(files);
+          void importImageFiles(files, undefined, true);
         }}
       />
       {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onClose={() => setContextMenu(null)} />}

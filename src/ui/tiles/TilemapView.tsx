@@ -30,6 +30,7 @@ export interface TilemapViewProps {
   renderTick: number;
   spaceHeld: boolean;
   checkerSize: number;
+  onRenderer: (kind: 'webgl2' | 'canvas2d') => void;
 }
 
 interface Stroke {
@@ -67,6 +68,8 @@ export function TilemapView(props: TilemapViewProps) {
   const [showDisplayGrid, setShowDisplayGrid] = useState(false);
   const [view, setView] = useState<ViewTransform>({ scale: 2, offsetX: 40, offsetY: 40 });
   const [size, setSize] = useState({ width: 800, height: 600 });
+  const [inspect, setInspect] = useState(false);
+  const [missingCount, setMissingCount] = useState(0);
   const [hover, setHover] = useState<Cell | null>(null);
   const [rectDraft, setRectDraft] = useState<{ a: Cell; b: Cell } | null>(null);
   const [drawTick, setDrawTick] = useState(0);
@@ -124,6 +127,7 @@ export function TilemapView(props: TilemapViewProps) {
     const canvas = glRef.current;
     if (!canvas) return;
     rendererRef.current = createTileRenderer(canvas);
+    props.onRenderer(rendererRef.current.kind);
     return () => { rendererRef.current?.dispose(); rendererRef.current = null; };
   }, []);
 
@@ -146,6 +150,7 @@ export function TilemapView(props: TilemapViewProps) {
       if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const k = e.key.toLowerCase();
+      if (k === 'escape' || TOOL_KEYS[k]) setInspect(false);
       if (TOOL_KEYS[k]) { setTool(TOOL_KEYS[k]); e.preventDefault(); return; }
       if (k === 'x') setStampXf((s) => ({ ...s, flipX: !s.flipX }));
       else if (k === 'y') setStampXf((s) => ({ ...s, flipY: !s.flipY }));
@@ -205,9 +210,10 @@ export function TilemapView(props: TilemapViewProps) {
       atlas.sync(ts.tiles.map((t) => { const img = tileImageCache.get(t); return { id: t.id, width: img.width, height: img.height, rgba: img.rgba, version: img.version }; }));
       const scene = buildLayerScene(cur, geo, l, ts, cacheRef.current);
       batches.push({ atlas, opacity: l.opacity, quads: scene.quads.map((q) => ({ slot: q.tileIndex, x: q.x, y: q.y, w: q.w, h: q.h, m: q.m })) });
-      if (l.id === layer?.id) missing.push(...scene.missing);
+      if (l.id === layer?.id) for (const poly of scene.missing) missing.push(poly);
     }
     for (const id of [...atlasesRef.current.keys()]) if (!alive.has(id)) atlasesRef.current.delete(id);
+    if (missing.length !== missingCount) setMissingCount(missing.length);
     renderer.resize(size.width, size.height, dpr);
     renderer.render(batches, view);
 
@@ -359,11 +365,26 @@ export function TilemapView(props: TilemapViewProps) {
 
   function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
     const r = e.currentTarget.getBoundingClientRect();
+    if (e.button === 0 && inspect && !props.spaceHeld) {
+      const target = requireLayer();
+      if (!target) return;
+      const { l, ts } = target;
+      const x = (e.clientX - r.left - view.offsetX) / view.scale;
+      const y = (e.clientY - r.top - view.offsetY) / view.scale;
+      const scene = buildLayerScene(map, geo, l, ts, cacheRef.current);
+      const hit = scene.quads.reverse().find(q => x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h);
+      if (!hit) { host.status('此处没有可编辑的 Tile，请检查当前图层和缺失标记'); return; }
+      const source = ts.tiles[hit.tileIndex];
+      host.editTile(ts.id, source.id);
+      host.status('已请求编辑源 Tile · ' + source.name);
+      return;
+    }
     if (e.button === 1 || props.spaceHeld || tool === 'hand') {
       panRef.current = { sx: e.clientX - r.left, sy: e.clientY - r.top, ox: view.offsetX, oy: view.offsetY };
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
+    if (inspect) return;
     const rightErase = e.button === 2 && tool === 'paint';
     if (e.button !== 0 && !rightErase) return;
     const c = cellAt(e);
@@ -482,8 +503,10 @@ export function TilemapView(props: TilemapViewProps) {
         <strong className="studio-title">{map.name}</strong>
         <span className="hint">{GRID_KIND_LABELS[map.geometry]} · {map.width}×{map.height} 格 · 格 {map.cellWidth}×{map.cellHeight} · 已绘 {countPlaced(map)} 格</span>
         <span className="tab-spacer" />
+        <button className={'small-btn' + (inspect ? ' active' : '')} aria-pressed={inspect}
+          title="单击当前图层中的贴图，回到画布编辑源 Tile" onClick={() => setInspect(v => !v)}>定位源块</button>
         {(Object.keys(TOOL_LABELS) as MapTool[]).map((t) => (
-          <button key={t} type="button" className={`small-btn ${tool === t ? 'active' : ''}`} onClick={() => setTool(t)}>
+          <button key={t} type="button" className={`small-btn ${!inspect && tool === t ? 'active' : ''}`} onClick={() => { setInspect(false); setTool(t); }}>
             {t === 'paint' ? (layer?.mode === 'manual' ? 'Tile 图章' : '地形画刷') : TOOL_LABELS[t]}
           </button>
         ))}
@@ -509,7 +532,8 @@ export function TilemapView(props: TilemapViewProps) {
           />
           <div className="viewport-hint">
             {hover ? `格 (${hover.cx}, ${hover.cy}) ${hoverValue} · ` : ''}
-            {TOOL_LABELS[tool]} · 右键擦除 · B 绘制 E 橡皮 I 吸管 R 矩形 G 油漆桶 H 抓手 · X/Y 翻转 Q 旋转 · 滚轮缩放 · 空格/中键平移
+            {inspect ? '单击定位源 Tile · Esc 返回绘制' : TOOL_LABELS[tool] + ' · 右键擦除 · 滚轮缩放 · 空格或中键平移'}
+            {missingCount > 0 && <span className="missing-count"> · 当前层缺失 {missingCount} 格</span>}
             <span hidden>{drawTick}{props.renderTick}</span>
           </div>
         </div>
@@ -595,7 +619,7 @@ export function TilemapView(props: TilemapViewProps) {
               <button type="button" className="small-btn" onClick={() => setDialog('rename-map')}>重命名</button>
               <button type="button" className="small-btn" onClick={() => setDialog('resize')}>调整尺寸</button>
               <button type="button" className="small-btn" onClick={() => host.exportTilemap(map.id, 'png')}>导出 PNG</button>
-              <button type="button" className="small-btn" onClick={() => host.exportTilemap(map.id, 'tiled')}>导出 Tiled</button>
+              <button type="button" className="small-btn" disabled title="Tiled 导出尚未开放">导出 Tiled</button>
             </div>
           </section>
         </aside>

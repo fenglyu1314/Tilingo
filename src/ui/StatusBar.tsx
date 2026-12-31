@@ -13,7 +13,6 @@ export interface StatusInfo {
   tileName: string;
   layerName: string;
   tileCount: number;
-  placedCount: number;
   mode: string;
 }
 
@@ -32,7 +31,7 @@ export function StatusBar({ info }: { info: StatusInfo }) {
       <span className="status-cell mono">{Math.round(info.zoom * 100)}%</span>
       <span className="status-cell">Tile {info.tileName || '—'}</span>
       <span className="status-cell">图层 {info.layerName || '—'}</span>
-      <span className="status-cell mono">{info.tileCount} 块 / {info.placedCount} 格</span>
+      {info.tileCount > 0 && <span className="status-cell mono">{info.tileCount} 块</span>}
       <span className="status-cell">{info.mode}</span>
     </footer>
   );

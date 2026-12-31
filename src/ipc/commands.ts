@@ -21,6 +21,28 @@ export async function saveDocument(path: string, content: string): Promise<void>
   }
 }
 
+export async function chooseFile(kind: 'save' | 'open' | 'png', name = '') {
+  if (!isTauri()) return kind === 'open' ? 'browser.tilingo.json' : name;
+  const safeName = name.replace(/[<>:"/\\|?*]/g, '_');
+  return invoke<string | null>('choose_file', { kind, name: safeName });
+}
+
+export async function savePng(path: string, rgba: Uint8ClampedArray, width: number, height: number): Promise<string | null> {
+  const target = await chooseFile('png', path.split(/[\\/]/).pop());
+  if (!target) return null;
+  const data = rgbaToPngBase64(rgba, width, height);
+  if (!data) throw new Error('图片编码失败，请检查导出尺寸');
+  if (isTauri()) {
+    await invoke('save_png', { path: target, bytes: Array.from(base64ToBytes(data)) });
+    return target;
+  }
+  const a = document.createElement('a');
+  a.href = 'data:image/png;base64,' + data;
+  a.download = path.split(/[\\/]/).pop() || 'canvas.png';
+  a.click();
+  return target;
+}
+
 export async function loadDocument(path: string): Promise<string> {
   if (isTauri()) {
     return await invoke<string>('load_document', { path });

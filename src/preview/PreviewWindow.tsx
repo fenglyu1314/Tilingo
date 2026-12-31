@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { base64ToBytes, deserializeTilemaps, emitCreateTilemap, emitTilemapReady, emitTilemapUpdate, serializeTilemaps, type TilesUpdatedPayload } from '../ipc/events';
-import { isTauri } from '../ipc/commands';
+import { isTauri, savePng } from '../ipc/commands';
 import { createSurface, fillLayer } from '../core/surface';
 import { compileRulesFromTiles, type GodotTileInput } from '../tiles/autotile/godot';
 import { createTileDocument, type TileDocument } from '../tiles/document/model';
@@ -9,8 +9,8 @@ import { buildTilesetSheet, renderTilemapImage } from '../tiles/io/export';
 import type { Tileset } from '../tiles/tileset/model';
 import { TilemapView } from '../ui/tiles/TilemapView';
 import type { TileDocHost } from '../ui/tiles/host';
-import { FormDialog, intField, rgbaToPngBase64, type FormValues } from '../ui/tiles/common';
-import { Icon } from '../ui/icons';
+import { FormDialog, intField, type FormValues } from '../ui/tiles/common';
+
 
 /** 独立 tilemap 窗口（D-057）：主窗口为权威，经 tiles://updated 同步，编辑经 tilemap://update 回传 */
 export function PreviewWindow() {
@@ -18,7 +18,7 @@ export function PreviewWindow() {
   const [status, setStatus] = useState('等待主窗口同步画布 Tile 数据');
   const [renderTick, setRenderTick] = useState(0);
   const [spaceHeld, setSpaceHeld] = useState(false);
-  const [useWebGL2, setUseWebGL2] = useState(true);
+  const [renderer, setRenderer] = useState<'webgl2' | 'canvas2d' | null>(null);
   const [activeMapId, setActiveMapId] = useState<string | null>(null);
   const [showNewMap, setShowNewMap] = useState(false);
   const payloadRef = useRef<TilesUpdatedPayload | null>(null);
@@ -28,15 +28,25 @@ export function PreviewWindow() {
 
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let disposeUpdate: (() => void) | null = null;
-    void listen<TilesUpdatedPayload>('tiles://updated', (event) => {
+    void listen<TilesUpdatedPayload | null>('tiles://updated', (event) => {
+      if (workingRef.current && event.payload?.docId === workingRef.current.id) {
+        setStatus('正在绘制，松开后重新同步');
+        return;
+      }
       workingRef.current = null;
       setPayload(event.payload);
+      if (event.payload?.docId !== payloadRef.current?.docId) { setShowNewMap(false); setActiveMapId(null); }
+      if (!event.payload) { setStatus('请在主窗口打开画布'); return; }
       setStatus(`已同步 ${event.payload.tiles.length} 个 Tile · ${event.payload.terrainSet ? '地形集已就绪' : '无地形集'}`);
       setRenderTick((t) => t + 1);
-    }).then((fn) => { disposeUpdate = fn; });
-    void emitTilemapReady();
-    return () => { disposeUpdate?.(); };
+    }).then((fn) => {
+      if (disposed) { fn(); return; }
+      disposeUpdate = fn;
+      void emitTilemapReady();
+    });
+    return () => { disposed = true; disposeUpdate?.(); };
   }, []);
 
   useEffect(() => {
@@ -70,13 +80,23 @@ export function PreviewWindow() {
 
   const commitTilemaps = useCallback((next: TileDocument, text?: string) => {
     const cur = payloadRef.current;
-    if (!cur) return;
+    if (!cur || cur.docId !== next.id) return;
     const maps = serializeTilemaps(next.tilemaps);
     setPayload({ ...cur, tilemaps: maps });
     setRenderTick((t) => t + 1);
-    void emitTilemapUpdate({ docId: cur.docId, tilemaps: maps });
+    void emitTilemapUpdate({ docId: cur.docId, tilemaps: maps }).catch(e => setStatus('地图同步失败 · ' + String(e)));
     if (text) setStatus(text);
   }, []);
+
+  async function exportImage(name: string, render: () => { rgba: Uint8ClampedArray; width: number; height: number }) {
+    try {
+      const img = render();
+      const path = await savePng(name + '.png', img.rgba, img.width, img.height);
+      if (path) setStatus('已导出 ' + path);
+    } catch (error) {
+      setStatus('导出失败 · ' + String(error));
+    }
+  }
 
   const host: TileDocHost | null = tileDoc && payload ? {
     doc: tileDoc,
@@ -103,10 +123,7 @@ export function PreviewWindow() {
       const map = tileDoc.tilemaps.find((m) => m.id === mapId);
       if (!map) return;
       if (format === 'png') {
-        const img = renderTilemapImage(tileDoc, map);
-        void import('../ipc/commands').then(({ saveDocument }) => saveDocument(`${map.name}.png`, rgbaToPngBase64(img.rgba, img.width, img.height)))
-          .then(() => setStatus(`已导出 ${map.name}.png`))
-          .catch((e) => setStatus(`导出失败：${String(e)}`));
+        void exportImage(map.name, () => renderTilemapImage(tileDoc, map));
       } else {
         setStatus('Tiled TMJ 导出尚未在独立窗口实现');
       }
@@ -114,10 +131,7 @@ export function PreviewWindow() {
     exportTilesetSheet(tilesetId) {
       const ts = tileDoc.tilesets.find((t) => t.id === tilesetId);
       if (!ts) return;
-      const img = buildTilesetSheet(ts);
-      void import('../ipc/commands').then(({ saveDocument }) => saveDocument(`${ts.name}.png`, rgbaToPngBase64(img.rgba, img.width, img.height)))
-        .then(() => setStatus(`已导出 ${ts.name}.png`))
-        .catch((e) => setStatus(`导出失败：${String(e)}`));
+      void exportImage(ts.name, () => buildTilesetSheet(ts));
     },
   } : null;
 
@@ -146,7 +160,8 @@ export function PreviewWindow() {
     <div className="standalone-window">
       <div className="standalone-toolbar">
         <strong>Tilemap 预览</strong>
-        <span className="badge">{useWebGL2 ? 'WebGL2' : 'Canvas2D'}</span>
+        {map && renderer && <span className="badge">{renderer === 'webgl2' ? 'WebGL2' : 'Canvas2D'}</span>}
+        <span>{payload?.docName}</span>
         {maps.length > 1 && (
           <select value={map?.id ?? ''} onChange={(e) => setActiveMapId(e.target.value)} title="切换 Tilemap">
             {maps.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
@@ -156,10 +171,9 @@ export function PreviewWindow() {
           title={terrainSet ? '新建 Tilemap 并绑定当前地形集' : '等待主窗口同步地形集'}
           onClick={() => setShowNewMap(true)}>+ 新地图</button>
         <span className="tab-spacer" />
-        <button type="button" className={useWebGL2 ? 'active' : ''} onClick={() => setUseWebGL2((v) => !v)} title="切换渲染器"><Icon name="eye" size={14} /></button>
       </div>
       {host && map ? (
-        <TilemapView key={map.id} host={host} map={map} renderTick={renderTick} spaceHeld={spaceHeld} checkerSize={16} />
+        <TilemapView onRenderer={setRenderer} key={host.doc.id + ':' + map.id} host={host} map={map} renderTick={renderTick} spaceHeld={spaceHeld} checkerSize={16} />
       ) : (
         <div className="empty-workspace">
           <div className="empty-workspace-title">Tilemap</div>
