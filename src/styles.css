@@ -838,3 +838,12 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .save-dialog p { color: var(--text-subtle); }
 .save-dialog button { min-width: 72px; padding: 5px 12px; }
 .save-dialog button:first-child:nth-last-child(3) { margin-right: auto; color: var(--danger); }
+
+.reference-switch { display: flex; align-items: center; flex: none; gap: 2px; }
+.reference-switch button { min-height: 22px; font-size: 11px; white-space: nowrap; }
+.reference-switch .peek-reference { touch-action: none; user-select: none; }
+.reference-switch button[aria-pressed="true"] { color: var(--accent); background: var(--surface-active); }
+.tilemap-viewport .viewport-hint { right: 8px; width: fit-content; max-width: calc(100% - 16px); font-size: 11px; line-height: 1.55; }
+.source-hint { color: var(--text); font-size: 12px; padding: 3px 0; overflow-wrap: anywhere; }
+.standalone-toolbar > span:not([class]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.standalone-toolbar > button { flex-shrink: 0; }

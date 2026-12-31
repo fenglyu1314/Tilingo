@@ -40,6 +40,7 @@ export interface EditorPanelProps {
   activeTileLayerId: Id | null;
   renderTick: number;
   hideReferences: boolean;
+  peekReference: boolean;
   showGrid: boolean;
   brushSize: number;
   brushShape: BrushShape;
@@ -590,9 +591,10 @@ export function EditorPanel(props: EditorPanelProps) {
     const pv = transformPreview;
     const drawPixelLayer = (layer: PixelLayer, x: number, y: number) => {
       const shown = pv && pv.layer.id === layer.id ? pv.layer : layer;
+      if (props.peekReference && !isReferenceLayer(shown)) return;
       if (props.hideReferences && isReferenceLayer(shown)) return;
       const n = shown.resolutionScale || 1;
-      ctx.globalAlpha = shown.opacity;
+      ctx.globalAlpha = props.peekReference ? 1 : shown.opacity;
       ctx.imageSmoothingEnabled = isReferenceLayer(shown);
       ctx.drawImage(tileCanvas(off, shown.rgba, shown.width, shown.height), x, y, (shown.width / n) * s, (shown.height / n) * s);
       ctx.imageSmoothingEnabled = false;
@@ -601,9 +603,9 @@ export function EditorPanel(props: EditorPanelProps) {
     // 按图层列表栈序合成，严格裁切到画布 W×H
     ctx.save();
     ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
-    if (pv?.isNew && !pv.inTile) drawPixelLayer(pv.layer, ox, oy);
+    if (pv?.isNew && !pv.inTile && !props.peekReference) drawPixelLayer(pv.layer, ox, oy);
     for (const layer of doc.layers) {
-      if (!layer.visible) continue;
+      if (!layer.visible || (props.peekReference && (isoTile || !isReferenceLayer(layer)))) continue;
       ctx.globalAlpha = layer.opacity;
       if (layer.type === 'pixel') {
         drawPixelLayer(layer, ox, oy);
@@ -658,7 +660,7 @@ export function EditorPanel(props: EditorPanelProps) {
       // 逐层绘制 Tile 内部图层；参考图按倍率缩放并平滑，只在单独编辑时可见（D-031）
       ctx.save();
       ctx.beginPath(); ctx.rect(tx, ty, tw, th); ctx.clip();
-      if (pv?.isNew && pv.inTile) drawPixelLayer(pv.layer, tx, ty);
+      if (pv?.isNew && pv.inTile && !props.peekReference) drawPixelLayer(pv.layer, tx, ty);
       for (const layer of isoTile.layers) {
         if (!layer.visible) continue;
         drawPixelLayer(layer, tx, ty);
@@ -683,7 +685,7 @@ export function EditorPanel(props: EditorPanelProps) {
     }
 
     // 悬浮像素（D-032）：置顶绘制在偏移后的位置，裁切到可编辑范围
-    const fl = props.floating;
+    const fl = props.peekReference ? null : props.floating;
     if (fl && fl.docId === doc.id) {
       ctx.save();
       ctx.beginPath();
@@ -829,7 +831,7 @@ export function EditorPanel(props: EditorPanelProps) {
         ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, props.peekReference, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();

@@ -10,7 +10,7 @@ import {
   cloneLayerCells, countPlaced, createAutoLayer, createManualLayer, floodFillLayer, resizeTilemap, rotateCellCW, setManual, setTerrain,
   type ManualCell, type Tilemap, type TilemapLayer,
 } from '../../tiles/tilemap/model';
-import { buildLayerScene, mapGeometry, TilemapResolveCache } from '../../tiles/tilemap/scene';
+import { describeNeighborhood, hitSource, buildLayerScene, mapGeometry, TilemapResolveCache } from '../../tiles/tilemap/scene';
 import { tileImageCache } from '../../tiles/tileset/cache';
 import type { Tileset } from '../../tiles/tileset/model';
 import { zoomAt } from '../../editor/view';
@@ -69,6 +69,10 @@ export function TilemapView(props: TilemapViewProps) {
   const [view, setView] = useState<ViewTransform>({ scale: 2, offsetX: 40, offsetY: 40 });
   const [size, setSize] = useState({ width: 800, height: 600 });
   const [inspect, setInspect] = useState(false);
+  const [probe, setProbe] = useState<Point | null>(null);
+  const [sourceHint, setSourceHint] = useState('');
+  const missingRef = useRef<Point[][]>([]);
+  const missingIndex = useRef(0);
   const [missingCount, setMissingCount] = useState(0);
   const [hover, setHover] = useState<Cell | null>(null);
   const [rectDraft, setRectDraft] = useState<{ a: Cell; b: Cell } | null>(null);
@@ -92,6 +96,7 @@ export function TilemapView(props: TilemapViewProps) {
 
   const layer = map.layers.find((l) => l.id === activeLayerId) ?? map.layers[map.layers.length - 1] ?? null;
   const tileset = layer ? findTileset(host.doc, layer.tilesetId) ?? null : null;
+  useEffect(() => { missingIndex.current = 0; setProbe(null); }, [layer?.id]);
   const isDual = (l: TilemapLayer | null, ts: Tileset | null) => !!l && l.mode === 'auto' && ts?.ruleset.mode === 'dual-corner';
   const anyDual = map.layers.some((l) => isDual(l, findTileset(host.doc, l.tilesetId) ?? null));
   const activeTerrain: TerrainId | null = tileset
@@ -199,6 +204,7 @@ export function TilemapView(props: TilemapViewProps) {
     // 贴图
     const batches: QuadBatch[] = [];
     const missing: Point[][] = [];
+    let inspected: ReturnType<typeof buildLayerScene> | undefined;
     const alive = new Set<Id>();
     for (const l of cur.layers) {
       if (!l.visible) continue;
@@ -210,9 +216,13 @@ export function TilemapView(props: TilemapViewProps) {
       atlas.sync(ts.tiles.map((t) => { const img = tileImageCache.get(t); return { id: t.id, width: img.width, height: img.height, rgba: img.rgba, version: img.version }; }));
       const scene = buildLayerScene(cur, geo, l, ts, cacheRef.current);
       batches.push({ atlas, opacity: l.opacity, quads: scene.quads.map((q) => ({ slot: q.tileIndex, x: q.x, y: q.y, w: q.w, h: q.h, m: q.m })) });
-      if (l.id === layer?.id) for (const poly of scene.missing) missing.push(poly);
+      if (l.id === layer?.id) {
+        if (inspect) inspected = scene;
+        for (const poly of scene.missing) missing.push(poly);
+      }
     }
     for (const id of [...atlasesRef.current.keys()]) if (!alive.has(id)) atlasesRef.current.delete(id);
+    missingRef.current = missing;
     if (missing.length !== missingCount) setMissingCount(missing.length);
     renderer.resize(size.width, size.height, dpr);
     renderer.render(batches, view);
@@ -282,9 +292,64 @@ export function TilemapView(props: TilemapViewProps) {
         over.stroke();
       }
     };
+    if (inspect) {
+      let hint = '';
+      if (probe && inspected && curTs) {
+        const x = (probe.x - view.offsetX) / view.scale;
+        const y = (probe.y - view.offsetY) / view.scale;
+        const hit = hitSource(inspected.quads, x, y);
+        if (hit) {
+          let count = 0;
+          over.strokeStyle = theme['select'];
+          for (const q of inspected.quads) {
+            if (q.tileIndex !== hit.tileIndex) continue;
+            count++;
+            const p = toScreen(view, q);
+            over.lineWidth = q === hit ? 3 : 1;
+            over.strokeRect(p.x, p.y, q.w * view.scale, q.h * view.scale);
+          }
+          hint = curTs.tiles[hit.tileIndex].name + ' · 本层使用 ' + count + ' 次';
+        }
+        if (curLayer?.mode === 'auto') {
+          const grid = geo.worldToGrid(x, y);
+          const result = cacheRef.current.get(cur, curLayer, curTs);
+          const i = Math.floor(grid.x + (result.dual ? 0.5 : 0));
+          const j = Math.floor(grid.y + (result.dual ? 0.5 : 0));
+          if (i >= 0 && j >= 0 && i < result.width && j < result.height) {
+            const missingRule = result.missing[j * result.width + i];
+            const poly = result.dual ? geo.displayPolygon(i, j) : geo.cellPolygon(i, j);
+            over.strokeStyle = theme[missingRule ? 'danger' : 'accent'];
+            over.lineWidth = 2;
+            pathOf(over, poly.map(p => toScreen(view, p)));
+            over.stroke();
+            const info = describeNeighborhood(cur, curLayer, curTs.ruleset, geo, i, j);
+            hint = '显示格 (' + i + ', ' + j + ') · ' + (missingRule ? '缺少规则 ' : '') +
+              (hint || '无贴图') + ' · ' + info;
+          }
+        }
+      }
+      if (hint !== sourceHint) setSourceHint(hint);
+      return;
+    }
     if (rectDraft) outline(rectCells(rectDraft.a, rectDraft.b), theme['accent']);
     else if (hover && (tool === 'paint' || tool === 'eraser')) outline(brushCells(hover), tool === 'eraser' ? theme['danger'] : theme['accent']);
     else if (hover && tool !== 'hand') outline([hover], theme['select']);
+  }
+
+  function nextMissing() {
+    const polys = missingRef.current;
+    if (!polys.length) return;
+    const index = missingIndex.current % polys.length;
+    const poly = polys[index];
+    missingIndex.current = index + 1;
+    const x = (poly[0].x + poly[2].x) / 2;
+    const y = (poly[0].y + poly[2].y) / 2;
+    const scale = Math.max(view.scale, 36 / Math.min(map.cellWidth, map.cellHeight));
+    setView({ scale, offsetX: size.width / 2 - x * scale, offsetY: size.height / 2 - y * scale });
+    setShowMissing(true);
+    setInspect(true);
+    setProbe({ x: size.width / 2, y: size.height / 2 });
+    host.status('缺失位置 ' + (index + 1) + ' / ' + polys.length);
   }
 
   // ---- 编辑 ----
@@ -372,14 +437,14 @@ export function TilemapView(props: TilemapViewProps) {
       const x = (e.clientX - r.left - view.offsetX) / view.scale;
       const y = (e.clientY - r.top - view.offsetY) / view.scale;
       const scene = buildLayerScene(map, geo, l, ts, cacheRef.current);
-      const hit = scene.quads.reverse().find(q => x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h);
+      const hit = hitSource(scene.quads, x, y);
       if (!hit) { host.status('此处没有可编辑的 Tile，请检查当前图层和缺失标记'); return; }
       const source = ts.tiles[hit.tileIndex];
       host.editTile(ts.id, source.id);
       host.status('已请求编辑源 Tile · ' + source.name);
       return;
     }
-    if (e.button === 1 || props.spaceHeld || tool === 'hand') {
+    if (e.button === 1 || props.spaceHeld || (!inspect && tool === 'hand')) {
       panRef.current = { sx: e.clientX - r.left, sy: e.clientY - r.top, ox: view.offsetX, oy: view.offsetY };
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
@@ -436,6 +501,7 @@ export function TilemapView(props: TilemapViewProps) {
       setView((v) => ({ ...v, offsetX: pan.ox + (e.clientX - r.left) - pan.sx, offsetY: pan.oy + (e.clientY - r.top) - pan.sy }));
       return;
     }
+    if (inspect) { setProbe({ x: e.clientX - r.left, y: e.clientY - r.top }); return; }
     const c = cellAt(e);
     setHover((h) => (h && h.cx === c.cx && h.cy === c.cy ? h : c));
     if (rectDraft) { setRectDraft({ a: rectDraft.a, b: c }); return; }
@@ -485,7 +551,7 @@ export function TilemapView(props: TilemapViewProps) {
   });
   const compatibleSets = host.doc.tilesets.filter((ts) => ts.geometry === map.geometry);
 
-  const cursor = props.spaceHeld || tool === 'hand' ? (panRef.current ? 'grabbing' : 'grab') : 'crosshair';
+  const cursor = props.spaceHeld || (!inspect && tool === 'hand') ? (panRef.current ? 'grabbing' : 'grab') : 'crosshair';
   const hoverValue = (() => {
     if (!hover || !layer || hover.cx < 0 || hover.cy < 0 || hover.cx >= map.width || hover.cy >= map.height) return '';
     const i = hover.cy * map.width + hover.cx;
@@ -527,11 +593,12 @@ export function TilemapView(props: TilemapViewProps) {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
-            onPointerLeave={() => setHover(null)}
+            onPointerLeave={() => { setHover(null); setProbe(null); }}
             onContextMenu={(e) => e.preventDefault()}
           />
           <div className="viewport-hint">
-            {hover ? `格 (${hover.cx}, ${hover.cy}) ${hoverValue} · ` : ''}
+            {inspect && sourceHint && <div className="source-hint">{sourceHint}</div>}
+            {!inspect && hover ? `格 (${hover.cx}, ${hover.cy}) ${hoverValue} · ` : ''}
             {inspect ? '单击定位源 Tile · Esc 返回绘制' : TOOL_LABELS[tool] + ' · 右键擦除 · 滚轮缩放 · 空格或中键平移'}
             {missingCount > 0 && <span className="missing-count"> · 当前层缺失 {missingCount} 格</span>}
             <span hidden>{drawTick}{props.renderTick}</span>
@@ -575,7 +642,7 @@ export function TilemapView(props: TilemapViewProps) {
               <div className="terrain-palette">
                 {tileset.ruleset.terrains.map((t) => (
                   <button key={t.id} type="button" className={`terrain-chip ${t.id === activeTerrain ? 'selected' : ''}`}
-                    onClick={() => { setTerrainBySet((p) => ({ ...p, [tileset.id]: t.id })); if (tool !== 'rect' && tool !== 'fill') setTool('paint'); }}>
+                    onClick={() => { setInspect(false); setTerrainBySet((p) => ({ ...p, [tileset.id]: t.id })); if (tool !== 'rect' && tool !== 'fill') setTool('paint'); }}>
                     <span className="terrain-swatch" style={{ background: rgbaCss(t.color) }} />
                     {t.name}{t.id === tileset.ruleset.baseTerrain ? '（底）' : ''}
                   </button>
@@ -595,7 +662,7 @@ export function TilemapView(props: TilemapViewProps) {
               <div className="tile-grid studio-palette-grid">
                 {tileset.tiles.map((t) => (
                   <button key={t.id} type="button" className={`tile-slot ${t.id === activeTileId ? 'selected' : ''}`} title={t.name}
-                    onClick={() => { setTileBySet((p) => ({ ...p, [tileset.id]: t.id })); if (tool !== 'rect' && tool !== 'fill') setTool('paint'); }}
+                    onClick={() => { setInspect(false); setTileBySet((p) => ({ ...p, [tileset.id]: t.id })); if (tool !== 'rect' && tool !== 'fill') setTool('paint'); }}
                     onDoubleClick={() => host.editTile(tileset.id, t.id)}>
                     <TileThumb image={tileImageCache.get(t)} size={32} />
                   </button>
@@ -604,7 +671,9 @@ export function TilemapView(props: TilemapViewProps) {
             </section>
           )}
           <section>
-            <div className="studio-section-head"><strong>显示</strong></div>
+            <div className="studio-section-head"><strong>显示</strong>
+              {!!missingCount && <button type="button" className="small-btn" onClick={nextMissing}>下一处缺失 ({missingCount})</button>}
+            </div>
             <div className="studio-checks">
               <label className="check-label"><input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} />逻辑网格</label>
               <label className="check-label"><input type="checkbox" checked={showDisplayGrid} onChange={(e) => setShowDisplayGrid(e.target.checked)} />双网格显示格</label>

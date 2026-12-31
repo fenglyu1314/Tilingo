@@ -1,4 +1,6 @@
 import type { Id } from '../../core/types';
+import { EMPTY_TERRAIN, type Ruleset } from '../autotile/model';
+import { modeKeys, reducedCornerKeys } from '../autotile/godot';
 import { compileRuleset, resolveAll, resolveChanged, type CompiledRuleset, type ResolvedGrid } from '../autotile/resolve';
 import { createGeometry, tileDrawRect, type Cell, type GridGeometry, type Point } from '../geometry';
 import { tileIndexMap, type Tileset } from '../tileset/model';
@@ -12,6 +14,35 @@ export interface TileQuad {
   w: number;
   h: number;
   m: [number, number, number, number] | null;
+}
+
+export function hitSource(quads: TileQuad[], x: number, y: number) {
+  for (let i = quads.length - 1; i >= 0; i--) {
+    const q = quads[i];
+    if (x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h) return q;
+  }
+  return undefined;
+}
+
+/** 显示格邻域与 resolveCell 使用相同的地图边界和空格语义。 */
+export function describeNeighborhood(map: Tilemap, layer: AutoTilemapLayer, rules: Ruleset,
+  geo: GridGeometry, x: number, y: number) {
+  const dual = rules.mode === 'dual-corner';
+  const self = dual ? rules.baseTerrain : layer.cells[y * map.width + x];
+  const name = (id: number) => id === EMPTY_TERRAIN ? '空' :
+    rules.terrains.find(t => t.id === id)?.name ?? '未知(' + id + ')';
+  const labels = { TL: '左上', TR: '右上', BL: '左下', BR: '右下',
+    N: '上', NE: '右上', E: '右', SE: '右下', S: '下', SW: '左下', W: '左', NW: '左上' };
+  const keys = modeKeys(rules.mode);
+  const values = Object.fromEntries(keys.map(k => {
+    const offset = geo.sampleOffset(k);
+    const i = x + offset.cx, j = y + offset.cy;
+    const cell = i < 0 || j < 0 || i >= map.width || j >= map.height ? self : layer.cells[j * map.width + i];
+    return [k, dual && cell === EMPTY_TERRAIN ? rules.baseTerrain : cell];
+  }));
+  const ignored = reducedCornerKeys(rules.mode, self, values);
+  return (dual ? '' : '中心 ' + name(self) + '  ') +
+    keys.filter(k => !ignored.includes(k)).map(k => labels[k] + ' ' + name(values[k])).join('  ');
 }
 
 export interface LayerScene {

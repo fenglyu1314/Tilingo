@@ -7,6 +7,9 @@ import { compileRulesFromTiles, type GodotTileInput } from '../tiles/autotile/go
 import { createTileDocument, type TileDocument } from '../tiles/document/model';
 import { buildTilesetSheet, renderTilemapImage } from '../tiles/io/export';
 import type { Tileset } from '../tiles/tileset/model';
+import { createSampleMap } from '../tiles/tilemap/model';
+import { EMPTY_TERRAIN } from '../tiles/autotile/model';
+import { presetSize } from '../tiles/autotile/presets';
 import { TilemapView } from '../ui/tiles/TilemapView';
 import type { TileDocHost } from '../ui/tiles/host';
 import { FormDialog, intField, type FormValues } from '../ui/tiles/common';
@@ -20,6 +23,7 @@ export function PreviewWindow() {
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [renderer, setRenderer] = useState<'webgl2' | 'canvas2d' | null>(null);
   const [activeMapId, setActiveMapId] = useState<string | null>(null);
+  const [showSamples, setShowSamples] = useState(false);
   const [showNewMap, setShowNewMap] = useState(false);
   const payloadRef = useRef<TilesUpdatedPayload | null>(null);
   payloadRef.current = payload;
@@ -37,7 +41,7 @@ export function PreviewWindow() {
       }
       workingRef.current = null;
       setPayload(event.payload);
-      if (event.payload?.docId !== payloadRef.current?.docId) { setShowNewMap(false); setActiveMapId(null); }
+      if (event.payload?.docId !== payloadRef.current?.docId) { setShowSamples(false); setShowNewMap(false); setActiveMapId(null); }
       if (!event.payload) { setStatus('请在主窗口打开画布'); return; }
       setStatus(`已同步 ${event.payload.tiles.length} 个 Tile · ${event.payload.terrainSet ? '地形集已就绪' : '无地形集'}`);
       setRenderTick((t) => t + 1);
@@ -139,6 +143,25 @@ export function PreviewWindow() {
   const map = maps.find((m) => m.id === activeMapId) ?? maps[0] ?? null;
   const terrainSet = payload?.terrainSet ?? null;
 
+  const choices = terrainSet?.terrains.map(t => ({ value: String(t.id), label: t.name })) ?? [];
+  const backgrounds = terrainSet?.mode === 'dual-corner' ? choices :
+    [...choices, { value: String(EMPTY_TERRAIN), label: '空格' }];
+  const base = String(terrainSet?.baseTerrain);
+  const other = choices.find(c => c.value !== base)?.value;
+  const confirmSamples = (v: FormValues) => {
+    if (!host || !terrainSet) return '请先打开画布';
+    const name = String(v.name).trim();
+    if (!name || maps.some(m => m.name === name)) return '请输入未使用的地图名称';
+    try {
+      const sample = createSampleMap(terrainSet, Number(v.front), Number(v.back), name);
+      host.commit({ ...host.doc, tilemaps: [...maps, sample] }, '已生成拼接测试地图');
+      setActiveMapId(sample.id);
+      setShowSamples(false);
+    } catch (error) {
+      return String(error);
+    }
+  };
+
   const confirmNewMap = (v: FormValues): string | void => {
     const cur = payloadRef.current;
     if (!cur) return '尚未连接到主窗口';
@@ -170,6 +193,8 @@ export function PreviewWindow() {
         <button type="button" className="small-btn" disabled={!terrainSet}
           title={terrainSet ? '新建 Tilemap 并绑定当前地形集' : '等待主窗口同步地形集'}
           onClick={() => setShowNewMap(true)}>+ 新地图</button>
+        <button type="button" className="small-btn" disabled={!host || backgrounds.length < 2}
+          title="新建独立测试地图，检查各种邻接组合" onClick={() => setShowSamples(true)}>拼接测试…</button>
         <span className="tab-spacer" />
       </div>
       {host && map ? (
@@ -184,6 +209,18 @@ export function PreviewWindow() {
         </div>
       )}
       <div className="standalone-status">{status}</div>
+      {showSamples && terrainSet && (
+        <FormDialog title="生成拼接测试地图"
+          description={'新建一张可编辑的地图，每个 4×4 区域展示一种邻接组合，共 ' +
+            presetSize(terrainSet.mode) + ' 种。原地图保持不变，可在主画布撤销。'}
+          fields={[
+            { key: 'name', label: '地图名称', kind: 'text' },
+            { key: 'front', label: '测试地形', kind: 'select', options: choices },
+            { key: 'back', label: '背景地形', kind: 'select', options: backgrounds },
+          ]}
+          initial={{ name: '拼接测试 ' + (maps.length + 1), front: other ?? base, back: other ? base : String(EMPTY_TERRAIN) }}
+          confirmLabel="生成地图" onConfirm={confirmSamples} onCancel={() => setShowSamples(false)} />
+      )}
       {showNewMap && (
         <FormDialog
           title="新建 Tilemap"

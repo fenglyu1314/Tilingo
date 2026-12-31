@@ -416,6 +416,13 @@ export default function App() {
     ? (isolatedTile.layers.find((l) => l.id === activeTileLayerId) ?? isolatedTile.layers[isolatedTile.layers.length - 1])
     : undefined;
   const [hideReferences, setHideReferences] = useState(false);
+  const [peekReference, setPeekReference] = useState(false);
+  useEffect(() => {
+    const release = () => setPeekReference(false);
+    window.addEventListener('blur', release);
+    return () => window.removeEventListener('blur', release);
+  }, []);
+  useEffect(() => setPeekReference(false), [activeDocId, isolatedTileId, transform?.targetLayerId]);
   useEffect(() => setHideReferences(false), [activeDocId, isolatedTileId, transform?.targetLayerId]);
   const editLayer = isolatedTile ? activeTileLayer : activeLayer;
   const editMode = !doc ? '无画布' : !editLayer ? '未选择图层' : editLayer.type === 'tile' ? 'Tile 图层'
@@ -2288,7 +2295,7 @@ export default function App() {
     const nativeManaged = (binding: string | null) => binding === 'Alt' && nativeAltRef.current !== null;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (closing) return;
+      if (closing || (e.target instanceof HTMLElement && e.target.closest('.peek-reference') && e.key === ' ')) return;
       // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
       if (e.key === 'Alt') e.preventDefault();
       const target = e.target as HTMLElement | null;
@@ -2967,10 +2974,28 @@ export default function App() {
             <button type="button" className="tab-add" onClick={() => { setDialogError(''); setDialog('new-canvas'); }} title="新建画布">+</button>
             <span className="tab-spacer" />
             {(isolatedTile ?? doc)?.layers.some(isReferenceLayer) && (
+              <div className="reference-switch">
               <button type="button" className="compare-reference" aria-pressed={hideReferences}
                 title="仅切换参考图预览，不修改图层或撤销记录" onClick={() => setHideReferences(v => !v)}>
                 {hideReferences ? '显示参考图' : '隐藏参考图'}
               </button>
+              <button type="button" className="peek-reference" aria-pressed={peekReference}
+                disabled={!!transform || !(isolatedTile ?? doc)?.layers.some(l => l.visible && isReferenceLayer(l))}
+                title="按住只看可见参考层，松开恢复 · 支持空格键"
+                onPointerDown={e => {
+                  if (e.button !== 0) return;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setPeekReference(true);
+                }}
+                onPointerUp={() => setPeekReference(false)}
+                onPointerCancel={() => setPeekReference(false)}
+                onLostPointerCapture={() => setPeekReference(false)}
+                onBlur={() => setPeekReference(false)}
+                onKeyDown={e => { if (e.key === ' ') { e.preventDefault(); setPeekReference(true); } }}
+                onKeyUp={e => { if (e.key === ' ') setPeekReference(false); }}>
+                按住看参考
+              </button>
+              </div>
             )}
             <span className="tab-mode">{isolatedTile && isolatedTile.name + ' › '}{editMode}</span>
           </div>
@@ -2985,7 +3010,8 @@ export default function App() {
               activeTileId={activeTileId}
               activeTileLayerId={activeTileLayerId}
               renderTick={renderTick}
-              hideReferences={hideReferences}
+              hideReferences={hideReferences && !peekReference}
+              peekReference={peekReference}
               showGrid={doc.showGrid}
               brushSize={brushSize}
               brushShape={brushShape}

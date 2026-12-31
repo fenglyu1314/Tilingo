@@ -2,7 +2,10 @@ import { newId } from '../../core/surface';
 import type { Id } from '../../core/types';
 import { EMPTY_TERRAIN, type TerrainId } from '../autotile/model';
 import type { TerrainGrid } from '../autotile/resolve';
-import type { GridKind } from '../geometry';
+import { createGeometry, type GridKind } from '../geometry';
+import { BLOB_BIT, DUAL_BIT, EDGE_BIT, presetSignatures } from '../autotile/presets';
+import { modeKeys } from '../autotile/godot';
+import type { TerrainSetDef } from '../../types';
 
 /** 手动图层的一格：直接指定 tile，先按 flipX / flipY 翻转，再顺时针旋转 rot×90° */
 export interface ManualCell {
@@ -62,6 +65,36 @@ export function createTilemap(opts: NewTilemapOptions): Tilemap {
 
 export function createAutoLayer(map: Tilemap, tilesetId: Id, name: string, fill: TerrainId): AutoTilemapLayer {
   return { id: newId(), name, visible: true, opacity: 1, tilesetId, mode: 'auto', cells: new Int16Array(map.width * map.height).fill(fill) };
+}
+
+/** 每个 4×4 小区独立放置一种邻接组合，中心显示格坐标为 (4i+1, 4j+1)。 */
+export function createSampleMap(set: TerrainSetDef, foreground: number, background: number, name: string): Tilemap {
+  if (!set.terrains.some(t => t.id === foreground) ||
+      (background !== EMPTY_TERRAIN && !set.terrains.some(t => t.id === background)) ||
+      foreground === background || (set.mode === 'dual-corner' && background === EMPTY_TERRAIN)) {
+    throw new Error('请选择两个不同的有效地形');
+  }
+  const signatures = presetSignatures(set.mode);
+  const columns = Math.ceil(Math.sqrt(signatures.length));
+  const map = createTilemap({
+    name, geometry: 'ortho', cellWidth: set.tileWidth, cellHeight: set.tileHeight,
+    width: 4 * columns, height: 4 * Math.ceil(signatures.length / columns),
+  });
+  const auto = createAutoLayer(map, set.id, '拼接检查', background);
+  const geo = createGeometry(map.geometry, map.cellWidth, map.cellHeight, map.width, map.height);
+  const bits = set.mode === 'dual-corner' ? DUAL_BIT : set.mode === 'blob' ? BLOB_BIT : EDGE_BIT;
+  signatures.forEach((signature, index) => {
+    const x = 4 * (index % columns) + 1;
+    const y = 4 * Math.floor(index / columns) + 1;
+    if (set.mode !== 'dual-corner') setTerrain(map, auto, x, y, foreground);
+    for (const key of modeKeys(set.mode)) {
+      if (!(signature & (bits[key] ?? 0))) continue;
+      const { cx, cy } = geo.sampleOffset(key);
+      setTerrain(map, auto, x + cx, y + cy, foreground);
+    }
+  });
+  map.layers.push(auto);
+  return map;
 }
 
 export function createManualLayer(map: Tilemap, tilesetId: Id, name: string): ManualTilemapLayer {
