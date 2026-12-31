@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "id": "builtin-blank",
+  "name": "空白单张（1 张）",
+  "mode": "dual-corner",
+  "tileWidth": 32,
+  "tileHeight": 32,
+  "columns": 1,
+  "slots": [
+    {
+      "key": "A",
+      "label": "槽位 A",
+      "color": [
+        127,
+        142,
+        68,
+        255
+      ]
+    }
+  ],
+  "tiles": [
+    {
+      "name": "空白",
+      "corners": {
+        "TL": "A",
+        "TR": "A",
+        "BL": "A",
+        "BR": "A"
+      }
+    }
+  ]
+}

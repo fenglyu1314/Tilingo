@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { newId } from '../core/surface';
-import { closeTemplatesWindow, isTauri, loadTemplateLibrary, saveTemplateLibrary } from '../ipc/commands';
+import {
+  closeTemplatesWindow, deleteUserTemplateModel, isTauri,
+  loadTemplateLibraryModels, saveTemplateOrder, saveUserTemplateModel,
+} from '../ipc/commands';
 import type { RGBA } from '../types';
 import { ContextMenu, type ContextMenuItem } from '../ui/Dialogs';
 import { decodeImageFile } from '../ui/tiles/common';
 import { changeCorner, importTemplateFromPng, inspectCorners } from '../tiles/templates/import';
-import {
-  createBuiltinTemplates, deserializeTemplate, serializeTemplate, TEMPLATE_FILE_VERSION,
-  type TemplateLibraryFile, type TemplateSlot, type TileTemplate,
-} from '../tiles/templates/model';
+import type { TemplateSlot, TileTemplate } from '../tiles/templates/model';
 import { defaultTerrainColor } from '../tiles/terrain/model';
 import { TemplateCanvas, TileThumbnail, type CornerHit } from './TemplateCanvas';
 import { CombinationList, TemplateInspector, type ImportSource } from './TemplateInspector';
@@ -93,21 +93,8 @@ function recolor(value: TileTemplate, old: RGBA, color: RGBA) {
 }
 
 async function readLibrary() {
-  const text = await loadTemplateLibrary();
-  if (text === null) return createBuiltinTemplates();
-  const file = JSON.parse(text) as TemplateLibraryFile;
-  if (file?.version !== TEMPLATE_FILE_VERSION || !Array.isArray(file.templates)) throw new Error('模板库版本或结构不受支持');
-  const list = file.templates.map(deserializeTemplate);
-  const ids = new Set<string>();
-  for (const t of list) {
-    if (!t.id || ids.has(t.id) || typeof t.name !== 'string' || !t.slots.length || t.slots.length > 4 || !t.tiles.length
-      || !Number.isInteger(t.width) || !Number.isInteger(t.height) || t.width < 1 || t.height < 1
-      || t.tiles.some((tile) => !tile.corners || tile.rgba.length !== t.width * t.height * 4)
-      || t.slots.some((s) => !s.key || typeof s.label !== 'string' || s.color.length !== 4)) {
-      throw new Error(`模板数据无效：${t.name ?? '未知模板'}`);
-    }
-    ids.add(t.id);
-  }
+  const list = await loadTemplateLibraryModels();
+  if (new Set(list.map((t) => t.id)).size !== list.length) throw new Error('模板 id 重复');
   return list;
 }
 
@@ -182,12 +169,14 @@ export function TemplatesWindow() {
     return () => { live = false; listeners.forEach((p) => void p.then((off) => off(), () => {})); };
   }, []);
 
-  const persist = async (list: TileTemplate[], id: string, status: string) => {
+  const persist = async (list: TileTemplate[], id: string, status: string,
+    changed?: TileTemplate, removed?: string) => {
     if (!loaded || busy) return;
     setBusy('正在保存…'); setError(''); setMessage('');
     try {
-      const file: TemplateLibraryFile = { version: TEMPLATE_FILE_VERSION, templates: list.map(serializeTemplate) };
-      await saveTemplateLibrary(JSON.stringify(file));
+      if (removed) await deleteUserTemplateModel(removed);
+      if (changed) await saveUserTemplateModel(changed);
+      await saveTemplateOrder(list.filter((t) => !t.builtin).map((t) => t.id));
       setTemplates(list); reset(id); setQuery(''); setMessage(status);
       if (isTauri()) {
         try { await emitTo('main', 'templates://changed'); }
@@ -200,7 +189,7 @@ export function TemplatesWindow() {
     if (!draft || !dirty || invalid || busy || prompt) return;
     const item = { ...draft.value, name: draft.value.name.trim(), slots: draft.value.slots.map((s) => ({ ...s, label: s.label.trim() })) };
     const list = item.id === selectedId ? templates.map((t) => t.id === item.id ? item : t) : [...templates, item];
-    void persist(list, item.id, `已保存「${item.name}」`);
+    void persist(list, item.id, `已保存「${item.name}」`, item);
   };
   const edit = (t: TileTemplate, copy: boolean) => {
     reset(t.id); setInspector(true);
@@ -215,7 +204,7 @@ export function TemplatesWindow() {
     if (t.builtin) return;
     const next = templates.filter((x) => x.id !== t.id);
     setPrompt({ title: '删除模板？', message: `将从模板库永久删除「${t.name}」。`, confirm: '删除模板',
-      action: () => void persist(next, selectedId === t.id ? next[0]?.id ?? '' : selectedId, `已删除「${t.name}」`) });
+      action: () => void persist(next, selectedId === t.id ? next[0]?.id ?? '' : selectedId, `已删除「${t.name}」`, undefined, t.id) });
   };
   const actions = (t: TileTemplate): ContextMenuItem[] => [
     { label: '查看', action: () => reset(t.id) },

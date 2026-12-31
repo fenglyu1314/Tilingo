@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
-import { isTauri, loadDocument, loadTemplateLibrary, openTemplatesWindow, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
+import { isTauri, loadDocument, loadTemplateLibraryModels, openTemplatesWindow, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
 import {
   bytesToBase64,
   deserializeTilemaps,
@@ -203,9 +203,8 @@ import { paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type 
 import { defaultTileTerrain } from './tiles/autotile/godot';
 import { NewTileDialog, type NewTileResult } from './ui/tiles/NewTileDialog';
 import {
-  createBuiltinBlankTemplate, createBuiltinTemplates, deserializeTemplate, findTemplateOrigin,
-  instantiateTemplate, templateGridPositions, TEMPLATE_FILE_VERSION,
-  type TemplateLibraryFile, type TileDraft, type TileTemplate,
+  createBuiltinBlankTemplate, createBuiltinTemplates, findTemplateOrigin,
+  instantiateTemplate, templateGridPositions, type TileDraft, type TileTemplate,
 } from './tiles/templates/model';
 import { createAutoLayer, createTilemap } from './tiles/tilemap/model';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
@@ -2597,16 +2596,8 @@ export default function App() {
       if (useId !== undefined && !target) { syncTemplateContext(); return; }
       const request = ++revision;
       try {
-        const text = await loadTemplateLibrary();
+        const next = await loadTemplateLibraryModels();
         if (request !== revision) return;
-        let next: TileTemplate[];
-        if (text === null) {
-          next = createBuiltinTemplates();
-        } else {
-          const parsed = JSON.parse(text) as TemplateLibraryFile;
-          if (parsed?.version !== TEMPLATE_FILE_VERSION || !Array.isArray(parsed.templates)) throw new Error('模板库格式不支持');
-          next = parsed.templates.map(deserializeTemplate);
-        }
         setTemplates(next);
         if (useId === undefined || !target || target !== templateTargetRef.current) return;
         if (!next.some((t) => t.id === useId)) throw new Error('所选模板已不存在');

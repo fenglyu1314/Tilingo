@@ -1,4 +1,3 @@
-import { base64ToBytes, bytesToBase64 } from '../../ipc/events';
 import type { RGBA, TerrainSetDef, TileTerrainConfig } from '../../types';
 import { defaultTileTerrain } from '../autotile/godot';
 import { DUAL_BIT } from '../autotile/presets';
@@ -43,47 +42,97 @@ export interface TileTemplate {
   builtin?: boolean;
 }
 
-/** templates.json 持久化格式（rgba 以 base64 保存） */
-export interface SerializedTemplateTile {
+/** 模板文件对 `<id>.json` + `<id>.png` 的元数据格式（D-065） */
+export const TEMPLATE_FILE_VERSION = 2;
+export interface TemplateFileMeta {
+  version: number;
+  id: string;
   name: string;
-  corners: Partial<Record<SampleKey, string>>;
-  rgbaBase64: string;
+  mode: AutotileMode;
+  tileWidth: number;
+  tileHeight: number;
+  columns: number;
+  slots: TemplateSlot[];
+  tiles: { name: string; corners: Partial<Record<SampleKey, string>> }[];
 }
-export interface SerializedTileTemplate {
+
+export function templateMeta(t: TileTemplate, columns: number): TemplateFileMeta {
+  return {
+    version: TEMPLATE_FILE_VERSION,
+    id: t.id, name: t.name, mode: t.mode,
+    tileWidth: t.width, tileHeight: t.height, columns,
+    slots: t.slots,
+    tiles: t.tiles.map((tile) => ({ name: tile.name, corners: tile.corners })),
+  };
+}
+
+/** 按 columns 自由列数、从左到右从上到下拼接图集 RGBA；允许末行不满。 */
+export function templateAtlas(t: TileTemplate, columns: number): { rgba: Uint8ClampedArray; width: number; height: number } {
+  if (!Number.isInteger(columns) || columns < 1 || !t.tiles.length || t.width < 1 || t.height < 1) {
+    throw new Error('模板图集参数无效');
+  }
+  const rows = Math.ceil(t.tiles.length / columns);
+  const width = columns * t.width;
+  const height = rows * t.height;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  t.tiles.forEach((tile, i) => {
+    if (tile.rgba.length !== t.width * t.height * 4) throw new Error(`模板第 ${i + 1} 张像素尺寸不匹配`);
+    const ox = (i % columns) * t.width;
+    const oy = Math.floor(i / columns) * t.height;
+    for (let y = 0; y < t.height; y++) {
+      rgba.set(tile.rgba.subarray(y * t.width * 4, (y + 1) * t.width * 4), ((oy + y) * width + ox) * 4);
+    }
+  });
+  return { rgba, width, height };
+}
+
+/** 校验元数据并切分 PNG 图集还原为 TileTemplate。 */
+export function templateFromMeta(meta: TemplateFileMeta, id: string, atlas: Uint8ClampedArray, aw: number, ah: number): TileTemplate {
+  if (meta?.version !== TEMPLATE_FILE_VERSION || meta.id !== id || typeof meta.name !== 'string'
+    || !Number.isInteger(meta.tileWidth) || !Number.isInteger(meta.tileHeight) || meta.tileWidth < 1 || meta.tileHeight < 1
+    || !Number.isInteger(meta.columns) || meta.columns < 1 || !Array.isArray(meta.slots) || meta.slots.length < 1 || meta.slots.length > 4
+    || !Array.isArray(meta.tiles) || !meta.tiles.length
+    || meta.slots.some((s) => !s.key || typeof s.label !== 'string' || s.color.length !== 4)
+    || new Set(meta.slots.map((s) => s.key)).size !== meta.slots.length
+    || new Set(meta.slots.map((s) => s.color.join())).size !== meta.slots.length) {
+    throw new Error(`模板数据无效：${meta?.name ?? id}`);
+  }
+  const rows = Math.ceil(meta.tiles.length / meta.columns);
+  if (aw !== meta.columns * meta.tileWidth || ah !== rows * meta.tileHeight) {
+    throw new Error(`模板图集尺寸不匹配：${id}`);
+  }
+  const slotKeys = new Set(meta.slots.map((s) => s.key));
+  const tiles = meta.tiles.map((tile, i) => {
+    if (!tile.corners || Object.values(tile.corners).some((key) => key !== undefined && !slotKeys.has(key))) {
+      throw new Error(`模板邻接位无效：${id} #${i + 1}`);
+    }
+    const ox = (i % meta.columns) * meta.tileWidth;
+    const oy = Math.floor(i / meta.columns) * meta.tileHeight;
+    const rgba = new Uint8ClampedArray(meta.tileWidth * meta.tileHeight * 4);
+    for (let y = 0; y < meta.tileHeight; y++) {
+      rgba.set(atlas.subarray(((oy + y) * aw + ox) * 4, ((oy + y) * aw + ox + meta.tileWidth) * 4), y * meta.tileWidth * 4);
+    }
+    return { name: tile.name, corners: tile.corners, rgba };
+  });
+  return {
+    id, name: meta.name, mode: meta.mode, width: meta.tileWidth, height: meta.tileHeight,
+    slots: meta.slots, tiles,
+  };
+}
+
+/** v1 templates.json 内嵌像素格式，仅用于首次启动迁移 */
+export interface LegacySerializedTemplate {
   id: string;
   name: string;
   mode: AutotileMode;
   width: number;
   height: number;
   slots: TemplateSlot[];
-  tiles: SerializedTemplateTile[];
-  builtin?: boolean;
+  tiles: { name: string; corners: Partial<Record<SampleKey, string>>; rgbaBase64: string }[];
 }
-
-export const TEMPLATE_FILE_VERSION = 1;
-export interface TemplateLibraryFile {
+export interface LegacyTemplateLibraryFile {
   version: number;
-  templates: SerializedTileTemplate[];
-}
-
-export function serializeTemplate(t: TileTemplate): SerializedTileTemplate {
-  return {
-    id: t.id, name: t.name, mode: t.mode, width: t.width, height: t.height,
-    slots: t.slots, builtin: t.builtin,
-    tiles: t.tiles.map((tile) => ({
-      name: tile.name, corners: tile.corners, rgbaBase64: bytesToBase64(tile.rgba),
-    })),
-  };
-}
-
-export function deserializeTemplate(t: SerializedTileTemplate): TileTemplate {
-  return {
-    id: t.id, name: t.name, mode: t.mode, width: t.width, height: t.height,
-    slots: t.slots, builtin: t.builtin,
-    tiles: t.tiles.map((tile) => ({
-      name: tile.name, corners: tile.corners, rgba: base64ToBytes(tile.rgbaBase64),
-    })),
-  };
+  templates: LegacySerializedTemplate[];
 }
 
 /** 默认双网格槽位：A = 草色，B = 泥色（与历史 tile16 参考图一致） */

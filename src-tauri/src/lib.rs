@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::path::BaseDirectory;
 use tauri::webview::PageLoadEvent;
 
 /// 禁用 WebView2 默认右键菜单（返回 / 刷新 / 另存为 / 打印等）；应用自绘右键菜单不受影响。
@@ -920,7 +922,6 @@ const SETTINGS_FILE: &str = "settings.json";
 const SHORTCUTS_FILE: &str = "shortcuts.json";
 const PALETTES_FILE: &str = "palettes.json";
 const TEMPLATES_FILE: &str = "templates.json";
-const TILE16_TEMPLATE_FILE: &str = "tile16-template.png";
 
 /// 读取面板布局（D-026）。文件不存在时返回 None，由前端使用默认布局。
 #[tauri::command]
@@ -1010,7 +1011,105 @@ fn save_palettes(app: AppHandle, content: String) -> Result<(), String> {
     fs::rename(&tmp, dir.join(PALETTES_FILE)).map_err(|e| format!("替换调色板库文件失败: {e}"))
 }
 
-/// 读取模板库（templates.json）。文件不存在时返回 None，由前端使用内置模板。
+const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// 模板 id 直接用作文件名，限制为安全字符，避免路径穿越。
+fn valid_template_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// 扫描目录中的 `<id>.json` + `<id>.png` 配对，返回按文件名排序的 id。
+fn template_pairs(dir: &Path) -> Result<Vec<String>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取模板目录失败: {e}")),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取模板项失败: {e}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem == "library" || !valid_template_id(stem) || !dir.join(format!("{stem}.png")).is_file() {
+            continue;
+        }
+        ids.push(stem.to_string());
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// 用户模板顺序：library.json 的 order 优先，目录中未列入的配对按文件名补在末尾。
+fn user_template_ids(dir: &Path) -> Result<Vec<String>, String> {
+    let found = template_pairs(dir)?;
+    let order_path = dir.join("library.json");
+    let mut order: Vec<String> = match fs::read_to_string(&order_path) {
+        Ok(text) => {
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("模板顺序文件不是合法 JSON: {e}"))?;
+            if value.get("version").and_then(|v| v.as_u64()) != Some(2) {
+                return Err("模板顺序文件版本不受支持".into());
+            }
+            value.get("order").and_then(|v| v.as_array())
+                .ok_or_else(|| "模板顺序文件缺少 order 字段".to_string())?
+                .iter()
+                .filter_map(|v| v.as_str().filter(|s| valid_template_id(s)).map(str::to_string))
+                .collect()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("读取模板顺序文件失败: {e}")),
+    };
+    let found_set: HashSet<String> = found.iter().cloned().collect();
+    order.retain(|id| found_set.contains(id));
+    let ordered: HashSet<String> = order.iter().cloned().collect();
+    for id in found {
+        if !ordered.contains(&id) {
+            order.push(id);
+        }
+    }
+    Ok(order)
+}
+
+fn template_json(dir: &Path, id: &str) -> Result<String, String> {
+    if !valid_template_id(id) {
+        return Err("模板 id 不合法".into());
+    }
+    let path = dir.join(format!("{id}.json"));
+    let text = fs::read_to_string(&path).map_err(|e| format!("读取模板元数据失败: {e}"))?;
+    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| format!("模板元数据不是合法 JSON: {e}"))?;
+    Ok(text)
+}
+
+fn template_png(dir: &Path, id: &str) -> Result<Vec<u8>, String> {
+    if !valid_template_id(id) {
+        return Err("模板 id 不合法".into());
+    }
+    let bytes = fs::read(dir.join(format!("{id}.png"))).map_err(|e| format!("读取模板图集失败: {e}"))?;
+    if !bytes.starts_with(PNG_SIG) {
+        return Err("模板图集不是合法 PNG".into());
+    }
+    Ok(bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("写入模板失败: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("替换模板文件失败: {e}"))
+}
+
+fn builtin_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path().resolve("templates", BaseDirectory::Resource).map_err(|e| e.to_string())
+}
+
+fn user_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("templates"))
+}
+
+/// 读取旧版 templates.json（v1）用于首次启动迁移；文件不存在返回 None。
 #[tauri::command]
 fn load_templates(app: AppHandle) -> Result<Option<String>, String> {
     let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(TEMPLATES_FILE);
@@ -1021,40 +1120,92 @@ fn load_templates(app: AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-/// 写入模板库：先校验 JSON，再写临时文件后替换（与 settings.json 一致）。
+/// v1 迁移完成后备份旧 templates.json，避免下次重复迁移。
 #[tauri::command]
-fn save_templates(app: AppHandle, content: String) -> Result<(), String> {
-    serde_json::from_str::<serde_json::Value>(&content).map_err(|e| format!("模板库不是合法 JSON: {e}"))?;
+fn archive_templates_v1(app: AppHandle) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let tmp = dir.join("templates.json.tmp");
-    fs::write(&tmp, content).map_err(|e| format!("写入模板库失败: {e}"))?;
-    fs::rename(&tmp, dir.join(TEMPLATES_FILE)).map_err(|e| format!("替换模板库文件失败: {e}"))
-}
-
-/// 读取 tile16 双网格模板图片（应用配置目录 tile16-template.png，用户可直接替换该文件自定义模板）
-#[tauri::command]
-fn load_tile16_template(app: AppHandle) -> Result<Option<Vec<u8>>, String> {
-    let path = app.path().app_config_dir().map_err(|e| e.to_string())?.join(TILE16_TEMPLATE_FILE);
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("读取模板图片失败: {e}")),
+    let src = dir.join(TEMPLATES_FILE);
+    match fs::rename(&src, dir.join("templates.json.bak")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("备份旧模板库失败: {e}")),
     }
 }
 
-/// 写入 tile16 模板图片：校验 PNG 魔数，再写临时文件后替换（与 settings.json 一致）
+/// 列出内置模板元数据 JSON 字符串（$RESOURCE/templates/，只读）。
 #[tauri::command]
-fn save_tile16_template(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
-    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if !bytes.starts_with(PNG_SIG) {
-        return Err("模板图片不是合法 PNG".into());
+fn list_builtin_templates(app: AppHandle) -> Result<Vec<String>, String> {
+    template_pairs(&builtin_dir(&app)?)?
+        .iter()
+        .map(|id| template_json(&builtin_dir(&app)?, id))
+        .collect()
+}
+
+#[tauri::command]
+fn load_builtin_template_png(app: AppHandle, id: String) -> Result<Vec<u8>, String> {
+    template_png(&builtin_dir(&app)?, &id)
+}
+
+/// 按 library.json 顺序列出用户模板元数据 JSON 字符串。
+#[tauri::command]
+fn list_user_templates(app: AppHandle) -> Result<Vec<String>, String> {
+    let dir = user_dir(&app)?;
+    user_template_ids(&dir)?
+        .iter()
+        .map(|id| template_json(&dir, id))
+        .collect()
+}
+
+#[tauri::command]
+fn load_user_template_png(app: AppHandle, id: String) -> Result<Vec<u8>, String> {
+    template_png(&user_dir(&app)?, &id)
+}
+
+/// 先写 PNG 再写 JSON（JSON 作为提交标记），两者各自临时文件后替换。
+#[tauri::command]
+fn save_user_template(app: AppHandle, id: String, json: String, png: Vec<u8>) -> Result<(), String> {
+    if !valid_template_id(&id) {
+        return Err("模板 id 不合法".into());
     }
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let tmp = dir.join("tile16-template.png.tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("写入模板图片失败: {e}"))?;
-    fs::rename(&tmp, dir.join(TILE16_TEMPLATE_FILE)).map_err(|e| format!("替换模板图片失败: {e}"))
+    let value: serde_json::Value = serde_json::from_str(&json)
+        .map_err(|e| format!("模板元数据不是合法 JSON: {e}"))?;
+    if value.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+        return Err("模板 id 与文件名不一致".into());
+    }
+    if !png.starts_with(PNG_SIG) {
+        return Err("模板图集不是合法 PNG".into());
+    }
+    let dir = user_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建模板目录失败: {e}"))?;
+    write_atomic(&dir.join(format!("{id}.png")), &png)?;
+    write_atomic(&dir.join(format!("{id}.json")), json.as_bytes())
+}
+
+#[tauri::command]
+fn delete_user_template(app: AppHandle, id: String) -> Result<(), String> {
+    if !valid_template_id(&id) {
+        return Err("模板 id 不合法".into());
+    }
+    let dir = user_dir(&app)?;
+    for ext in ["json", "png"] {
+        match fs::remove_file(dir.join(format!("{id}.{ext}"))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("删除模板文件失败: {e}")),
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_template_library_order(app: AppHandle, order: Vec<String>) -> Result<(), String> {
+    if order.iter().any(|id| !valid_template_id(id)) {
+        return Err("模板 id 不合法".into());
+    }
+    let dir = user_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建模板目录失败: {e}"))?;
+    let content = serde_json::json!({ "version": 2, "order": order }).to_string();
+    write_atomic(&dir.join("library.json"), content.as_bytes())
 }
 
 #[derive(Clone, Serialize)]
@@ -1477,9 +1628,14 @@ pub fn run() {
             load_palettes,
             save_palettes,
             load_templates,
-            save_templates,
-            load_tile16_template,
-            save_tile16_template,
+            archive_templates_v1,
+            list_builtin_templates,
+            load_builtin_template_png,
+            list_user_templates,
+            load_user_template_png,
+            save_user_template,
+            delete_user_template,
+            save_template_library_order,
             write_clipboard_pixels,
             read_clipboard_marker,
             alt_key_held

@@ -1,0 +1,177 @@
+{
+  "version": 2,
+  "id": "builtin-tile16",
+  "name": "tile16 双网格（16 张）",
+  "mode": "dual-corner",
+  "tileWidth": 32,
+  "tileHeight": 32,
+  "columns": 4,
+  "slots": [
+    {
+      "key": "A",
+      "label": "槽位 A",
+      "color": [
+        127,
+        142,
+        68,
+        255
+      ]
+    },
+    {
+      "key": "B",
+      "label": "槽位 B",
+      "color": [
+        198,
+        133,
+        86,
+        255
+      ]
+    }
+  ],
+  "tiles": [
+    {
+      "name": "组合 1（签名 13）",
+      "corners": {
+        "TL": "B",
+        "TR": "B",
+        "BL": "A",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 2（签名 10）",
+      "corners": {
+        "TL": "B",
+        "TR": "A",
+        "BL": "B",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 3（签名 4）",
+      "corners": {
+        "TL": "A",
+        "TR": "B",
+        "BL": "A",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 4（签名 12）",
+      "corners": {
+        "TL": "B",
+        "TR": "B",
+        "BL": "A",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 5（签名 6）",
+      "corners": {
+        "TL": "A",
+        "TR": "B",
+        "BL": "B",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 6（签名 8）",
+      "corners": {
+        "TL": "B",
+        "TR": "A",
+        "BL": "A",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 7（签名 0）",
+      "corners": {
+        "TL": "A",
+        "TR": "A",
+        "BL": "A",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 8（签名 1）",
+      "corners": {
+        "TL": "A",
+        "TR": "A",
+        "BL": "A",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 9（签名 11）",
+      "corners": {
+        "TL": "B",
+        "TR": "A",
+        "BL": "B",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 10（签名 3）",
+      "corners": {
+        "TL": "A",
+        "TR": "A",
+        "BL": "B",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 11（签名 2）",
+      "corners": {
+        "TL": "A",
+        "TR": "A",
+        "BL": "B",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 12（签名 5）",
+      "corners": {
+        "TL": "A",
+        "TR": "B",
+        "BL": "A",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 13（签名 15）",
+      "corners": {
+        "TL": "B",
+        "TR": "B",
+        "BL": "B",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 14（签名 14）",
+      "corners": {
+        "TL": "B",
+        "TR": "B",
+        "BL": "B",
+        "BR": "A"
+      }
+    },
+    {
+      "name": "组合 15（签名 9）",
+      "corners": {
+        "TL": "B",
+        "TR": "A",
+        "BL": "A",
+        "BR": "B"
+      }
+    },
+    {
+      "name": "组合 16（签名 7）",
+      "corners": {
+        "TL": "A",
+        "TR": "B",
+        "BL": "B",
+        "BR": "B"
+      }
+    }
+  ]
+}

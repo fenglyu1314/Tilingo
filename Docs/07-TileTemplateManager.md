@@ -1,6 +1,6 @@
 # Tile 模板管理器
 
-关联决策：[D-064](DecisionLog.md)。本文约定第一阶段的操作流程与验收边界。
+关联决策：[D-064](DecisionLog.md)、[D-065](DecisionLog.md)。本文约定第一阶段的操作流程、存储格式与验收边界。
 
 ## 1. 职责和入口
 
@@ -55,4 +55,14 @@
 - 窄窗口可访问主要操作；切换、退出、删除有保护；模拟读写失败不丢数据。
 - 两个入口分别验证，只有从新建对话框进入时允许回传，回传本身不生成 Tile。
 
-不纳入本阶段：任意行列、增删或拖排单块、多匹配模式创建、实际拼接模拟、模板文件导入导出。
+## 7. 存储格式（D-065）
+
+模板统一以平铺同名文件对 `<id>.json` + `<id>.png` 存储，格式版本为 2：
+
+- `<id>.json`：`version: 2`、`id`、`name`、`mode`、`tileWidth`、`tileHeight`、`columns`、`slots`（`key`/`label`/`color` RGBA）、`tiles`（`[{ name, corners }]`，`corners` 为 TL/TR/BL/BR 到槽位 key 的映射）。不含像素数据；文件名 stem 必须等于 `id`，不写绝对路径或 `builtin` 字段。
+- `<id>.png`：RGBA8 无损图集，按 `columns` 自由列数从左到右、从上到下排列各块，每块 `tileWidth × tileHeight`，允许最后一行不满；PNG 宽度为 `columns * tileWidth`，高度为 `ceil(tiles.length / columns) * tileHeight`。第 `i` 块位于列 `i % columns`、行 `⌊i / columns⌋`。
+- 内置目录 `src-tauri/resources/templates/`，经 `bundle.resources` 映射到 `$RESOURCE/templates/`，只读、按 `*.json` 扫描并要求同名 `.png`；发布版中用模板管理器制作的模板，直接把这两个文件拷入该目录即成为内置模板，无需改代码或索引。
+- 用户目录 `app_config_dir/templates/`，采用相同文件对格式，另由 `library.json` 记录模板顺序；写入先 PNG 后 JSON，各自先写 `.tmp` 再替换，JSON 作为提交标记；加载时校验配对文件、PNG 魔数、尺寸整除、ID 与文件名一致、四角指向有效槽位与槽位色不冲突。
+- 旧版单文件 `templates.json`（版本 1，内嵌 `rgbaBase64`）首次启动迁移为 v2 文件对并备份原文件；加载或迁移失败不得覆盖原文件。
+
+不纳入本阶段：任意行列、增删或拖排单块、多匹配模式创建、实际拼接模拟。
