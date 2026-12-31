@@ -13,7 +13,7 @@ export interface TileDocHost {
   /** 落定原位修改：笔迹已直接写在文档的格缓冲上（checkpoint 时已深拷贝撤销快照），只刷新引用，不记撤销点 */
   settle(): void;
   status(text: string): void;
-  editTile(tilesetId: Id, tileId: Id): void;
+  editTile(tilesetId: Id, tileId: Id, neighbors?: (Id | null)[]): void;
   exportTilemap(mapId: Id, format: 'png' | 'tiled'): void;
   exportTilesetSheet(tilesetId: Id): void;
 }

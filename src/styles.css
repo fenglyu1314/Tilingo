@@ -847,3 +847,19 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .source-hint { color: var(--text); font-size: 12px; padding: 3px 0; overflow-wrap: anywhere; }
 .standalone-toolbar > span:not([class]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .standalone-toolbar > button { flex-shrink: 0; }
+
+.actual-preview {
+  position: absolute; right: 12px; bottom: 34px; max-width: 42%; padding: 6px;
+  background: var(--surface-raised); border: 1px solid var(--border-strong);
+  box-shadow: 0 4px 16px #0004; border-radius: 5px; z-index: 3;
+}
+.actual-preview header { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; margin-bottom: 5px; }
+.actual-preview header button { width: 20px; height: 20px; padding: 0; }
+.actual-preview > div { max-height: 32vh; max-width: 100%; overflow: auto; }
+.actual-preview canvas { display: block; image-rendering: pixelated; }
+
+.recovery-dialog { width: min(490px, 90vw); }
+.recovery-dialog li { display: flex; align-items: center; gap: 8px; padding: 8px 0; }
+.recovery-dialog li + li { border-top: 1px solid var(--border); }
+.recovery-dialog li > div { flex: 1; min-width: 0; }
+.recovery-dialog .discard-copy { color: var(--danger); }

@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
+import { affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, compositeCanvasDocument, getTileById, wrapPixel, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { getShortcuts, isModifierHeld, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 import { Ruler } from '../ui/Ruler';
 import { TOOL_NAMES } from '../ui/ToolRail';
 import { useTheme } from '../theme/store';
-import { brushOutlineEdges, fitView, rectOutlinePath, screenToWorld, selectionOutlinePath, zoomAt } from './view';
+import { brushOutlineEdges, rectOutlinePath, screenToWorld, selectionOutlinePath, zoomAt } from './view';
 
 export interface ViewCommand { kind: 'in' | 'out' | 'fit' | '100'; seq: number }
 export interface HoverInfo { worldX: number | null; worldY: number | null; pixelX: number | null; pixelY: number | null }
@@ -39,6 +39,11 @@ export interface EditorPanelProps {
   activeTileId: Id | null;
   activeTileLayerId: Id | null;
   renderTick: number;
+  actualSize: boolean;
+  repeat: boolean;
+  neighbors: (Id | null)[] | null;
+  onCloseActualSize: () => void;
+  onToggleRepeat: () => void;
   hideReferences: boolean;
   peekReference: boolean;
   showGrid: boolean;
@@ -403,6 +408,37 @@ export function EditorPanel(props: EditorPanelProps) {
   const editBounds = isoTile
     ? { x0: isoTile.x, y0: isoTile.y, x1: isoTile.x + isoTile.width, y1: isoTile.y + isoTile.height }
     : { x0: 0, y0: 0, x1: doc.width, y1: doc.height };
+  const [showNeighbors, setShowNeighbors] = useState(true);
+  useEffect(() => setShowNeighbors(true), [props.neighbors]);
+  const context = showNeighbors && !props.repeat && isoTile ? props.neighbors : null;
+  const frame = isoTile ?? doc;
+  const expanded = props.repeat || !!context;
+  const fitEditor = () => {
+    const { width, height } = frame;
+    const margin = expanded ? 1 : 0;
+    return fitRectView(editBounds.x0 - margin * width, editBounds.y0 - margin * height,
+      width * (1 + margin * 2), height * (1 + margin * 2), size.width, size.height);
+  };
+  const insideRepeat = (x: number, y: number) => props.repeat &&
+    x >= editBounds.x0 - frame.width && x < editBounds.x1 + frame.width &&
+    y >= editBounds.y0 - frame.height && y < editBounds.y1 + frame.height;
+  const repeatTool = effectiveTool === 'brush' || effectiveTool === 'eraser' || effectiveTool === 'line';
+  const previewRef = useRef<HTMLCanvasElement>(null);
+  const composite = useMemo(() => {
+    if (!props.actualSize && !props.repeat) return null;
+    return tileCanvas(document.createElement('canvas'), isoTile ? compositeCanvas(isoTile) : compositeCanvasDocument(doc),
+      frame.width, frame.height);
+  }, [doc, isoTile, renderTick, props.actualSize, props.repeat]);
+  useEffect(() => {
+    const canvas = previewRef.current;
+    if (!canvas || !composite) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = composite.width;
+    canvas.height = composite.height;
+    canvas.style.width = composite.width / dpr + 'px';
+    canvas.style.height = composite.height / dpr + 'px';
+    canvas.getContext('2d')?.drawImage(composite, 0, 0);
+  }, [composite, props.actualSize, size]);
   const inEditBounds = (wx: number, wy: number) => wx >= editBounds.x0 && wy >= editBounds.y0 && wx < editBounds.x1 && wy < editBounds.y1;
   /** 选区变换期间：行军蚁跟随变换后的选区（旋转 / 斜切为精确形状）；undefined 表示不在选区变换中 */
   const transformedSelection = useMemo<SelectionMask | null | undefined>(() => {
@@ -456,16 +492,26 @@ export function EditorPanel(props: EditorPanelProps) {
   };
 
   // 进入单独编辑时视图适配该 Tile，退出时恢复进入前的视图
+  const beforeRepeat = useRef<{ id: Id; view: ViewTransform } | null>(null);
   const viewBeforeIsolationRef = useRef<ViewTransform | null>(null);
   useEffect(() => {
     if (isoTile) {
-      if (!viewBeforeIsolationRef.current) viewBeforeIsolationRef.current = view;
-      setView(fitRectView(isoTile.x, isoTile.y, isoTile.width, isoTile.height, size.width, size.height));
+      if (!viewBeforeIsolationRef.current) viewBeforeIsolationRef.current = beforeRepeat.current?.view ?? view;
+      setView(fitEditor());
     } else if (viewBeforeIsolationRef.current) {
       setView(viewBeforeIsolationRef.current);
       viewBeforeIsolationRef.current = null;
     }
   }, [props.isolatedTileId]);
+
+  useEffect(() => {
+    lastPointRef.current = null;
+    const previous = beforeRepeat.current;
+    if (!isoTile && props.repeat && !previous) beforeRepeat.current = { id: doc.id, view };
+    if (isoTile || props.repeat) setView(fitEditor());
+    else if (previous?.id === doc.id) setView(previous.view);
+    if (!props.repeat || isoTile) beforeRepeat.current = null;
+  }, [props.repeat, context, doc.id, props.isolatedTileId]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -507,13 +553,19 @@ export function EditorPanel(props: EditorPanelProps) {
   }, [view, size.width, size.height]);
   useEffect(() => {
     const tile = hover?.tile ?? null;
+    if (hover && insideRepeat(hover.wx, hover.wy)) {
+      const x = wrapPixel(Math.floor(hover.wx - editBounds.x0), frame.width);
+      const y = wrapPixel(Math.floor(hover.wy - editBounds.y0), frame.height);
+      props.onHoverInfo({ worldX: x + editBounds.x0, worldY: y + editBounds.y0, pixelX: x, pixelY: y });
+      return;
+    }
     props.onHoverInfo({
       worldX: hover ? Math.floor(hover.wx) : null,
       worldY: hover ? Math.floor(hover.wy) : null,
       pixelX: tile ? Math.floor(hover!.wx - tile.x) : null,
       pixelY: tile ? Math.floor(hover!.wy - tile.y) : null,
     });
-  }, [hover]);
+  }, [hover, props.repeat, props.isolatedTileId]);
 
   useEffect(() => {
     const cmd = props.viewCommand;
@@ -522,11 +574,10 @@ export function EditorPanel(props: EditorPanelProps) {
       if (cmd.kind === 'in') return zoomAt(v, 1.25, size.width / 2, size.height / 2);
       if (cmd.kind === 'out') return zoomAt(v, 0.8, size.width / 2, size.height / 2);
       if (cmd.kind === 'fit') {
-        return isoTile
-          ? fitRectView(isoTile.x, isoTile.y, isoTile.width, isoTile.height, size.width, size.height)
-          : fitView(Math.max(doc.width, doc.height), size.width, size.height);
+        return fitEditor();
       }
-      return { scale: 1, offsetX: 40, offsetY: 40 };
+      return { scale: 1, offsetX: (size.width - frame.width) / 2 - editBounds.x0,
+        offsetY: (size.height - frame.height) / 2 - editBounds.y0 };
     });
   }, [props.viewCommand?.seq]);
 
@@ -600,6 +651,31 @@ export function EditorPanel(props: EditorPanelProps) {
       ctx.imageSmoothingEnabled = false;
     };
 
+    const drawSurroundings = () => {
+      if (!expanded || props.peekReference) return;
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.imageSmoothingEnabled = false;
+      const cache = new Map<Id, HTMLCanvasElement>();
+      for (let i = 0; i < 9; i++) {
+        if (i === 4) continue;
+        const x = editBounds.x0 + (i % 3 - 1) * frame.width;
+        const y = editBounds.y0 + (Math.floor(i / 3) - 1) * frame.height;
+        fillChecker(x, y, x + frame.width, y + frame.height);
+        let image = props.repeat ? composite : null;
+        const id = context?.[i];
+        if (id) {
+          const source = getTileById(doc, id);
+          if (source && !cache.has(id)) cache.set(id, tileCanvas(document.createElement('canvas'),
+            compositeCanvas(source), source.width, source.height));
+          image = cache.get(id) ?? null;
+        }
+        if (image) ctx.drawImage(image, ox + x * s, oy + y * s, frame.width * s, frame.height * s);
+      }
+      ctx.restore();
+    };
+    if (!isoTile) drawSurroundings();
+
     // 按图层列表栈序合成，严格裁切到画布 W×H
     ctx.save();
     ctx.beginPath(); ctx.rect(ox, oy, cw, ch); ctx.clip();
@@ -652,6 +728,7 @@ export function EditorPanel(props: EditorPanelProps) {
       ctx.fillStyle = theme['canvas-bg'];
       ctx.fillRect(0, 0, size.width, size.height);
       ctx.globalAlpha = 1;
+      drawSurroundings();
       const tx = ox + isoTile.x * s;
       const ty = oy + isoTile.y * s;
       const tw = isoTile.width * s;
@@ -809,7 +886,7 @@ export function EditorPanel(props: EditorPanelProps) {
     if (hover && (isoTile || activeLayer?.visible) && canPaint && !transform
       && effectiveTool !== 'hand' && effectiveTool !== 'select'
       && effectiveTool !== 'marquee' && effectiveTool !== 'bucket'
-      && inEditBounds(hover.wx, hover.wy)) {
+      && (inEditBounds(hover.wx, hover.wy) || (repeatTool && insideRepeat(hover.wx, hover.wy)))) {
       const tile = isoTile ? isoTile : null;
       if ((!isoTile && activeLayer?.type === 'pixel') || tile) {
         const cx = Math.floor(hover.wx);
@@ -818,6 +895,8 @@ export function EditorPanel(props: EditorPanelProps) {
         const edges = brushOutlineEdges(brushShape, brushSize, (dx, dy) => {
           const wx = cx + dx;
           const wy = cy + dy;
+          if (repeatTool && insideRepeat(wx, wy)) return !props.selection || inSelection(props.selection,
+            editBounds.x0 + wrapPixel(wx - editBounds.x0, frame.width), editBounds.y0 + wrapPixel(wy - editBounds.y0, frame.height));
           if (!inEditBounds(wx, wy)) return false;
           return !props.selection || inSelection(props.selection, wx, wy);
         });
@@ -831,7 +910,7 @@ export function EditorPanel(props: EditorPanelProps) {
         ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, props.peekReference, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, context, composite, props.repeat, props.peekReference, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -882,7 +961,7 @@ export function EditorPanel(props: EditorPanelProps) {
     const { sx, sy } = localPoint(e);
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
     if (isoTile) {
-      if (!inEditBounds(wx, wy)) propsRef.current.onExitTileIsolation();
+      if (!inEditBounds(wx, wy) && !insideRepeat(wx, wy)) propsRef.current.onExitTileIsolation();
       return;
     }
     const hit = hitTile(doc, wx, wy);
@@ -996,16 +1075,20 @@ export function EditorPanel(props: EditorPanelProps) {
     if (!canPaint) return;
 
     // 可编辑范围内绘制（画布 W×H，单独编辑时为 Tile 矩形）；目标由当前唯一激活图层决定
-    if (!inEditBounds(wx, wy)) return;
+    const onCopy = repeatTool && insideRepeat(wx, wy);
+    if (!inEditBounds(wx, wy) && !onCopy) return;
     // 指针事件自带修饰键状态：即使临时态尚未同步，按住 Alt 也即时按吸管取色
     const pickerNow = effectiveTool === 'picker'
       || (e.altKey && getShortcuts()['hold.tempPicker'] === 'Alt' && supportsTempPicker(effectiveTool) && canPaint);
     if (pickerNow) {
-      const picked = pickCanvasColor(wx, wy, hit);
+      const picked = onCopy ? pickCanvasColor(
+        editBounds.x0 + wrapPixel(Math.floor(wx - editBounds.x0), frame.width),
+        editBounds.y0 + wrapPixel(Math.floor(wy - editBounds.y0), frame.height), isoTile)
+        : pickCanvasColor(wx, wy, hit);
       if (picked) p.onPickColor([picked[0], picked[1], picked[2], picked[3]], colorSource);
       return;
     }
-    const target = strokeTargetAt(hit);
+    const target = strokeTargetAt(onCopy ? isoTile : hit);
     if (!target) {
       // 主画布激活 Tile 图层时，写入类工具给出明确提示（D-034）
       if (!isoTile && doc.layers.find((l) => l.id === activeLayerId)?.type === 'tile'
@@ -1050,6 +1133,7 @@ export function EditorPanel(props: EditorPanelProps) {
     const drag = dragRef.current;
     if (!drag) return;
     const p = propsRef.current;
+    if (props.repeat && (drag.kind === 'line' || drag.kind === 'stroke') && !insideRepeat(wx, wy)) return;
     if (drag.kind === 'line') {
       const tile = drag.target.kind === 'tile' ? activeTileOf(doc, drag.target.tileId) : undefined;
       const x1 = Math.floor(wx - (tile?.x ?? 0));
@@ -1184,11 +1268,27 @@ export function EditorPanel(props: EditorPanelProps) {
           onDoubleClick={handleDoubleClick}
           onPointerLeave={() => setHover(null)}
         />
-        {isoTile && (
+        {props.actualSize && (
+          <aside className="actual-preview">
+            <header>1:1 · {frame.width} × {frame.height}
+              <button type="button" aria-label="关闭实际尺寸预览" onClick={props.onCloseActualSize}>×</button>
+            </header>
+            <div className="checkerboard"><canvas ref={previewRef} /></div>
+          </aside>
+        )}
+        {(isoTile || props.repeat) && (
           <div className="isolation-bar">
+            {props.repeat && <><span>平铺 3×3 · 画笔、直线、橡皮跨边界</span>
+              <button type="button" onClick={props.onToggleRepeat}>退出平铺</button></>}
+            {isoTile && <>
+            {props.neighbors && !props.repeat && <button type="button" aria-pressed={showNeighbors}
+              title="显示定位时的地图邻块，外围只读" onClick={() => setShowNeighbors(v => !v)}>
+              {showNeighbors ? '隐藏邻块' : '显示邻块'}
+            </button>}
             <span className="isolation-bar-title">单独编辑 Tile：<strong>{isoTile.name}</strong></span>
             <span className="mono isolation-bar-size">{isoTile.width}×{isoTile.height}</span>
             <button type="button" onClick={props.onExitTileIsolation} title={`返回父画布（${key('edit.escape')}）`}>返回父画布</button>
+            </>}
           </div>
         )}
         {outlinePath && (

@@ -6,7 +6,7 @@ import {
   commandBindingFromEvent, DEFAULT_SHORTCUTS, findConflicts, formatBinding, getAction, holdBindingFromEvent,
   isModifierName, resolveShortcuts, SHORTCUT_ACTIONS, type ShortcutId, type ShortcutMap,
 } from '../ipc/shortcuts';
-import { CHECKER_SIZES, DEFAULT_SETTINGS, type AppSettings, type CheckerSize } from '../ipc/settings';
+import { CHECKER_SIZES, DEFAULT_SETTINGS, MAX_AUTO_SAVE_SECONDS, type AppSettings, type CheckerSize } from '../ipc/settings';
 import { ColorButton, parseHexColor, rgbaToHex } from '../ui/ColorPicker';
 import { Icon } from '../ui/icons';
 import { BUILTIN_PRESETS, type ThemePreset } from '../theme/presets';
@@ -73,6 +73,7 @@ const newPresetId = (): string =>
     : `preset-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 export function SettingsWindow() {
+  const [intervalDraft, setIntervalDraft] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [category, setCategory] = useState<SettingsCategory>('general');
   const [naming, setNaming] = useState(false);
@@ -83,16 +84,20 @@ export function SettingsWindow() {
 
   useEffect(() => {
     if (!isTauri()) return;
-    let unlisten: (() => void) | null = null;
-    let unlistenShortcuts: (() => void) | null = null;
-    void listen<SettingsSyncPayload>('settings://sync', (event) => {
-      setSettings(event.payload.settings);
-    }).then((fn) => { unlisten = fn; });
-    void listen<ShortcutsPayload>('shortcuts://sync', (event) => {
-      setShortcuts(resolveShortcuts(event.payload.shortcuts));
-    }).then((fn) => { unlistenShortcuts = fn; });
-    void emitSettingsReady();
-    return () => { unlisten?.(); unlistenShortcuts?.(); };
+    let live = true;
+    const listeners = [
+      listen<SettingsSyncPayload>('settings://sync', event => {
+        if (live) setSettings(event.payload.settings);
+      }),
+      listen<ShortcutsPayload>('shortcuts://sync', event => {
+        if (live) setShortcuts(resolveShortcuts(event.payload.shortcuts));
+      }),
+    ];
+    void Promise.all(listeners).then(() => { if (live) void emitSettingsReady(); });
+    return () => {
+      live = false;
+      listeners.forEach(listener => { void listener.then(stop => stop()); });
+    };
   }, []);
 
   // ---- 快捷键页（D-033）----
@@ -237,6 +242,33 @@ export function SettingsWindow() {
                 label="撤销历史深度"
                 onReset={() => update({ undoDepth: DEFAULT_SETTINGS.undoDepth })}
               />
+            </div>
+          )}
+          {category === 'general' && (
+            <div className="settings-field">
+              <div className="settings-label">
+                <label htmlFor="auto-save-seconds">自动保存间隔</label>
+                <span className="hint">每张画布保留最新恢复副本，不覆盖原文件。默认 60 秒。</span>
+                {intervalDraft !== null && (!Number.isInteger(Number(intervalDraft)) ||
+                  Number(intervalDraft) < 1 || Number(intervalDraft) > MAX_AUTO_SAVE_SECONDS) &&
+                  <span className="modal-error" role="alert">请输入 1 至 86400 的整数秒数</span>}
+              </div>
+              <input id="auto-save-seconds" type="number" min={1} max={MAX_AUTO_SAVE_SECONDS} step={1}
+                title="请输入 1 至 86400 的整数秒数"
+                value={intervalDraft ?? settings.autoSaveSeconds}
+                onChange={e => {
+                  const input = e.currentTarget;
+                  setIntervalDraft(input.value);
+                  if (input.validity.valid && input.value) update({ autoSaveSeconds: input.valueAsNumber });
+                }}
+                onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                onBlur={() => setIntervalDraft(null)} />
+              <span className="hint">秒</span>
+              <ResetButton changed={settings.autoSaveSeconds !== DEFAULT_SETTINGS.autoSaveSeconds}
+                label="自动保存间隔" onReset={() => {
+                  setIntervalDraft(null);
+                  update({ autoSaveSeconds: DEFAULT_SETTINGS.autoSaveSeconds });
+                }} />
             </div>
           )}
           {category === 'theme' && (

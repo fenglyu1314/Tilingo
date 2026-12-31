@@ -94,6 +94,7 @@ import {
   translateSelection,
   type PixelWriteMask,
 } from './model/document';
+import { scheduleRecovery, type RecoveryCandidate } from './model/recovery';
 import { DocumentSessions } from './model/history';
 import {
   activePalette, appendPaletteColor, createPalette, defaultPaletteLibrary,
@@ -292,6 +293,7 @@ export default function App() {
   const [themeId, setThemeId] = useState<string>('dark');
   const [themeOverrides, setThemeOverrides] = useState<Partial<ThemeTokens>>({});
   const [customThemes, setCustomThemes] = useState<ThemePreset[]>([]);
+  const [autoSaveSeconds, setAutoSaveSeconds] = useState(DEFAULT_SETTINGS.autoSaveSeconds);
   const [undoDepth, setUndoDepth] = useState(DEFAULT_UNDO_DEPTH);
   const [defaultCanvasWidth, setDefaultCanvasWidth] = useState(DEFAULT_CANVAS_SIZE);
   const [defaultCanvasHeight, setDefaultCanvasHeight] = useState(DEFAULT_CANVAS_SIZE);
@@ -310,6 +312,9 @@ export default function App() {
   const paintStrokeRef = useRef<CanvasDocument | null>(null);
   const paintStrokePushedRef = useRef(false);
   /** Tile 单独编辑模式（D-030）：非空时视口只编辑该 Tile，父画布淡化为背景 */
+  const [repeat, setRepeat] = useState(false);
+  const [actualSize, setActualSize] = useState(false);
+  const [neighbors, setNeighbors] = useState<(Id | null)[] | null>(null);
   const [isolatedTileId, setIsolatedTileId] = useState<Id | null>(null);
   const [renderTick, setRenderTick] = useState(0);
   const [status, setStatus] = useState('就绪');
@@ -353,6 +358,7 @@ export default function App() {
   const [sessions] = useState(() => new DocumentSessions());
   const historyRef = useRef(sessions.get(''));
   historyRef.current = sessions.get(activeDocId ?? '');
+  const movingRef = useRef<Id | null>(null);
   const strokeRef = useRef<{ layer: PixelLayer; before: Uint8ClampedArray; tileId?: Id; docId: Id } | null>(null);
   const dirty = (id: Id) => sessions.get(id).dirty || (id === activeDocId && !!(transform || floating));
   useEffect(() => {
@@ -415,6 +421,10 @@ export default function App() {
   const activeTileLayer = isolatedTile
     ? (isolatedTile.layers.find((l) => l.id === activeTileLayerId) ?? isolatedTile.layers[isolatedTile.layers.length - 1])
     : undefined;
+  useEffect(() => {
+    setRepeat(false);
+    if (!isolatedTileId) setNeighbors(null);
+  }, [activeDocId, isolatedTileId]);
   const [hideReferences, setHideReferences] = useState(false);
   const [peekReference, setPeekReference] = useState(false);
   useEffect(() => {
@@ -571,6 +581,7 @@ export default function App() {
     if (dropTransform()) setStatus('已取消自由变换');
     if (floatingMode === 'commit') commitFloating();
     else { floatingRef.current = null; setFloating(null); }
+    setRepeat(false);
     setIsolatedTileId(null);
     setTempSelect(false);
     setTempPicker(false);
@@ -784,7 +795,7 @@ export default function App() {
   }
 
   /** 进入 Tile 单独编辑模式（D-030）：激活其所在 Tile 图层与该 Tile，视口切换为隔离显示 */
-  function handleEnterTileIsolation(tileId: Id) {
+  function handleEnterTileIsolation(tileId: Id, context?: (Id | null)[]) {
     const current = docRef.current;
     const tile = current ? getTileById(current, tileId) : undefined;
     if (!current || !tile) return;
@@ -792,6 +803,8 @@ export default function App() {
     const parent = current.layers.find((l) => l.type === 'tile' && l.tiles.some((t) => t.id === tileId));
     if (parent) setActiveLayerId(parent.id);
     selectTile(tileId);
+    setNeighbors(context?.length === 9 && context[4] === tileId ? context : null);
+    setRepeat(false);
     setIsolatedTileId(tileId);
     setStatus(`单独编辑 ${tile.name}（${tile.width}×${tile.height}）· ${keyLabel('edit.escape')} 返回父画布`);
   }
@@ -808,7 +821,9 @@ export default function App() {
   useEffect(() => {
     if (!isTauri()) return;
     let dispose: (() => void) | null = null;
-    void listen<{ tilesetId: Id; tileId: Id }>('tilemap://edit-tile', (e) => enterTileIsolationRef.current(e.payload.tileId))
+    void listen<{ docId: Id; tileId: Id; neighbors?: (Id | null)[] }>('tilemap://edit-tile', ({ payload }) => {
+      if (payload.docId === docRef.current?.id) enterTileIsolationRef.current(payload.tileId, payload.neighbors);
+    })
       .then((fn) => { dispose = fn; });
     return () => dispose?.();
   }, []);
@@ -817,6 +832,7 @@ export default function App() {
     if (!isolatedTileRef.current) return;
     // 变换目标是 Tile 内部图层，离开单独编辑即结束变换
     dropTransform();
+    setRepeat(false);
     setIsolatedTileId(null);
     setStatus('已返回父画布');
   }
@@ -1507,6 +1523,7 @@ export default function App() {
 
   function handleMoveLayerStart() {
     if (!doc) return;
+    movingRef.current = doc.id;
     historyRef.current.push(cloneDocument(doc));
     refreshHistory();
   }
@@ -1523,6 +1540,7 @@ export default function App() {
   }
 
   function handleMoveLayerEnd() {
+    movingRef.current = null;
     if (!doc) return;
     setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
   }
@@ -1996,6 +2014,7 @@ export default function App() {
 
   function handleMoveTileStart() {
     if (!doc) return;
+    movingRef.current = doc.id;
     historyRef.current.push(cloneDocument(doc));
     refreshHistory();
   }
@@ -2010,6 +2029,7 @@ export default function App() {
   }
 
   function handleMoveTileEnd() {
+    movingRef.current = null;
     if (!doc) return;
     setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
     broadcastTiles(doc, activeTileId);
@@ -2035,7 +2055,7 @@ export default function App() {
   function handleStrokeMove(target: StrokeTarget, x: number, y: number) {
     const hit = strokeLayerOf(target);
     if (!hit) return;
-    drawLine(hit.layer, x, y, x, y, strokeColorRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, hit.mask);
+    drawLine(hit.layer, x, y, x, y, strokeColorRef.current, toolRef.current === 'eraser', brushSizeRef.current, brushShapeRef.current, hit.mask, repeat);
     setRenderTick((t) => t + 1);
   }
 
@@ -2050,7 +2070,8 @@ export default function App() {
       lineBaseRef.current = base;
     }
     const w = layer.width;
-    if (base.dirty) {
+    if (repeat) layer.rgba.set(base.rgba);
+    else if (base.dirty) {
       const d = base.dirty;
       for (let y = d.y0; y < d.y1; y++) {
         const start = (y * w + d.x0) * 4;
@@ -2066,7 +2087,7 @@ export default function App() {
       x1: Math.max(0, Math.min(w, Math.max(x0, x1) + r + 1)),
       y1: Math.max(0, Math.min(layer.height, Math.max(y0, y1) + r + 1)),
     };
-    drawLine(layer, x0, y0, x1, y1, strokeColorRef.current, false, r, brushShapeRef.current, hit.mask);
+    drawLine(layer, x0, y0, x1, y1, strokeColorRef.current, false, r, brushShapeRef.current, hit.mask, repeat);
     setRenderTick((t) => t + 1);
   }
 
@@ -2152,6 +2173,8 @@ export default function App() {
       session.markSaved(path, revision);
       refreshHistory();
       setStatus('已保存 ' + path);
+      if (!session.dirty) await clearRecovery(id).catch(error =>
+        showNotice('画布已保存，恢复副本清理失败 · ' + String(error)));
       return !session.dirty;
     } catch (error) {
       const message = '保存失败 · ' + String(error);
@@ -2192,17 +2215,129 @@ export default function App() {
   const [closeError, setCloseError] = useState('');
   const closeDialog = useRef<HTMLDialogElement>(null);
   const pending = documents.filter(d => (!closing?.id || d.id === closing.id) && dirty(d.id));
+  const [candidates, setCandidates] = useState<RecoveryCandidate[]>([]);
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryError, setRecoveryError] = useState('');
+  const [discardId, setDiscardId] = useState<Id | null>(null);
+  const recoveryDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let live = true;
+    void invoke<RecoveryCandidate[]>('recovery_list').then(items => {
+      if (live) setCandidates(items);
+    }).catch(error => { if (live) setStatus('无法检查恢复副本 · ' + String(error)); });
+    return () => { live = false; };
+  }, []);
+  useEffect(() => {
+    if (candidates.length && !closing && !recoveryDialog.current?.open) recoveryDialog.current?.showModal();
+  }, [candidates, closing]);
+
+  async function resolveRecovery(id: Id, discard: boolean) {
+    if (recovering) return;
+    setRecovering(true);
+    setRecoveryError('');
+    let acquired = false;
+    try {
+      if (discard) {
+        await invoke('recovery_release', { id, discard: true });
+      } else {
+        const raw = await invoke<string>('recovery_read', { id });
+        acquired = true;
+        const restored = deserializeDocument(raw);
+        if (restored.id !== id || documentsRef.current.some(d => d.id === id)) throw new Error('画布编号冲突');
+        if (transformRef.current || floatingRef.current || strokeRef.current) throw new Error('请先完成当前编辑');
+        restored.savePath = restored.name + '.tilingo.json';
+        const session = sessions.get(id);
+        session.recovery.restored(session.revision);
+        acquired = false;
+        exitTransientStates('commit');
+        setDocuments(prev => [...prev, restored]);
+        setActiveDocId(id);
+        setActiveLayerId(restored.layers.at(-1)?.id ?? null);
+        setActiveTileId(null);
+        setActiveTileLayerId(null);
+        broadcastTiles(restored);
+        setStatus('已恢复「' + restored.name + '」，请保存到所需位置');
+      }
+      setCandidates(items => items.filter(item => item.id !== id));
+      setDiscardId(null);
+    } catch (error) {
+      if (acquired) await invoke('recovery_release', { id, discard: false }).catch(() => {});
+      setRecoveryError('处理失败，副本仍保留 · ' + String(error));
+    } finally {
+      setRecovering(false);
+    }
+  }
+
+  const removing = useRef(new Set<Id>());
+  const autoSaving = useRef(false);
+  const autoSave = useRef(async () => {});
+  autoSave.current = async () => {
+    if (autoSaving.current || closing || !settingsLoadedRef.current) return;
+    autoSaving.current = true;
+    try {
+      for (const item of documentsRef.current) {
+        if (removing.current.has(item.id) || !documentsRef.current.includes(item)) continue;
+        const session = sessions.get(item.id);
+        if (session.saving || movingRef.current === item.id || strokeRef.current?.docId === item.id ||
+            paintStrokeRef.current?.id === item.id || floatingRef.current?.docId === item.id) continue;
+        try {
+          if (session.dirty) {
+            const saved = await session.recovery.update(item, session.revision, content =>
+              invoke<void>('recovery_write', { id: item.id, content }));
+            if (saved) refreshHistory();
+          } else {
+            await clearRecovery(item.id);
+          }
+        } catch (error) {
+          showNotice('「' + item.name + '」自动保存失败 · ' + String(error));
+        }
+      }
+    } finally {
+      autoSaving.current = false;
+    }
+  };
+  useEffect(() => {
+    if (!isTauri()) return;
+    return scheduleRecovery(autoSaveSeconds, () => void autoSave.current());
+  }, [autoSaveSeconds]);
+
+  function recoveryHint(id: Id) {
+    const time = sessions.get(id).recovery.savedAt;
+    return time ? '尚未手动保存 · 最近恢复副本 ' + new Date(time).toLocaleTimeString() : '未保存';
+  }
+
+  function clearRecovery(id: Id) {
+    return sessions.get(id).recovery.discard(() => invoke<void>('recovery_release', { id, discard: true }));
+  }
+
+  async function closeAfterCleanup(id?: Id) {
+    const targets = documentsRef.current.filter(d => !id || d.id === id);
+    const versions = targets.map(d => sessions.get(d.id).revision);
+    targets.forEach(d => removing.current.add(d.id));
+    try {
+      await Promise.all(targets.map(d => clearRecovery(d.id)));
+      if (strokeRef.current || movingRef.current || targets.some((d, i) => sessions.get(d.id).revision !== versions[i])
+          || (!id && documentsRef.current.length !== targets.length)) {
+        throw new Error('关闭期间画布有新修改，请确认后再关闭');
+      }
+      if (id) handleCloseCanvas(id);
+      else await invoke('finish_exit');
+    } finally {
+      targets.forEach(d => removing.current.delete(d.id));
+    }
+  }
+
   const requestClose = (id?: Id) => {
-    if (closing) return;
-    if (strokeRef.current || documents.some(d => sessions.get(d.id).saving)) {
+    if (closing || recovering || removing.current.size) return;
+    if (strokeRef.current || movingRef.current || documents.some(d => sessions.get(d.id).saving)) {
       showNotice('请等待当前绘制或保存结束');
       return;
     }
-    if (!id && !documents.some(d => dirty(d.id))) {
-      void invoke('finish_exit').catch(e => showNotice(String(e)));
+    if (id ? !dirty(id) : !documents.some(d => dirty(d.id))) {
+      void closeAfterCleanup(id).catch(error => showNotice('关闭失败 · ' + String(error)));
       return;
     }
-    if (id && !dirty(id)) { handleCloseCanvas(id); return; }
     setCloseError('');
     setClosing({ id });
   };
@@ -2229,8 +2364,7 @@ export default function App() {
           return;
         }
       }
-      if (closing.id) handleCloseCanvas(closing.id);
-      else await invoke('finish_exit');
+      await closeAfterCleanup(closing.id);
       setClosing(null);
     } catch (error) {
       setCloseError(String(error));
@@ -2295,7 +2429,7 @@ export default function App() {
     const nativeManaged = (binding: string | null) => binding === 'Alt' && nativeAltRef.current !== null;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (closing || (e.target instanceof HTMLElement && e.target.closest('.peek-reference') && e.key === ' ')) return;
+      if (closing || candidates.length || (e.target instanceof HTMLElement && e.target.closest('.peek-reference') && e.key === ' ')) return;
       // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
       if (e.key === 'Alt') e.preventDefault();
       const target = e.target as HTMLElement | null;
@@ -2660,8 +2794,8 @@ export default function App() {
   });
 
   // ---- 应用设置（D-027 / D-028 / D-029）----
-  const settingsRef = useRef<AppSettings>({ version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor });
-  settingsRef.current = { version: 2, themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor };
+  const settingsRef = useRef<AppSettings>({ version: 2, themeId, themeOverrides, customThemes, undoDepth, autoSaveSeconds, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor });
+  settingsRef.current = { version: 2, themeId, themeOverrides, customThemes, undoDepth, autoSaveSeconds, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor };
 
   /** 应用一份完整设置：写入状态、应用主题、调整撤销上限、预填新建画布默认值 */
   const applySettings = useCallback((s: AppSettings) => {
@@ -2671,6 +2805,7 @@ export default function App() {
     applyTheme(resolveFromSettings(s));
     applyCheckerSize(s.checkerSize);
     setUndoDepth(s.undoDepth);
+    setAutoSaveSeconds(s.autoSaveSeconds);
     sessions.setLimit(s.undoDepth);
     setDefaultCanvasWidth(s.defaultCanvasWidth);
     setDefaultCanvasHeight(s.defaultCanvasHeight);
@@ -2692,7 +2827,7 @@ export default function App() {
     void emitThemeChanged(resolveFromSettings(settings));
     void emitCheckerChanged(settings.checkerSize);
     void emitGridSizeChanged(settings.gridSize);
-  }, [themeId, themeOverrides, customThemes, undoDepth, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor]);
+  }, [themeId, themeOverrides, customThemes, undoDepth, autoSaveSeconds, defaultCanvasWidth, defaultCanvasHeight, checkerSize, gridSize, gridColor]);
 
   // 启动时从 settings.json 加载设置；文件缺失时仍应用默认设置，避免画布沿用内置暗色主题的淡网格线
   useEffect(() => {
@@ -2850,6 +2985,8 @@ export default function App() {
         { label: '放大', action: () => sendViewCommand('in'), disabled: !doc },
         { label: '缩小', action: () => sendViewCommand('out'), disabled: !doc },
         { label: '适应画布', action: () => sendViewCommand('fit'), disabled: !doc },
+        { label: actualSize ? '关闭 1:1 预览' : '打开 1:1 预览', action: () => setActualSize(v => !v), disabled: !doc },
+        { label: repeat ? '退出无缝平铺' : '无缝平铺绘制', action: () => setRepeat(v => !v), disabled: !doc || !!transform },
         { label: '100%', action: () => sendViewCommand('100'), disabled: !doc },
         { label: 'divider', divider: true },
         { label: doc?.showGrid ? '隐藏网格辅助线' : '显示网格辅助线', action: () => doc && handleLayerChange((d) => { d.showGrid = !d.showGrid; }), disabled: !doc },
@@ -2901,6 +3038,31 @@ export default function App() {
 
   return (
     <div className="app">
+      {!!candidates.length && (
+        <dialog ref={recoveryDialog} className="save-dialog recovery-dialog" aria-labelledby="recovery-title"
+          onCancel={e => { e.preventDefault(); if (!recovering) setCandidates([]); }}>
+          <h2 id="recovery-title">发现未保存的画布</h2>
+          <p>恢复后会打开独立画布。保存时可重新选择位置，原文件保持不变。</p>
+          <ul>{candidates.map(item => (
+            <li key={item.id}>
+              <div><strong>{item.name}</strong>
+                <div className="hint">{item.modified ? new Date(item.modified).toLocaleString() : '时间未知'}</div>
+              </div>
+              {discardId === item.id ? <>
+                <button disabled={recovering} onClick={() => setDiscardId(null)}>取消</button>
+                <button className="discard-copy" disabled={recovering} onClick={() => void resolveRecovery(item.id, true)}>确认删除副本</button>
+              </> : <>
+                <button disabled={recovering} onClick={() => setDiscardId(item.id)}>丢弃…</button>
+                <button className="primary" disabled={recovering} onClick={() => void resolveRecovery(item.id, false)}>恢复</button>
+              </>}
+            </li>
+          ))}</ul>
+          {recoveryError && <div role="alert" className="modal-error">{recoveryError}</div>}
+          <div className="modal-actions">
+            <button disabled={recovering} onClick={() => setCandidates([])}>其余下次提醒</button>
+          </div>
+        </dialog>
+      )}
       {closing && (
         <dialog ref={closeDialog} className="save-dialog" aria-labelledby="save-title"
           onCancel={e => { e.preventDefault(); if (!closeBusy) setClosing(null); }}>
@@ -2941,6 +3103,10 @@ export default function App() {
         onSelectionModeChange={setSelectionMode}
         onFit={() => sendViewCommand('fit')}
         onZoom100={() => sendViewCommand('100')}
+        repeat={repeat}
+        actualSize={actualSize}
+        onToggleRepeat={() => setRepeat(v => !v)}
+        onToggleActualSize={() => setActualSize(v => !v)}
         onSelectTool={handleSelectTool}
       />
       <main className="main-layout">
@@ -2967,7 +3133,7 @@ export default function App() {
                   setActiveTileLayerId(null);
                   refreshHistory();
                   broadcastTiles(d);
-                }}>{d.name}{dirty(d.id) && <span className="unsaved-dot" title="未保存"> ●</span>} <span className="mono">{d.width}×{d.height}</span></button>
+                }}>{d.name}{dirty(d.id) && <span className="unsaved-dot" title={recoveryHint(d.id)}> ●</span>} <span className="mono">{d.width}×{d.height}</span></button>
                 <button type="button" className="tab-close" title="关闭画布" onClick={() => requestClose(d.id)}>×</button>
               </div>
             ))}
@@ -3010,6 +3176,11 @@ export default function App() {
               activeTileId={activeTileId}
               activeTileLayerId={activeTileLayerId}
               renderTick={renderTick}
+              repeat={repeat}
+              actualSize={actualSize}
+              neighbors={isolatedTile ? neighbors : null}
+              onCloseActualSize={() => setActualSize(false)}
+              onToggleRepeat={() => setRepeat(v => !v)}
               hideReferences={hideReferences && !peekReference}
               peekReference={peekReference}
               showGrid={doc.showGrid}

@@ -1,4 +1,5 @@
 mod file_dialog;
+mod recovery;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -1572,6 +1573,7 @@ fn alt_key_held() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(recovery::Recovery::default())
         .setup(|app| {
             #[cfg(target_os = "windows")]
             alt_key_hook::install(app.handle().clone());
@@ -1633,6 +1635,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            recovery::recovery_list,
+            recovery::recovery_read,
+            recovery::recovery_write,
+            recovery::recovery_release,
             save_document,
             save_png,
             file_dialog::choose_file,

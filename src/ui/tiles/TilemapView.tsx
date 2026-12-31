@@ -10,7 +10,7 @@ import {
   cloneLayerCells, countPlaced, createAutoLayer, createManualLayer, floodFillLayer, resizeTilemap, rotateCellCW, setManual, setTerrain,
   type ManualCell, type Tilemap, type TilemapLayer,
 } from '../../tiles/tilemap/model';
-import { describeNeighborhood, hitSource, buildLayerScene, mapGeometry, TilemapResolveCache } from '../../tiles/tilemap/scene';
+import { neighborhood, describeNeighborhood, hitSource, buildLayerScene, mapGeometry, TilemapResolveCache } from '../../tiles/tilemap/scene';
 import { tileImageCache } from '../../tiles/tileset/cache';
 import type { Tileset } from '../../tiles/tileset/model';
 import { zoomAt } from '../../editor/view';
@@ -440,7 +440,15 @@ export function TilemapView(props: TilemapViewProps) {
       const hit = hitSource(scene.quads, x, y);
       if (!hit) { host.status('此处没有可编辑的 Tile，请检查当前图层和缺失标记'); return; }
       const source = ts.tiles[hit.tileIndex];
-      host.editTile(ts.id, source.id);
+      let context: (Id | null)[] | undefined;
+      if (l.mode === 'auto') {
+        const resolved = cacheRef.current.get(map, l, ts);
+        const grid = geo.worldToGrid(x, y);
+        const pad = resolved.dual ? 0.5 : 0;
+        const ids = neighborhood(resolved, ts.tiles.map(t => t.id), Math.floor(grid.x + pad), Math.floor(grid.y + pad));
+        if (ids[4] === source.id) context = ids;
+      }
+      host.editTile(ts.id, source.id, context);
       host.status('已请求编辑源 Tile · ' + source.name);
       return;
     }

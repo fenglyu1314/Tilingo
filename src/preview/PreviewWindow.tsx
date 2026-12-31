@@ -120,8 +120,8 @@ export function PreviewWindow() {
       else setRenderTick((t) => t + 1);
     },
     status(text) { setStatus(text); },
-    editTile(tilesetId, tileId) {
-      void emitTo('main', 'tilemap://edit-tile', { tilesetId, tileId });
+    editTile(tilesetId, tileId, neighbors) {
+      void emitTo('main', 'tilemap://edit-tile', { docId: tileDoc.id, tilesetId, tileId, neighbors });
     },
     exportTilemap(mapId, format) {
       const map = tileDoc.tilemaps.find((m) => m.id === mapId);

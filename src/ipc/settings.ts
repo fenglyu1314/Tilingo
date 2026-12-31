@@ -1,3 +1,5 @@
+import { DEFAULT_AUTO_SAVE_SECONDS, autoSaveSecondsOrDefault } from '../model/recovery';
+export { MAX_AUTO_SAVE_SECONDS } from '../model/recovery';
 import { invoke } from '@tauri-apps/api/core';
 import type { RGBA } from '../types';
 import { isTauri } from './commands';
@@ -19,6 +21,7 @@ export interface AppSettings {
   customThemes: ThemePreset[];
   /** 撤销历史上限（条） */
   undoDepth: number;
+  autoSaveSeconds: number;
   /** 默认新建画布尺寸（像素） */
   defaultCanvasWidth: number;
   defaultCanvasHeight: number;
@@ -42,6 +45,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themeOverrides: {},
   customThemes: [],
   undoDepth: DEFAULT_UNDO_DEPTH,
+  autoSaveSeconds: DEFAULT_AUTO_SAVE_SECONDS,
   defaultCanvasWidth: DEFAULT_CANVAS_SIZE,
   defaultCanvasHeight: DEFAULT_CANVAS_SIZE,
   checkerSize: DEFAULT_CHECKER_SIZE,
@@ -115,6 +119,7 @@ export function parseSettings(text: string): AppSettings | null {
     return {
       version: 2,
       themeId: 'dark',
+      autoSaveSeconds: DEFAULT_AUTO_SAVE_SECONDS,
       themeOverrides: { 'canvas-bg': rgbaToCss(canvasBg) },
       customThemes: [],
       undoDepth: clampInt(o.undoDepth, 10, 1000, DEFAULT_UNDO_DEPTH),
@@ -134,6 +139,7 @@ export function parseSettings(text: string): AppSettings | null {
   return {
     version: 2,
     themeId: o.themeId,
+    autoSaveSeconds: autoSaveSecondsOrDefault(o.autoSaveSeconds),
     themeOverrides,
     customThemes: sanitizeCustomThemes(o.customThemes),
     undoDepth: clampInt(o.undoDepth, 10, 1000, DEFAULT_UNDO_DEPTH),

@@ -32,6 +32,10 @@ export interface ToolOptionsBarProps {
   onSelectionModeChange: (mode: SelectionMode) => void;
   onFit: () => void;
   onZoom100: () => void;
+  actualSize: boolean;
+  repeat: boolean;
+  onToggleActualSize: () => void;
+  onToggleRepeat: () => void;
   onSelectTool: (tool: EditorTool) => void;
 }
 
@@ -152,6 +156,8 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
             />
             <span className="hint">px</span>
           </label>
+          <button type="button" className={props.repeat ? 'active' : ''} disabled={props.disabled}
+            aria-pressed={props.repeat} onClick={props.onToggleRepeat} title="3×3 平铺，跨边界写入同一图层">无缝平铺</button>
           {props.tool === 'brush' && <span className="option-hint">按住 {k('mod.brushLine')} 点击：从上一笔位置拉出直线</span>}
           {props.tool === 'line' && <span className="option-hint">按住拖动拉出直线，松开写入</span>}
         </>
@@ -160,6 +166,9 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
         <>
           <button type="button" disabled={props.disabled} onClick={props.onFit}>适应窗口</button>
           <button type="button" disabled={props.disabled} onClick={props.onZoom100}>100%</button>
+          <button type="button" disabled={props.disabled} aria-pressed={props.actualSize} onClick={props.onToggleActualSize}>
+            {props.actualSize ? '关闭 1:1 预览' : '1:1 预览'}
+          </button>
         </>
       )}
       {props.tool === 'picker' && <span className="option-hint">从当前像素图层取色；Tile 内容需双击进入单独编辑模式</span>}

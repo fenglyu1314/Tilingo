@@ -1,3 +1,4 @@
+import { RecoveryCopy } from './recovery';
 import type { CanvasDocument, Id, PixelLayer } from '../types';
 import { getTileById } from './document';
 
@@ -36,6 +37,7 @@ export class DocumentSession {
   activeLayer: Id | null = null;
   path: string | null = null;
   saving = false;
+  readonly recovery = new RecoveryCopy();
 
   constructor(readonly id: Id, private limit = 100) {}
 

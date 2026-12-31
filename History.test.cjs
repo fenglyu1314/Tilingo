@@ -3,9 +3,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const ts = require('typescript');
-require.extensions['.ts'] = (module, path) => {
+require.extensions['.tsx'] = require.extensions['.ts'] = (module, path) => {
   const { outputText } = ts.transpileModule(fs.readFileSync(path, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    fileName: path, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
   module._compile(outputText, path);
 };
@@ -170,4 +170,136 @@ test('定位源块按绘制顺序选择顶层，右下边界不重复命中', ()
   assert.equal(hitSource(quads, 24, 15), undefined);
   assert.equal(hitSource(quads, 0, 16), undefined);
   assert.equal(quads[0].x, 0);
+});
+
+test('平铺直线横跨左右边缘，单笔撤销与重做保持一致', () => {
+  let doc = d.createEmptyDocument('纹理', 8, 5);
+  const h = new DocumentSessions().get(doc.id);
+  const layer = doc.layers[0];
+  const before = layer.rgba.slice();
+  d.drawLine(layer, 6, 1, 9, 1, [255, 0, 0, 255], false, 1, 'square', undefined, true);
+  const line = layer.rgba.slice();
+  assert.deepEqual(Array.from({length: 8}, (_, x) => d.readPixel(layer, x, 1)[0]), [255,255,0,0,0,0,255,255]);
+  h.pushPixels(layer, before);
+  doc = h.undo(doc);
+  assert.deepEqual(doc.layers[0].rgba, before);
+  doc = h.redo(doc);
+  assert.deepEqual(doc.layers[0].rgba, line);
+});
+
+test('平铺四角、负数、擦除、选区与普通画笔相互隔离', () => {
+  const layer = d.createPixelLayer(4, 3);
+  const c = [8, 12, 16, 255];
+  d.stampBrush(layer, 0, 0, 3, c, false, 'square');
+  assert.equal(d.readPixel(layer, 3, 2)[3], 0);
+  d.stampBrush(layer, 0, 0, 3, c, false, 'square', undefined, true);
+  assert.deepEqual(d.readPixel(layer, 3, 2), c);
+  d.stampBrush(layer, -1, -1, 3, c, true, 'square', (x,y) => x === 3 && y === 2, true);
+  assert.equal(d.readPixel(layer, 3, 2)[3], 0);
+  assert.deepEqual(d.readPixel(layer, 0, 0), c);
+  assert.equal(d.wrapPixel(-9, 4), 3);
+});
+
+test('邻接快照按显示格取样，边界外和缺块保留空位', () => {
+  const { neighborhood } = require('./src/tiles/tilemap/scene.ts');
+  const grid = {width: 3, height: 2, tiles: new Int32Array([0,1,2,-1,2,1])};
+  assert.deepEqual(neighborhood(grid, ['草','泥','水'], 0, 0),
+    [null,null,null,null,'草','泥',null,null,'水']);
+  assert.deepEqual(neighborhood(grid, ['草','泥','水'], 1, 1),
+    ['草','泥','水',null,'水','泥',null,null,null]);
+});
+
+test('首选项兼容旧设置，默认 60 秒并保留自定义间隔', () => {
+  const { DEFAULT_SETTINGS, parseSettings } = require('./src/ipc/settings.ts');
+  const read = s => parseSettings(JSON.stringify(s)).autoSaveSeconds;
+  assert.equal(DEFAULT_SETTINGS.autoSaveSeconds, 60);
+  assert.equal(read({version: 1}), 60);
+  assert.equal(read({version: 2, themeId: 'dark'}), 60);
+  for (const value of [1, 30, 120, 86400]) {
+    assert.equal(read({...DEFAULT_SETTINGS, autoSaveSeconds: value}), value);
+  }
+  for (const value of [0, -1, 0.5, 86401, '15', null]) {
+    assert.equal(read({...DEFAULT_SETTINGS, autoSaveSeconds: value}), 60);
+  }
+});
+
+test('每张画布独立备份，副本不移动手动保存点，未修改不重复写入', async () => {
+  const sessions = new DocumentSessions();
+  const a = d.createEmptyDocument('同名', 8, 8), b = d.createEmptyDocument('同名', 8, 8);
+  const h = sessions.get(a.id);
+  h.markSaved('original.json', 0);
+  paint(h, a.layers[0], 10);
+  const files = new Map();
+  const write = async content => files.set(deserializeDocument(content).id, content);
+  assert(await h.recovery.update(a, h.revision, write));
+  assert(!await h.recovery.update(a, h.revision, write));
+  assert(await sessions.get(b.id).recovery.update(b, 0, write));
+  assert.equal(files.size, 2);
+  assert(h.dirty);
+  assert.equal(h.path, 'original.json');
+  paint(h, a.layers[0], 50);
+  await h.recovery.update(a, h.revision, write);
+  assert.equal(deserializeDocument(files.get(a.id)).layers[0].rgba[0], 50);
+  h.markSaved('original.json', h.revision);
+  await h.recovery.discard(async () => files.delete(a.id));
+  assert.equal(files.size, 1);
+  assert(files.has(b.id));
+});
+
+test('自动保存写入与关闭串行，失败可重试，恢复后保留副本直到保存', async () => {
+  const doc = d.createEmptyDocument('恢复', 8, 8);
+  const h = new DocumentSessions().get(doc.id);
+  const copy = h.recovery;
+  let done;
+  const events = [];
+  const first = copy.update(doc, 0, () => new Promise(resolve => { done = resolve; }));
+  assert(!await copy.update(doc, 0, async () => assert.fail('并发写入')));
+  const cleanup = copy.discard(async () => events.push('清理'));
+  events.push('完成写入');
+  done();
+  await Promise.all([first, cleanup]);
+  assert.deepEqual(events, ['完成写入','清理']);
+  await assert.rejects(copy.update(doc, 1, async () => { throw new Error('写入失败'); }));
+  assert(await copy.update(doc, 1, async () => {}));
+  copy.restored(0);
+  assert(h.dirty);
+  assert(!await copy.update(doc, 0, async () => assert.fail('恢复后重复写入')));
+  await copy.discard(async () => events.push('清理恢复副本'));
+  assert.equal(events.at(-1), '清理恢复副本');
+});
+
+test('自动保存按秒调度，更改间隔和退出时清理原定时器', () => {
+  const { scheduleRecovery } = require('./src/model/recovery.ts');
+  const timers = new Map();
+  let seq = 0, count = 0;
+  const clock = {
+    setInterval(fn, ms) { timers.set(++seq, {fn, ms}); return seq; },
+    clearInterval(id) { timers.delete(id); }
+  };
+  const start = seconds => scheduleRecovery(seconds, () => count++, clock);
+  const stop = start(60);
+  assert.equal(timers.get(1).ms, 60000);
+  timers.get(1).fn();
+  stop();
+  const reset = start(15);
+  assert.equal(timers.size, 1);
+  assert.equal(timers.get(2).ms, 15000);
+  timers.get(2).fn();
+  reset();
+  assert.equal(count, 2);
+  assert.equal(timers.size, 0);
+});
+
+test('自动保存跨编码分块保持全部 RGBA 字节和原始 Base64 格式', async () => {
+  const doc = d.createEmptyDocument('分块', 257, 129);
+  const layer = doc.layers[0];
+  for (let i = 0; i < layer.rgba.length; i++) layer.rgba[i] = (i * 13 + (i >>> 9)) % 256;
+  const session = new DocumentSessions().get(doc.id);
+  let text;
+  await session.recovery.update(doc, 0, async value => { text = value; });
+  assert.equal(JSON.parse(text).layers[0].rgba, Buffer.from(layer.rgba).toString('base64'));
+  assert.deepEqual(deserializeDocument(text).layers[0].rgba, layer.rgba);
+  assert.ok(session.recovery.savedAt);
+  await session.recovery.discard(async () => {});
+  assert.equal(session.recovery.savedAt, null);
 });

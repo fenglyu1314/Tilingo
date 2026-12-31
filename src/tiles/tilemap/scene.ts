@@ -16,6 +16,15 @@ export interface TileQuad {
   m: [number, number, number, number] | null;
 }
 
+/** 仅传递定位时的邻块 ID。像素始终从编辑中的画布读取。 */
+export function neighborhood(grid: ResolvedGrid, ids: Id[], x: number, y: number): (Id | null)[] {
+  return Array.from({ length: 9 }, (_, i) => {
+    const col = x + i % 3 - 1, row = y + Math.floor(i / 3) - 1;
+    if (col < 0 || row < 0 || col >= grid.width || row >= grid.height) return null;
+    return ids[grid.tiles[row * grid.width + col]] ?? null;
+  });
+}
+
 export function hitSource(quads: TileQuad[], x: number, y: number) {
   for (let i = quads.length - 1; i >= 0; i--) {
     const q = quads[i];

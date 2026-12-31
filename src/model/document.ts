@@ -386,7 +386,11 @@ export function clearPixels(layer: PixelLayer, mask?: PixelWriteMask): number {
   return changed;
 }
 
-/** 按像素 mask 直接覆盖目标像素 RGBA（含 alpha） */
+/** 将平铺区的整数坐标映射到原图，包括负方向的副本。 */
+export function wrapPixel(value: number, size: number) {
+  return ((value % size) + size) % size;
+}
+
 export function stampBrush(
   layer: PixelLayer,
   cx: number,
@@ -396,9 +400,13 @@ export function stampBrush(
   erase: boolean,
   shape: BrushShape = 'square',
   mask?: PixelWriteMask,
+  wrap = false,
 ): void {
   for (const cell of brushMask(shape, size)) {
-    writePixel(layer, cx + cell.dx, cy + cell.dy, color, erase, mask);
+    const x = cx + cell.dx, y = cy + cell.dy;
+    // 先映射到实际像素，再进行选区判断，保留跨边界笔刷的形状。
+    writePixel(layer, wrap ? wrapPixel(x, layer.width) : x,
+      wrap ? wrapPixel(y, layer.height) : y, color, erase, mask);
   }
 }
 
@@ -413,6 +421,7 @@ export function drawLine(
   size = 1,
   shape: BrushShape = 'square',
   mask?: PixelWriteMask,
+  wrap = false,
 ): void {
   let dx = Math.abs(x1 - x0);
   let dy = Math.abs(y1 - y0);
@@ -422,7 +431,7 @@ export function drawLine(
   let x = x0;
   let y = y0;
   for (;;) {
-    stampBrush(layer, x, y, size, color, erase, shape, mask);
+    stampBrush(layer, x, y, size, color, erase, shape, mask, wrap);
     if (x === x1 && y === y1) break;
     const e2 = 2 * err;
     if (e2 > -dy) { err -= dy; x += sx; }
