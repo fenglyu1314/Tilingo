@@ -67,3 +67,9 @@ export async function openTemplatesWindow(): Promise<void> {
   if (!isTauri()) return;
   await invoke<void>('open_templates_window');
 }
+
+/** 模板窗口确认没有待保存的修改后才调用，避免再次触发系统关闭请求。 */
+export async function closeTemplatesWindow(closeMain = false): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>('close_templates_window', { closeMain });
+}

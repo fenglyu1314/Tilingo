@@ -816,15 +816,34 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn open_templates_window(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("templates") {
+        window.unminimize().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
     WebviewWindowBuilder::new(&app, "templates", WebviewUrl::App("templates.html".into()))
         .title("Tilingo - 模板管理")
-        .inner_size(760.0, 560.0)
+        .inner_size(1000.0, 680.0)
         .min_inner_size(560.0, 420.0)
+        // Windows 下需让 WebView2 原生处理 HTML5 文件拖放。
+        .disable_drag_drop_handler()
         .build()
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 仅在模板前端确认可关闭后销毁，避免再次触发 CloseRequested。
+#[tauri::command]
+async fn close_templates_window(app: AppHandle, close_main: bool) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("templates") {
+        window.destroy().map_err(|e| e.to_string())?;
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        if close_main {
+            return main.close().map_err(|e| e.to_string());
+        }
+        main.unminimize().map_err(|e| e.to_string())?;
+        main.set_focus().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1390,6 +1409,29 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            // 主窗口销毁会退出整个应用，先让模板窗口检查草稿和正在进行的保存。
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if let Some(templates) = window.app_handle().get_webview_window("templates") {
+                        api.prevent_close();
+                        let _ = templates.unminimize();
+                        let _ = templates.set_focus();
+                        let _ = window.app_handle().emit_to("templates", "templates://close-request", true);
+                    }
+                }
+            }
+            if window.label() == "templates" {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.app_handle().emit_to("templates", "templates://close-request", false);
+                    }
+                    WindowEvent::Destroyed => {
+                        let _ = window.app_handle().emit_to("main", "templates://closed", ());
+                    }
+                    _ => {}
+                }
+            }
             // 浮动面板窗口销毁时通知主窗口，由主窗口判定是已停靠还是被关闭（D-025）
             if let Some(panel) = window.label().strip_prefix("panel-") {
                 match event {
@@ -1420,6 +1462,7 @@ pub fn run() {
             open_preview_window,
             open_settings_window,
             open_templates_window,
+            close_templates_window,
             set_main_title,
             open_panel_window,
             close_panel_window,

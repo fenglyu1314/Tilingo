@@ -757,10 +757,7 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .peering-region.reduced { fill-opacity: 0.18; stroke-opacity: 0.35; }
 .peering-region:hover { fill-opacity: 0.85; stroke-opacity: 1; }
 
-/* 模板管理独立窗口 */
-.template-slot-list { display: flex; flex-direction: column; gap: 4px; }
-.template-slot-row { display: flex; align-items: center; gap: 6px; font-size: 11px; }
-.template-preview-canvas { width: 224px; height: auto; border: 1px solid var(--border-strong); image-rendering: pixelated; }
+/* 新建 Tile：模板选择与映射 */
 .template-select-row { display: flex; gap: 6px; align-items: center; }
 .template-select-row select { flex: 1; }
 .template-mapping-list { display: flex; flex-direction: column; gap: 5px; padding: 6px 0; }

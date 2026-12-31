@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { emitTo, listen } from '@tauri-apps/api/event';
 import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
 import { isTauri, loadDocument, loadTemplateLibrary, openTemplatesWindow, readClipboardMarker, saveDocument, writeClipboardPixels } from './ipc/commands';
 import {
@@ -306,6 +306,8 @@ export default function App() {
   const [paintState, setPaintState] = useState<TileTerrainPaint>({ active: false, brush: 0 });
   /** 模板库（自带槽位与邻接位数据，由模板管理窗口维护） */
   const [templates, setTemplates] = useState<TileTemplate[]>(() => createBuiltinTemplates());
+  /** 仅从新建 Tile 进入管理器时保留该次对话框的选中回调。 */
+  const templateTargetRef = useRef<((id: string) => void) | null>(null);
   const paintStrokeRef = useRef<CanvasDocument | null>(null);
   const paintStrokePushedRef = useRef(false);
   /** Tile 单独编辑模式（D-030）：非空时视口只编辑该 Tile，父画布淡化为背景 */
@@ -2563,25 +2565,75 @@ export default function App() {
     return () => { cancelled = true; };
   }, [applySettings]);
 
-  // 模板库由模板管理窗口写入 templates.json，主窗口监听变更后刷新
+  const syncTemplateContext = useCallback(() => {
+    if (!isTauri()) return;
+    void emitTo('templates', 'templates://context', templateTargetRef.current !== null)
+      .catch((err) => setStatus(`同步模板入口失败：${String(err)}`));
+  }, []);
+
+  async function handleManageTemplates(selectTemplate: ((id: string) => void) | null) {
+    templateTargetRef.current = selectTemplate;
+    try {
+      await openTemplatesWindow();
+      syncTemplateContext(); // 已打开的窗口不会再发 ready
+    } catch (err) {
+      templateTargetRef.current = null;
+      setStatus(`打开模板管理失败：${String(err)}`);
+    }
+  }
+
+  useLayoutEffect(() => {
+    if (dialog === 'new-tile' || !templateTargetRef.current) return;
+    templateTargetRef.current = null;
+    syncTemplateContext();
+  }, [dialog, syncTemplateContext]);
+
+  // 使用时也从磁盘同步，不能假设保存通知已送达或之前的刷新已完成。
   useEffect(() => {
-    const refresh = async () => {
+    if (!isTauri()) return;
+    let revision = 0;
+    const refresh = async (useId?: string) => {
+      const target = templateTargetRef.current;
+      if (useId !== undefined && !target) { syncTemplateContext(); return; }
+      const request = ++revision;
       try {
         const text = await loadTemplateLibrary();
-        if (!text) return;
-        const parsed = JSON.parse(text) as TemplateLibraryFile;
-        if (parsed?.version === TEMPLATE_FILE_VERSION && Array.isArray(parsed.templates)) {
-          const next = parsed.templates.map(deserializeTemplate);
-          if (next.length) setTemplates(next);
+        if (request !== revision) return;
+        let next: TileTemplate[];
+        if (text === null) {
+          next = createBuiltinTemplates();
+        } else {
+          const parsed = JSON.parse(text) as TemplateLibraryFile;
+          if (parsed?.version !== TEMPLATE_FILE_VERSION || !Array.isArray(parsed.templates)) throw new Error('模板库格式不支持');
+          next = parsed.templates.map(deserializeTemplate);
         }
-      } catch { /* 模板库损坏时保留内置模板 */ }
+        setTemplates(next);
+        if (useId === undefined || !target || target !== templateTargetRef.current) return;
+        if (!next.some((t) => t.id === useId)) throw new Error('所选模板已不存在');
+        target(useId);
+        await emitTo('templates', 'templates://close-request');
+      } catch (err) {
+        if (request !== revision) return;
+        const message = `同步模板失败：${String(err)}`;
+        setStatus(message);
+        if (useId !== undefined && target === templateTargetRef.current) {
+          void emitTo('templates', 'templates://use-error', message).catch(() => {});
+        }
+      }
     };
     void refresh();
-    if (!isTauri()) return;
-    let unlisten: (() => void) | null = null;
-    void listen('templates://changed', () => { void refresh(); }).then((fn) => { unlisten = fn; });
-    return () => unlisten?.();
-  }, []);
+    const listeners = [
+      listen('templates://ready', syncTemplateContext),
+      listen('templates://changed', () => { void refresh(); }),
+      listen<string>('templates://use', (event) => { void refresh(event.payload); }),
+      listen('templates://closed', () => { templateTargetRef.current = null; }),
+    ];
+    void Promise.all(listeners).catch((err) => setStatus(`模板窗口通信失败：${String(err)}`));
+    return () => {
+      revision++;
+      listeners.forEach((listener) => { void listener.then((unlisten) => unlisten(), () => {}); });
+    };
+  }, [syncTemplateContext]);
 
   // 首选项窗口就绪时回推当前设置与快捷键；收到修改时即时生效
   useEffect(() => {
@@ -2681,7 +2733,7 @@ export default function App() {
       label: '瓦片',
       items: [
         { label: '地形集设置…', action: handleManageTerrainSet, disabled: !doc },
-        { label: '模板管理…', action: () => void openTemplatesWindow() },
+        { label: '模板管理…', action: () => void handleManageTemplates(null) },
         { label: '+ 新建 Tile', action: handleAddBlankTile, disabled: !doc },
         { label: '从模板创建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
         isolatedTile
@@ -2978,7 +3030,7 @@ export default function App() {
           defaultName={newTileName}
           onSave={handleCreateTile}
           onCancel={() => setDialog(null)}
-          onManageTemplates={() => void openTemplatesWindow()}
+          onManageTemplates={handleManageTemplates}
         />
       )}
       {dialog === 'terrain-set' && doc && (

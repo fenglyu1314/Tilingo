@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { TerrainSetDef } from '../../types';
 import type { TerrainId } from '../../tiles/autotile/model';
 import { AUTOTILE_MODE_LABELS } from '../../tiles/autotile/model';
@@ -18,7 +18,7 @@ export interface NewTileDialogProps {
   defaultName: string;
   onSave: (result: NewTileResult) => void;
   onCancel: () => void;
-  onManageTemplates: () => void;
+  onManageTemplates: (selectTemplate: (id: string) => void) => void;
 }
 
 /** 模板预览（最近邻缩放） */
@@ -29,7 +29,7 @@ function TemplatePreview({ drafts }: { drafts: TileDraft[] }) {
     const c = ref.current;
     const ctx = c?.getContext('2d');
     if (!c || !ctx) return;
-    c.width = cell * 4;
+    c.width = cell * Math.min(4, drafts.length);
     c.height = cell * Math.ceil(Math.min(drafts.length, 16) / 4);
     ctx.clearRect(0, 0, c.width, c.height);
     ctx.imageSmoothingEnabled = false;
@@ -61,13 +61,15 @@ export function NewTileDialog(props: NewTileDialogProps) {
   const [error, setError] = useState('');
   const set = props.terrainSet;
   const template = props.templates.find((t) => t.id === templateId) ?? props.templates[0] ?? null;
-  const [mapping, setMapping] = useState<Record<string, TerrainId>>(() =>
-    template && set ? defaultMapping(template, set) : {},
-  );
+  const [mapping, setMapping] = useState<Record<string, TerrainId> | null>(null);
+  const manageTemplates = () => props.onManageTemplates(setTemplateId);
 
-  const effectiveMapping = template && set
-    ? Object.fromEntries(template.slots.map((s) => [s.key, mapping[s.key] ?? defaultMapping(template, set)[s.key]]))
-    : mapping;
+  // 下拉切换、管理器回传及删除后的自动回退都只重置槽位，不改变名称前缀。
+  useLayoutEffect(() => {
+    setMapping(null);
+    setError('');
+  }, [template?.id]);
+  const effectiveMapping = template && set ? { ...defaultMapping(template, set), ...mapping } : {};
 
   const drafts = template && set
     ? instantiateTemplate(template, set, effectiveMapping, set.tileWidth, set.tileHeight, name)
@@ -91,7 +93,7 @@ export function NewTileDialog(props: NewTileDialogProps) {
         ) : !props.templates.length ? (
           <div className="empty-template">
             <p>模板库为空，请先创建模板。</p>
-            <button type="button" className="primary" onClick={props.onManageTemplates}>模板管理…</button>
+            <button type="button" className="primary" onClick={manageTemplates}>模板管理…</button>
           </div>
         ) : (
           <>
@@ -103,15 +105,10 @@ export function NewTileDialog(props: NewTileDialogProps) {
               <label className="modal-field">
                 <span>模板</span>
                 <span className="template-select-row">
-                  <select value={template?.id ?? ''} onChange={(e) => {
-                    setTemplateId(e.target.value);
-                    const next = props.templates.find((t) => t.id === e.target.value);
-                    if (next && set) setMapping(defaultMapping(next, set));
-                    setError('');
-                  }}>
+                  <select value={template?.id ?? ''} onChange={(e) => setTemplateId(e.target.value)}>
                     {props.templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                   </select>
-                  <button type="button" className="small-btn" onClick={props.onManageTemplates}>模板管理…</button>
+                  <button type="button" className="small-btn" onClick={manageTemplates}>模板管理…</button>
                 </span>
                 {template && <span className="hint">{template.slots.length} 个地形槽位 · {template.tiles.length} 张</span>}
               </label>
@@ -140,12 +137,12 @@ export function NewTileDialog(props: NewTileDialogProps) {
             )}
             {drafts.length > 0 && <TemplatePreview drafts={drafts} />}
             {error && <div className="modal-error">{error}</div>}
-            <div className="modal-actions">
-              <button type="button" onClick={props.onCancel}>取消</button>
-              <button type="button" className="primary" onClick={confirm}>创建 {drafts.length} 张</button>
-            </div>
           </>
         )}
+        <div className="modal-actions">
+          <button type="button" onClick={props.onCancel}>取消</button>
+          {template && set && <button type="button" className="primary" onClick={confirm}>创建 {drafts.length} 张</button>}
+        </div>
       </div>
     </div>
   );

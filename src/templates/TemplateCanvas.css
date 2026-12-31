@@ -1,0 +1,64 @@
+.tc-root {
+  display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0;
+  color: var(--text); user-select: none;
+}
+.tc-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 5px 6px;
+  background: var(--bg-bar-alt); border-bottom: 1px solid var(--border);
+}
+.tc-group { display: flex; align-items: center; gap: 2px; white-space: nowrap; }
+.tc-group button { height: 23px; padding: 0 5px; background: transparent; border-color: transparent; }
+.tc-group button[aria-pressed='true'] { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+.tc-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 5px 6px; border-bottom: 1px solid var(--border); background: var(--bg-bar); }
+.tc-tools .tc-group button { display: inline-flex; align-items: center; gap: 4px; padding-inline: 5px; }
+.tc-tools .tc-brush i { width: 13px; height: 13px; border-radius: 2px; border: 1px solid var(--border-strong); }
+.tc-tools .tc-history { margin-left: auto; }
+.tc-stage:focus { outline: none; }
+.tc-paint .tc-tile { cursor: crosshair; }
+.tc-targets { position: absolute; inset: 0; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.tc-targets > i:hover { outline: 2px solid white; outline-offset: -2px; box-shadow: inset 0 0 0 3px #111; background: color-mix(in srgb, currentColor 32%, transparent); }
+.tc-paint .tc-tile:hover::after { outline: none; }
+.tc-zoom { margin-left: auto; }
+.tc-zoom button { background: var(--control); border-color: var(--border-strong); min-width: 23px; }
+.tc-zoom span { min-width: 44px; text-align: center; color: var(--text-subtle); }
+.tc-thumb { flex: none; display: inline-grid; place-items: center; vertical-align: middle; }
+.tc-stage {
+  position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden;
+  isolation: isolate; touch-action: none; background: var(--canvas-bg);
+}
+.tc-sheet { position: absolute; box-shadow: 0 0 0 1px var(--border-strong); }
+.tc-sheet.alpha-checker {
+  --alpha-checker-a: var(--checker-a); --alpha-checker-b: var(--checker-b);
+  background-size: var(--checker-size) var(--checker-size);
+}
+.tc-pixels { display: block; width: 100%; height: 100%; image-rendering: pixelated; pointer-events: none; }
+.tc-sheet .tc-tile, .tc-sheet .tc-tile:hover:not(:disabled) {
+  position: absolute; padding: 0; border: none; border-radius: 0; overflow: hidden;
+  background: transparent; line-height: 1; opacity: 1;
+}
+.tc-tile::after { content: ''; position: absolute; inset: 0; pointer-events: none; }
+.tc-grid::after { box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.32); }
+.tc-grid.tc-cut::after { border: 1px dashed white; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.7); }
+.tc-tile.tc-match::after { border: 2px solid var(--select); box-shadow: inset 0 0 0 1px #111; }
+.tc-tile:hover::after, .tc-tile:focus-visible::after { outline: 1px solid white; outline-offset: -3px; }
+.tc-tile[aria-pressed='true']::after {
+  border: 2px solid var(--accent); box-shadow: inset 0 0 0 1px #111;
+}
+.tc-tile.tc-match[aria-pressed='true']::after { box-shadow: inset 0 0 0 2px var(--select); }
+.tc-corners {
+  position: absolute; inset: 0; display: grid; grid-template-columns: 50% 50%; grid-template-rows: 50% 50%;
+  font: bold 14px/1 Consolas, monospace; color: white; text-shadow: 0 1px 2px black, 0 0 2px black;
+}
+.tc-corners > span { display: grid; place-items: center; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14); }
+.tc-corners > span[aria-hidden='true'] { visibility: hidden; }
+.tc-markers { inset: 4px; justify-content: space-between; align-content: space-between; font-size: 12px;
+  grid-template-columns: repeat(2, min(40%, 19px)); grid-template-rows: repeat(2, min(40%, 19px)); }
+.tc-markers > span { border-radius: 2px; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.65); }
+.tc-corners > .tc-hit { box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 3px #111; }
+.tc-number {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  padding: 2px 4px; background: rgba(0, 0, 0, 0.76); border-radius: 3px; color: white; font-size: 11px;
+}
+.tc-picking { cursor: crosshair; }
+.tc-picking .tc-tile { pointer-events: none; }
+.tc-picking .tc-tile:not(.tc-grid)::after, .tc-picking .tc-corners { display: none; }
