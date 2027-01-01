@@ -449,3 +449,27 @@ test('吸管按画布层序采样重叠 Tile，子参考层只在单独编辑中
     assert.deepEqual(d.sampleCanvasColor(doc, i % 3, Math.floor(i / 3), all), Array.from(composite.slice(i * 4, i * 4 + 4)));
   }
 });
+
+test('文件快捷键区分保存和另存为，保留已自定义的同组组合键', () => {
+  const sc = require('./src/ipc/shortcuts.ts');
+  const defaults = sc.resolveShortcuts({});
+  const keys = { 'file.new': 'Ctrl+N', 'file.open': 'Ctrl+O', 'edit.save': 'Ctrl+S',
+    'file.saveAs': 'Ctrl+Shift+S', 'file.close': 'Ctrl+W', 'file.exportPng': 'Ctrl+Shift+E' };
+  for (const [id, key] of Object.entries(keys)) {
+    assert.equal(defaults[id], key);
+    assert.deepEqual(sc.findConflicts(defaults, id, key), []);
+    assert.equal(sc.commandBindingFromEvent({ code: 'Key' + key.at(-1), ctrlKey: true, shiftKey: key.includes('Shift') }), key);
+  }
+  const saved = sc.resolveShortcuts({ 'tool.brush': 'Ctrl+Shift+S', 'file.new': null });
+  assert.equal(saved['tool.brush'], 'Ctrl+Shift+S');
+  assert.equal(saved['file.saveAs'], null);
+  assert.equal(saved['file.new'], null);
+  assert.deepEqual(sc.resolveShortcuts(sc.diffShortcuts(saved)), saved);
+});
+
+test('工程拖放按 Windows 路径去重，只打开 .tilingo 并保留首次出现的顺序', () => {
+  const { droppedProjects } = require('./src/ipc/commands.ts');
+  const paths = ['D:/拼格/森林.TILINGO', 'D:/a.png', 'd:\\拼格\\森林.tilingo', 'D:/草地 + #.tilingo', 'D:/bad.tilingo.json'];
+  assert.deepEqual(droppedProjects(paths), [paths[0], paths[3]]);
+  assert.deepEqual(droppedProjects(['D:/x.json', 'D:/a.png']), []);
+});

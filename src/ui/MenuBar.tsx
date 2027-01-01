@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 
 export interface MenuItem {
   label: string;
+  shortcut?: string;
   action?: () => void;
   disabled?: boolean;
   divider?: boolean;
@@ -45,6 +46,7 @@ export function MenuBar({ groups }: { groups: MenuGroup[] }) {
                     onClick={() => { setOpen(null); item.action?.(); }}
                   >
                     {item.label}
+                    {item.shortcut && <kbd>{item.shortcut}</kbd>}
                   </button>
                 ))}
               </div>

@@ -45,6 +45,20 @@ export async function savePng(path: string, rgba: Uint8ClampedArray, width: numb
   return target;
 }
 
+export function projectPathKey(path: string): string {
+  return path.replaceAll('/', '\\').toLowerCase();
+}
+
+export function droppedProjects(paths: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return paths.filter(path => {
+    const key = projectPathKey(path);
+    if (!key.endsWith('.tilingo') || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export async function loadDocument(path: string): Promise<Uint8Array> {
   if (isTauri()) {
     return new Uint8Array(await invoke<ArrayBuffer>('load_document', { path }));

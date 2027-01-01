@@ -51,6 +51,15 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; overflow: hidden; }
+.project-drop {
+  position: fixed; inset: 8px; z-index: 120; pointer-events: none;
+  display: grid; place-items: center; border: 2px dashed var(--accent);
+  border-radius: 6px; background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.project-drop span {
+  padding: 12px 20px; border: 1px solid var(--accent); border-radius: 6px;
+  background: var(--surface); color: var(--text); font-size: 14px;
+}
 .app { display: flex; flex-direction: column; height: 100vh; background: var(--bg); color: var(--text); }
 .mono { font-family: Consolas, 'Cascadia Mono', monospace; font-variant-numeric: tabular-nums; }
 .hint { color: var(--text-muted); font-size: 11px; }
@@ -88,6 +97,9 @@ select:disabled { opacity: 0.6; }
   box-shadow: 0 8px 24px rgba(0,0,0,0.45); padding: 4px;
 }
 .menu-dropdown button { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 2px; padding: 5px 9px; }
+.menu-dropdown:has(kbd) { width: max-content; }
+.menu-dropdown button:has(kbd) { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.menu-dropdown kbd { color: var(--text-muted); font: inherit; font-size: 11px; }
 .menu-dropdown button:hover:not(:disabled) { background: var(--hover); }
 .menu-divider { height: 1px; background: var(--border); margin: 4px 2px; }
 
@@ -563,6 +575,7 @@ body.eyedropper-active, body.eyedropper-active * { cursor: crosshair !important;
 .empty-workspace { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--text-muted); }
 .empty-workspace-title { font-size: 26px; font-weight: 600; color: var(--text); letter-spacing: 2px; }
 .empty-workspace p { margin: 0; }
+.workspace-actions { display: flex; align-items: center; gap: 8px; }
 button.primary { background: var(--accent); border-color: var(--accent-hover); color: var(--text-on-accent); font-weight: 600; }
 button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 

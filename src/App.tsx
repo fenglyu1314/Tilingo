@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { EditorPanel, supportsTempPicker, TILE_DIRECT_WRITE_NOTICE, type HoverInfo, type StrokeColorSource, type StrokeTarget, type ViewCommand } from './editor/EditorPanel';
-import { chooseFile, isTauri, loadDocument, loadTemplateLibraryModels, openTemplatesWindow, readClipboardMarker, saveDocument, savePng, writeClipboardPixels } from './ipc/commands';
+import { chooseFile, droppedProjects, projectPathKey, isTauri, loadDocument, loadTemplateLibraryModels, openTemplatesWindow, readClipboardMarker, saveDocument, savePng, writeClipboardPixels } from './ipc/commands';
 import {
   bytesToBase64,
   deserializeTilemaps,
@@ -2201,8 +2202,11 @@ export default function App() {
   }
 
   function pathOwner(path: string) {
-    const key = path.toLowerCase();
-    return documentsRef.current.find(d => sessions.get(d.id).path?.toLowerCase() === key);
+    const key = projectPathKey(path);
+    return documentsRef.current.find(d => {
+      const current = sessions.get(d.id).path;
+      return current && projectPathKey(current) === key;
+    });
   }
 
   async function handleSave(asCopy = false, id = docRef.current?.id): Promise<boolean> {
@@ -2241,31 +2245,6 @@ export default function App() {
       return false;
     } finally {
       session.saving = false;
-    }
-  }
-
-  async function handleLoad() {
-    if (transformRef.current) { showNotice('请先确认或取消变换'); return; }
-    try {
-      const path = await chooseFile('open');
-      if (!path) return;
-      if (pathOwner(path)) { showNotice('此文件已打开'); return; }
-      const loaded = deserializeDocument(await loadDocument(path));
-      if (pathOwner(path)) { showNotice('此文件已打开'); return; }
-      if (transformRef.current || strokeRef.current) { showNotice('请先完成当前编辑'); return; }
-      loaded.id = newId();
-      loaded.savePath = path;
-      exitTransientStates('commit');
-      sessions.get(loaded.id).markSaved(path, 0);
-      setDocuments(prev => [...prev, loaded]);
-      setActiveDocId(loaded.id);
-      setActiveLayerId(loaded.layers.at(-1)?.id ?? null);
-      setActiveTileId(null);
-      setActiveTileLayerId(null);
-      broadcastTiles(loaded);
-      setStatus('已打开 ' + path);
-    } catch (error) {
-      showNotice('打开失败 · ' + String(error));
     }
   }
 
@@ -2329,6 +2308,103 @@ export default function App() {
   }
 
   const removing = useRef(new Set<Id>());
+  function activateCanvas(target: CanvasDocument) {
+    if (target.id === docRef.current?.id) return;
+    if (transformRef.current) { showNotice('请先确认或取消自由变换'); return; }
+    exitTransientStates('commit');
+    setActiveDocId(target.id);
+    setActiveLayerId(sessions.get(target.id).activeLayer ?? target.layers.at(-1)?.id ?? null);
+    setActiveTileId(null);
+    setActiveTileLayerId(null);
+    refreshHistory();
+    broadcastTiles(target);
+  }
+
+  const opening = useRef(false);
+  const [dropCount, setDropCount] = useState(0);
+  const openState = useRef({ blocked: false, activateCanvas });
+  openState.current = {
+    blocked: !!(dialog || paletteDialog || closing || candidates.length || recovering),
+    activateCanvas,
+  };
+  function canOpenProjects() {
+    if (openState.current.blocked || removing.current.size) return false;
+    if (transformRef.current || strokeRef.current || movingRef.current || paintStrokeRef.current) {
+      showNotice('请先完成当前编辑再打开画布');
+      return false;
+    }
+    return true;
+  }
+
+  async function handleLoad(dropped?: string[]) {
+    if (opening.current) { showNotice('正在打开工程，请稍候'); return; }
+    if (!canOpenProjects()) return;
+    opening.current = true;
+    try {
+      const paths = dropped ?? [await chooseFile('open')];
+      const loaded: CanvasDocument[] = [];
+      const failed: string[] = [];
+      let target: CanvasDocument | undefined;
+      for (const path of paths) {
+        if (!path || !canOpenProjects()) return;
+        const existing = pathOwner(path);
+        if (existing) { target = existing; continue; }
+        try {
+          const canvas = deserializeDocument(await loadDocument(path));
+          if (!canOpenProjects()) return;
+          const owner = pathOwner(path);
+          if (owner) { target = owner; continue; }
+          canvas.id = newId();
+          canvas.savePath = path;
+          loaded.push(canvas);
+          target = canvas;
+        } catch (error) {
+          failed.push((path.split(/[\\/]/).pop() ?? path) + ' · ' + String(error));
+        }
+      }
+      if (!canOpenProjects()) return;
+      for (const canvas of loaded) sessions.get(canvas.id).markSaved(canvas.savePath, 0);
+      if (loaded.length) setDocuments(prev => [...prev, ...loaded]);
+      if (target) {
+        openState.current.activateCanvas(target);
+        setStatus(loaded.length > 1 ? `已打开 ${loaded.length} 个画布` :
+          loaded.length ? '已打开 ' + loaded[0].savePath : '画布已打开 · ' + target.name);
+      }
+      if (failed.length) showNotice(`${failed.length} 个工程打开失败 · ${failed[0]}`);
+    } catch (error) {
+      showNotice('打开失败 · ' + String(error));
+    } finally {
+      opening.current = false;
+    }
+  }
+
+  // 主窗口只注册一次原生文件拖放监听，使用最新会话处理异步事件。
+  const dropHandler = useRef(handleLoad);
+  dropHandler.current = handleLoad;
+  useEffect(() => {
+    if (!isTauri()) return;
+    let live = true;
+    const subscription = getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (!live || payload.type === 'over') return;
+      if (payload.type === 'leave') { setDropCount(0); return; }
+      const projects = droppedProjects(payload.paths);
+      if (payload.type === 'enter') {
+        setDropCount(openState.current.blocked || opening.current ? 0 : projects.length);
+        return;
+      }
+      setDropCount(0);
+      if (projects.length) void dropHandler.current(projects);
+    });
+    void subscription.catch(error => {
+      if (live) showNotice('工程拖放不可用 · ' + String(error));
+    });
+    return () => {
+      live = false;
+      void subscription.then(dispose => dispose()).catch(() => {});
+    };
+  }, []);
+
+
   const autoSaving = useRef(false);
   const autoSave = useRef(async () => {});
   autoSave.current = async () => {
@@ -2389,6 +2465,7 @@ export default function App() {
 
   const requestClose = (id?: Id) => {
     if (closing || recovering || removing.current.size) return;
+    if (opening.current) { showNotice('请等待工程打开完成'); return; }
     if (strokeRef.current || movingRef.current || documents.some(d => sessions.get(d.id).saving)) {
       showNotice('请等待当前绘制或保存结束');
       return;
@@ -2431,6 +2508,21 @@ export default function App() {
       setCloseBusy(false);
     }
   }
+
+  function newCanvas() {
+    if (transformRef.current) { showNotice('请先确认或取消自由变换'); return; }
+    setDialogError('');
+    setDialog('new-canvas');
+  }
+
+  const fileCommands = {
+    'file.new': newCanvas,
+    'file.open': () => void handleLoad(),
+    'edit.save': () => void handleSave(),
+    'file.saveAs': () => void handleSave(true),
+    'file.exportPng': () => void handleExportPng(),
+    'file.close': () => { if (doc) requestClose(doc.id); },
+  } satisfies Partial<Record<ShortcutId, () => void>>;
 
   async function handleExportPng() {
     // 导出所见即所得：未提交的变换与悬浮像素先写入再导出
@@ -2492,14 +2584,27 @@ export default function App() {
       // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
       if (e.key === 'Alt') e.preventDefault();
       const target = e.target as HTMLElement | null;
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (dialog || paletteDialog || e.isComposing || target?.isContentEditable ||
+          (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
       const sc = shortcutsRef.current;
+      const cmd = commandBindingFromEvent(e);
+      const is = (id: ShortcutId) => !!cmd && cmd === sc[id];
+      const fileCommand = (Object.keys(fileCommands) as (keyof typeof fileCommands)[]).find(is);
+      if (fileCommand) {
+        e.preventDefault();
+        if (e.repeat || removing.current.size || opening.current) return;
+        if (!docRef.current && fileCommand !== 'file.new' && fileCommand !== 'file.open') return;
+        if (strokeRef.current || movingRef.current || paintStrokeRef.current) {
+          showNotice('请先完成当前编辑');
+          return;
+        }
+        fileCommands[fileCommand]();
+        return;
+      }
       // 临时抓手按住键（D-033，默认空格）：变换中或无画布时也保持平移响应
       const pan = sc['hold.pan'];
       if (pan && !nativeManaged(pan) && holdBindingFromEvent(e) === pan) { e.preventDefault(); setSpaceHeld(true); }
       if (!docRef.current) return;
-      const cmd = commandBindingFromEvent(e);
-      const is = (id: ShortcutId) => !!cmd && cmd === sc[id];
       if (transformRef.current) {
         // 保存时提交当前变换，撤销或切换工具时取消。
         const toolKeys: [ShortcutId, EditorTool][] = [
@@ -2507,8 +2612,7 @@ export default function App() {
           ['tool.brush', 'brush'], ['tool.line', 'line'], ['tool.eraser', 'eraser'], ['tool.picker', 'picker'],
         ];
         const toolHit = toolKeys.find(([id]) => is(id));
-        if (is('edit.save')) { e.preventDefault(); void handleSave(); }
-        else if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
+        if (is('transform.commit')) { e.preventDefault(); commitTransform(); }
         else if (is('transform.cancel') || is('edit.undo')) { e.preventDefault(); cancelTransform(); }
         else if (is('edit.deletePixels')) { e.preventDefault(); dropTransform(); setStatus('已删除浮动内容'); }
         else if (toolHit) { e.preventDefault(); handleSelectTool(toolHit[1]); }
@@ -2536,7 +2640,6 @@ export default function App() {
       else if (is('edit.pasteInPlace')) { pasteInPlaceGuardRef.current = Date.now(); pasteFromClipboard(true); }
       else if (is('edit.undo')) { handleUndo(); keepTempSelect = true; }
       else if (is('edit.redo')) { handleRedo(); keepTempSelect = true; }
-      else if (is('edit.save')) { void handleSave(); keepTempSelect = true; }
       else if (is('edit.selectAll')) handleSelectAll();
       else if (is('edit.deselect')) handleDeselect();
       else if (is('edit.escape')) {
@@ -3007,14 +3110,16 @@ export default function App() {
     {
       label: '文件',
       items: [
-        { label: '新建画布…', action: () => { setDialogError(''); setDialog('new-canvas'); } },
-        { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
-        { label: `保存画布  ${keyLabel('edit.save')}`, action: () => void handleSave(), disabled: !doc },
-        { label: '画布另存为…', action: () => void handleSave(true), disabled: !doc },
-        { label: '打开画布…', action: () => void handleLoad() },
-        { label: '导出 PNG（按画布尺寸）', action: () => void handleExportPng(), disabled: !doc },
+        { label: '新建画布…', shortcut: keyLabel('file.new'), action: fileCommands['file.new'] },
+        { label: '打开画布…', shortcut: keyLabel('file.open'), action: fileCommands['file.open'] },
         { label: 'divider', divider: true },
-        { label: '关闭当前画布', action: () => doc && requestClose(doc.id), disabled: !doc },
+        { label: '保存画布', shortcut: keyLabel('edit.save'), action: fileCommands['edit.save'], disabled: !doc },
+        { label: '画布另存为…', shortcut: keyLabel('file.saveAs'), action: fileCommands['file.saveAs'], disabled: !doc },
+        { label: 'divider', divider: true },
+        { label: '导入参考图…', action: () => fileInputRef.current?.click(), disabled: !doc },
+        { label: '导出 PNG（按画布尺寸）', shortcut: keyLabel('file.exportPng'), action: fileCommands['file.exportPng'], disabled: !doc },
+        { label: 'divider', divider: true },
+        { label: '关闭当前画布', shortcut: keyLabel('file.close'), action: fileCommands['file.close'], disabled: !doc },
       ],
     },
     {
@@ -3101,6 +3206,9 @@ export default function App() {
 
   return (
     <div className="app">
+      {dropCount > 0 && <div className="project-drop" role="status">
+        <span>松开以打开 {dropCount} 个 .tilingo 工程</span>
+      </div>}
       {!!candidates.length && (
         <dialog ref={recoveryDialog} className="save-dialog recovery-dialog" aria-labelledby="recovery-title"
           onCancel={e => { e.preventDefault(); if (!recovering) setCandidates([]); }}>
@@ -3191,22 +3299,11 @@ export default function App() {
           <div className="doc-tabs">
             {documents.map((d) => (
               <div key={d.id} className={`canvas-tab ${d.id === activeDocId ? 'active' : ''}`}>
-                <button type="button" className="tab-label" onClick={() => {
-                  // 点击当前标签不算切换，避免误清理会话与撤销历史
-                  if (d.id === activeDocId) return;
-                  if (transformRef.current) { showNotice('请先确认或取消自由变换'); return; }
-                  exitTransientStates('commit');
-                  setActiveDocId(d.id);
-                  setActiveLayerId(sessions.get(d.id).activeLayer ?? d.layers.at(-1)?.id ?? null);
-                  setActiveTileId(null);
-                  setActiveTileLayerId(null);
-                  refreshHistory();
-                  broadcastTiles(d);
-                }}>{d.name}{dirty(d.id) && <span className="unsaved-dot" title={recoveryHint(d.id)}> ●</span>} <span className="mono">{d.width}×{d.height}</span></button>
-                <button type="button" className="tab-close" title="关闭画布" onClick={() => requestClose(d.id)}>×</button>
+                <button type="button" className="tab-label" onClick={() => activateCanvas(d)}>{d.name}{dirty(d.id) && <span className="unsaved-dot" title={recoveryHint(d.id)}> ●</span>} <span className="mono">{d.width}×{d.height}</span></button>
+                <button type="button" className="tab-close" title={`关闭画布 (${keyLabel('file.close')})`} onClick={() => requestClose(d.id)}>×</button>
               </div>
             ))}
-            <button type="button" className="tab-add" onClick={() => { setDialogError(''); setDialog('new-canvas'); }} title="新建画布">+</button>
+            <button type="button" className="tab-add" onClick={newCanvas} title={`新建画布 (${keyLabel('file.new')})`}>+</button>
             <span className="tab-spacer" />
             {(isolatedTile ?? doc)?.layers.some(isReferenceLayer) && (
               <div className="reference-switch">
@@ -3302,8 +3399,11 @@ export default function App() {
           ) : (
             <div className="empty-workspace">
               <div className="empty-workspace-title">Tilingo</div>
-              <p>尚未打开画布。新建画布以设置像素尺寸，网格辅助线在首选项中设置。</p>
-              <button type="button" className="primary" onClick={() => { setDialogError(''); setDialog('new-canvas'); }}>新建画布</button>
+              <p>新建画布，或将 .tilingo 工程拖到窗口中打开。</p>
+              <div className="workspace-actions">
+                <button type="button" className="primary" onClick={newCanvas} title={keyLabel('file.new')}>新建画布</button>
+                <button type="button" onClick={fileCommands['file.open']} title={keyLabel('file.open')}>打开画布</button>
+              </div>
             </div>
           )}
         </section>

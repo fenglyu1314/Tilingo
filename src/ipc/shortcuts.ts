@@ -24,6 +24,12 @@ export interface ShortcutAction {
 }
 
 export const SHORTCUT_ACTIONS = [
+  { id: 'file.new', label: '新建画布', group: '文件', kind: 'command', defaultBinding: 'Ctrl+N', scope: 'global' },
+  { id: 'file.open', label: '打开画布', group: '文件', kind: 'command', defaultBinding: 'Ctrl+O', scope: 'global' },
+  { id: 'edit.save', label: '保存画布', group: '文件', kind: 'command', defaultBinding: 'Ctrl+S', scope: 'global' },
+  { id: 'file.saveAs', label: '画布另存为', group: '文件', kind: 'command', defaultBinding: 'Ctrl+Shift+S', scope: 'global' },
+  { id: 'file.exportPng', label: '导出 PNG', group: '文件', kind: 'command', defaultBinding: 'Ctrl+Shift+E', scope: 'global' },
+  { id: 'file.close', label: '关闭当前画布', group: '文件', kind: 'command', defaultBinding: 'Ctrl+W', scope: 'global' },
   { id: 'tool.select', label: '选择/移动', group: '工具', kind: 'command', defaultBinding: 'V', scope: 'global' },
   { id: 'tool.marquee', label: '矩形选区', group: '工具', kind: 'command', defaultBinding: 'M', scope: 'global' },
   { id: 'tool.transform', label: '自由变换', group: '工具', kind: 'command', defaultBinding: 'Ctrl+T', scope: 'global' },
@@ -39,7 +45,6 @@ export const SHORTCUT_ACTIONS = [
   { id: 'edit.cut', label: '剪切选区像素', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+X', scope: 'global' },
   { id: 'edit.paste', label: '粘贴', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+V', scope: 'global' },
   { id: 'edit.pasteInPlace', label: '原地粘贴', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+Shift+V', scope: 'global' },
-  { id: 'edit.save', label: '保存画布', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+S', scope: 'global' },
   { id: 'edit.selectAll', label: '全选', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+A', scope: 'global' },
   { id: 'edit.deselect', label: '取消选择', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+D', scope: 'global' },
   { id: 'edit.deletePixels', label: '删除选区像素或所选 Tile', group: '编辑', kind: 'command', defaultBinding: 'Delete', scope: 'global' },
@@ -74,7 +79,16 @@ export function getAction(id: ShortcutId): ShortcutAction {
 }
 
 export function resolveShortcuts(overrides: ShortcutOverrides): ShortcutMap {
-  return { ...DEFAULT_SHORTCUTS, ...overrides };
+  const map = { ...DEFAULT_SHORTCUTS, ...overrides };
+  // 新增默认快捷键不得抢占用户在旧版本中已分配的组合键。
+  for (const action of SHORTCUT_ACTIONS) {
+    const binding = overrides[action.id];
+    if (!binding) continue;
+    for (const id of findConflicts(map, action.id, binding)) {
+      if (overrides[id] === undefined) map[id] = null;
+    }
+  }
+  return map;
 }
 
 export function diffShortcuts(map: ShortcutMap): ShortcutOverrides {
