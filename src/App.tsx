@@ -66,7 +66,7 @@ import {
   blendLayer,
   cloneDocument,
   clonePixelLayer,
-  duplicateTileInstance,
+  duplicateTiles, cloneTileInstance, selectTileRect, hasManualTileReferences,
   clearPixels,
   compositeCanvas,
   compositeCanvasDocument,
@@ -301,7 +301,10 @@ export default function App() {
   const [gridSize, setGridSize] = useState(DEFAULT_GRID_SIZE);
   const [gridColor, setGridColor] = useState(DEFAULT_GRID_COLOR);
   const [activeLayerId, setActiveLayerId] = useState<Id | null>(null);
-  const [activeTileId, setActiveTileId] = useState<Id | null>(null);
+  const [tileIds, setTileIds] = useState<Id[]>([]);
+  const activeTileId = tileIds.at(0) ?? null;
+  const setActiveTileId = useCallback((id: Id | null) => setTileIds(id ? [id] : []), []);
+  const tileClipboard = useRef<{ docId: Id; tiles: TileInstance[] } | null>(null);
   const [activeTileLayerId, setActiveTileLayerId] = useState<Id | null>(null);
   /** Tile 集面板的邻接位涂色模式与地形画笔 */
   const [paintState, setPaintState] = useState<TileTerrainPaint>({ active: false, brush: 0 });
@@ -415,6 +418,12 @@ export default function App() {
   const activeLayer = doc ? findCanvasLayerById(doc.layers, activeLayerId) : undefined;
   const activeTile = doc ? getTileById(doc, activeTileId) : undefined;
   const isolatedTile = doc ? getTileById(doc, isolatedTileId) : undefined;
+  const tileLayer = !isolatedTile && activeLayer?.type === 'tile' ? activeLayer : undefined;
+  const selectedIds = useMemo(() => new Set(tileIds), [tileIds]);
+  const selectedTiles = useMemo(() => tileLayer?.tiles.filter(t => selectedIds.has(t.id)) ?? [], [tileLayer, selectedIds]);
+  useEffect(() => {
+    if (!isolatedTile && tileIds.length !== selectedTiles.length) setTileIds(selectedTiles.map(t => t.id));
+  }, [isolatedTile, tileIds, selectedTiles]);
   const isolatedTileRef = useRef(isolatedTile);
   isolatedTileRef.current = isolatedTile;
   /** 单独编辑时图层面板的当前图层：Tile 内部激活图层（D-031） */
@@ -512,6 +521,8 @@ export default function App() {
   }, []);
 
   const selectTile = useCallback((id: Id | null) => {
+    const parent = id && docRef.current?.layers.find(l => l.type === 'tile' && l.tiles.some(t => t.id === id));
+    if (parent) setActiveLayerId(parent.id);
     setActiveTileId(id);
     const target = id && docRef.current ? getTileById(docRef.current, id) : undefined;
     if (target) setActiveTileLayerId(target.layers[target.layers.length - 1]?.id ?? null);
@@ -598,7 +609,7 @@ export default function App() {
     }
     if (transformRef.current) { setDialogError('请先确认或取消自由变换'); return; }
     exitTransientStates('commit');
-    // gridSize 由首选项「网格」页全局控制，文档字段仅保留以兼容已存文件
+    // gridSize 由首选项「网格」页全局控制，工程记录创建时的网格尺寸
     const bg = newCanvasBgMode === 'custom' ? newCanvasCustomBg : NEW_CANVAS_BG_COLORS[newCanvasBgMode];
     const created = createEmptyDocument(newCanvasName.trim() || '未命名画布', w, h, gridSize, bg);
     setDocuments((prev) => [...prev, created]);
@@ -765,34 +776,53 @@ export default function App() {
     setStatus('已更新地形集');
   }
 
-  function handleCloneTile() {
-    if (!doc || !activeTile) return;
+  function insertTiles(tiles: TileInstance[], dx: number, dy: number, anchor = tiles[0]?.id, destination = tileLayer) {
+    if (!doc || !destination?.visible || !tiles.length || movingRef.current) return null;
     const next = cloneDocument(doc);
-    const layer = next.layers.find((l) => l.type === 'tile' && l.tiles.some((t) => t.id === activeTile.id));
-    if (!layer || layer.type !== 'tile') return;
-    const copy = duplicateTileInstance(activeTile);
-    copy.name = `${activeTile.name} 副本`;
-    copy.x += 8;
-    copy.y += 8;
-    layer.tiles.push(copy);
+    const layer = next.layers.find(l => l.id === destination.id);
+    if (layer?.type !== 'tile') return null;
+    const copies = duplicateTiles(tiles, dx, dy);
+    layer.tiles.push(...copies);
+    const primary = copies[tiles.findIndex(t => t.id === anchor)] ?? copies[0];
     commit(next);
-    setActiveTileId(copy.id);
-    setActiveTileLayerId(copy.layers[copy.layers.length - 1]?.id ?? null);
-    setStatus(`已复制为 ${copy.name}（新 ID）`);
-    broadcastTiles(next, copy.id);
+    setActiveLayerId(destination.id);
+    setTileIds([primary.id, ...copies.filter(t => t !== primary).map(t => t.id)]);
+    setActiveTileLayerId(primary.layers.at(-1)?.id ?? null);
+    broadcastTiles(next, primary.id);
+    setStatus(`已创建 ${copies.length} 个 Tile 副本`);
+    return primary.id;
   }
 
-  function handleDeleteTile() {
-    if (!doc || !activeTile) return;
-    const next = cloneDocument(doc);
-    for (const layer of next.layers) {
-      if (layer.type === 'tile') layer.tiles = layer.tiles.filter((t) => t.id !== activeTile.id);
-    }
-    commit(next);
-    setActiveTileId(null);
-    setStatus('已删除 Tile');
-    broadcastTiles(next);
+  function handleCloneTile() {
+    insertTiles(selectedTiles, 8, 8);
   }
+
+  function editTiles(action: 'copy' | 'cut' | 'delete') {
+    if (!doc || !tileLayer || movingRef.current) return;
+    if (!tileLayer.visible) { showNotice('请先显示当前 Tile 图层'); return; }
+    if (!selectedTiles.length) { setStatus('请先框选或点选 Tile'); return; }
+    if (action !== 'copy' && hasManualTileReferences(doc, selectedIds)) {
+      showNotice('所选 Tile 已用于手动地图图层，请先移除地图中的引用');
+      return;
+    }
+    if (action !== 'delete') {
+      tileClipboard.current = { docId: doc.id, tiles: selectedTiles.map(cloneTileInstance) };
+      internalClipboardRef.current = null;
+    }
+    if (action !== 'copy') {
+      const next = cloneDocument(doc);
+      const layer = next.layers.find(l => l.id === tileLayer.id);
+      if (layer?.type !== 'tile') return;
+      layer.tiles = layer.tiles.filter(t => !selectedIds.has(t.id));
+      commit(next);
+      selectTile(null);
+      broadcastTiles(next);
+    }
+    const verb = action === 'copy' ? '复制' : action === 'cut' ? '剪切' : '删除';
+    setStatus(`已${verb} ${selectedTiles.length} 个 Tile` + (action === 'delete' ? '' : ' · 可在当前画布的 Tile 图层粘贴'));
+  }
+
+  function handleDeleteTile() { editTiles('delete'); }
 
   /** 进入 Tile 单独编辑模式（D-030）：激活其所在 Tile 图层与该 Tile，视口切换为隔离显示 */
   function handleEnterTileIsolation(tileId: Id, context?: (Id | null)[]) {
@@ -810,9 +840,11 @@ export default function App() {
   }
 
   /** Tile 集面板单击：单独编辑中则切换到该 Tile 的单独编辑，否则仅选中 */
-  function handlePanelSelectTile(tileId: Id) {
+  function handlePanelSelectTile(tileId: Id, toggle = false) {
     if (isolatedTileRef.current) handleEnterTileIsolation(tileId);
-    else selectTile(tileId);
+    else if (toggle && tileLayer?.tiles.some(t => t.id === tileId)) {
+      setTileIds(selectedIds.has(tileId) ? tileIds.filter(id => id !== tileId) : [tileId, ...tileIds]);
+    } else selectTile(tileId);
   }
 
   // 独立 tilemap 窗口请求编辑某张 tile：切到主窗口的隔离编辑模式
@@ -1203,6 +1235,12 @@ export default function App() {
   }
 
   function handleSelectAll() {
+    if (tileLayer) {
+      const ids = tileLayer.visible ? tileLayer.tiles.map(t => t.id) : [];
+      setTileIds(ids);
+      setStatus(`已选中 ${ids.length} 个 Tile`);
+      return;
+    }
     // 全选即新建选区：先落下当前选区的悬浮像素
     commitFloating();
     const current = docRef.current;
@@ -1218,6 +1256,7 @@ export default function App() {
   }
 
   function handleDeselect() {
+    if (tileLayer) { selectTile(null); setStatus('已取消 Tile 选择'); return; }
     commitFloating();
     if (!selectionRef.current) return;
     updateSelection(EMPTY_SELECTION);
@@ -1225,6 +1264,13 @@ export default function App() {
   }
 
   function handleSelectionChange(rect: SelectionRect | null, mode: SelectionMode) {
+    if (tileLayer) {
+      if (!rect && mode !== 'replace') return;
+      const ids = selectTileRect(tileLayer, selectedIds, rect, mode);
+      setTileIds(ids);
+      setStatus(ids.length ? `已选中 ${ids.length} 个 Tile · 拖动移动 · ${keyLabel('edit.copy')} 复制 · ${keyLabel('edit.deletePixels')} 删除` : '未选择 Tile');
+      return;
+    }
     commitFloating();
     if (!rect) {
       if (mode === 'replace') { updateSelection(EMPTY_SELECTION); setStatus('已取消选择'); }
@@ -1239,6 +1285,7 @@ export default function App() {
 
   /** Delete：清除当前激活图层（或激活 Tile 实例内部图层）在选区内的像素 */
   function handleDeleteSelectionPixels() {
+    if (tileLayer) { handleDeleteTile(); return; }
     // 悬浮期间 Delete 直接删除悬浮像素及其选区（D-032）；移动时即删除被剪切的内容
     if (floatingRef.current) {
       const cut = floatingRef.current.cut;
@@ -1367,6 +1414,7 @@ export default function App() {
 
   /** 复制 / 剪切当前可编辑图层选区内像素到内部剪贴板；无选区时回退整层（cut=true 时清除源像素并记一次撤销） */
   function handleCopySelection(cut: boolean) {
+    if (tileLayer) { editTiles(cut ? 'cut' : 'copy'); return; }
     commitFloating();
     const current = docRef.current;
     if (!current) return;
@@ -1422,6 +1470,7 @@ export default function App() {
     if (!any) { setStatus('选区内没有可复制的像素'); return; }
     clipboardSeqRef.current += 1;
     const marker = `tilingo-${Date.now()}-${clipboardSeqRef.current}`;
+    tileClipboard.current = null;
     internalClipboardRef.current = {
       rgba, width: bw * n, height: bh * n, scale: n,
       originX: bx0, originY: by0, selection: sel ? worldSelection : null, cut, marker,
@@ -1501,6 +1550,16 @@ export default function App() {
 
   /** 以系统剪贴板为准粘贴：标记匹配则按选区悬浮粘贴，否则粘贴系统剪贴板图片（D-019 / D-024 / D-033） */
   async function pasteFromClipboard(inPlace = false, files?: File[]) {
+    const clipTiles = tileClipboard.current;
+    if (tileLayer && clipTiles && clipTiles.docId !== doc?.id) { showNotice('Tile 只能在原画布内粘贴'); return; }
+    if (tileLayer && clipTiles) {
+      const tiles = clipTiles.tiles;
+      const center = viewCenterWorld();
+      const midX = (Math.min(...tiles.map(t => t.x)) + Math.max(...tiles.map(t => t.x + t.width))) / 2;
+      const midY = (Math.min(...tiles.map(t => t.y)) + Math.max(...tiles.map(t => t.y + t.height))) / 2;
+      insertTiles(tiles, inPlace ? 0 : Math.round(center.x - midX), inPlace ? 0 : Math.round(center.y - midY));
+      return;
+    }
     if (isTileLayerActive(docRef.current)) { showNotice(TILE_DIRECT_WRITE_NOTICE); return; }
     const clip = await validInternalClipboard();
     if (clip && docRef.current) {
@@ -1687,21 +1746,13 @@ export default function App() {
 
   /** 选择工具 Alt 拖动 Tile：原位复制出新 Tile（新 ID）并返回其 ID，随后拖动副本 */
   function handleDuplicateTileForDrag(tileId: Id): Id | null {
-    const current = docRef.current;
-    const tile = current ? getTileById(current, tileId) : undefined;
-    if (!current || !tile) return null;
-    const next = cloneDocument(current);
-    const layer = next.layers.find((l) => l.type === 'tile' && l.tiles.some((t) => t.id === tileId));
-    if (!layer || layer.type !== 'tile') return null;
-    const copy = duplicateTileInstance(tile);
-    copy.name = `${tile.name} 副本`;
-    layer.tiles.push(copy);
-    commit(next);
-    setActiveTileId(copy.id);
-    setActiveTileLayerId(copy.layers[copy.layers.length - 1]?.id ?? null);
-    broadcastTiles(next, copy.id);
-    setStatus(`已复制为 ${copy.name}（新 ID），拖动放置`);
-    return copy.id;
+    const layer = doc?.layers.find(l => l.type === 'tile' && l.tiles.some(t => t.id === tileId));
+    if (layer?.type !== 'tile') return null;
+    const tile = layer.tiles.find(t => t.id === tileId);
+    if (!tile) return null;
+    const copy = insertTiles(selectedIds.has(tileId) ? selectedTiles : [tile], 0, 0, tileId, layer);
+    if (copy && doc) movingRef.current = doc.id;
+    return copy;
   }
 
   const buildPanelSync = useCallback((panel: PanelId): PanelSyncPayload => {
@@ -1730,7 +1781,7 @@ export default function App() {
       allowTileLayer: !iso,
       tiles: current ? allTiles(current).map((t) => ({
         id: t.id, name: t.name, width: t.width, height: t.height,
-        rgbaBase64: bytesToBase64(compositeCanvas(t)), active: t.id === activeTileId, terrain: t.terrain,
+        rgbaBase64: bytesToBase64(compositeCanvas(t)), active: t.id === activeTileId, selected: selectedIds.has(t.id), terrain: t.terrain,
       })) : [],
       activeTileId,
       terrainSet: current?.terrainSet ?? null,
@@ -1738,7 +1789,7 @@ export default function App() {
       background,
       palette: paletteSnapshot(paletteLib),
     };
-  }, [activeLayerId, activeTileId, activeTileLayerId, isolatedTileId, foreground, background, paletteLib]);
+  }, [activeLayerId, activeTileId, selectedIds, activeTileLayerId, isolatedTileId, foreground, background, paletteLib]);
 
   // ---- PS 式模块化面板（D-025） ----
   const buildPanelSyncRef = useRef(buildPanelSync);
@@ -2012,23 +2063,27 @@ export default function App() {
     return () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); };
   }, []);
 
-  function handleMoveTileStart() {
-    if (!doc) return;
-    movingRef.current = doc.id;
-    historyRef.current.push(cloneDocument(doc));
-    refreshHistory();
-  }
-
   function handleMoveTile(tileId: Id, x: number, y: number) {
-    if (!doc) return;
-    const tile = getTileById(doc, tileId);
+    const current = docRef.current;
+    if (!current || !tileLayer?.visible) return;
+    const tile = getTileById(current, tileId);
     if (!tile) return;
-    tile.x = x;
-    tile.y = y;
-    setRenderTick((t) => t + 1);
+    const dx = x - tile.x, dy = y - tile.y;
+    if (!dx && !dy) return;
+    if (!movingRef.current) {
+      movingRef.current = current.id;
+      historyRef.current.push(cloneDocument(current));
+      refreshHistory();
+    }
+    for (const t of selectedIds.has(tileId) ? selectedTiles : [tile]) {
+      t.x += dx;
+      t.y += dy;
+    }
+    setRenderTick(t => t + 1);
   }
 
   function handleMoveTileEnd() {
+    if (!movingRef.current) return;
     movingRef.current = null;
     if (!doc) return;
     setDocuments((prev) => prev.map((d) => (d.id === doc.id ? { ...doc, layers: [...doc.layers] } : d)));
@@ -2114,6 +2169,7 @@ export default function App() {
     }
     if (!doc) return;
     if (strokeRef.current) return;
+    if (movingRef.current) return;
     const previous = historyRef.current.undo(doc);
     if (!previous) return;
     setDocuments((prev) => prev.map((d) => (d.id === previous.id ? previous : d)));
@@ -2132,6 +2188,7 @@ export default function App() {
     const current = docRef.current;
     if (!current) return;
     if (strokeRef.current) return;
+    if (movingRef.current) return;
     const next = historyRef.current.redo(current);
     if (!next) return;
     setDocuments((prev) => prev.map((d) => (d.id === next.id ? next : d)));
@@ -2150,15 +2207,15 @@ export default function App() {
   async function handleSave(asCopy = false, id = docRef.current?.id): Promise<boolean> {
     if (!id) return false;
     const session = sessions.get(id);
-    if (session.saving || strokeRef.current) return false;
+    if (session.saving || strokeRef.current || movingRef.current === id) return false;
     session.saving = true;
     try {
       const initial = documentsRef.current.find(d => d.id === id);
       if (!initial) return false;
       const path = !asCopy && session.path ? session.path :
-        await chooseFile('save', initial.name + '.tilingo.json');
+        await chooseFile('save', initial.name + '.tilingo');
       if (!path) return false;
-      if (!/\.json$/i.test(path)) throw new Error('画布文件请使用 .json 扩展名');
+      if (!/\.tilingo$/i.test(path)) throw new Error('工程文件请使用 .tilingo 扩展名');
       const owner = pathOwner(path);
       if (owner && owner.id !== id) throw new Error('此文件已在其他标签打开，请另选路径');
       if (docRef.current?.id === id) {
@@ -2169,7 +2226,7 @@ export default function App() {
       const current = docRef.current?.id === id ? docRef.current : documentsRef.current.find(d => d.id === id);
       if (!current) return false;
       const revision = session.revision;
-      await saveDocument(path, serializeDocument({ ...current, savePath: path }));
+      await saveDocument(path, serializeDocument(current));
       session.markSaved(path, revision);
       refreshHistory();
       setStatus('已保存 ' + path);
@@ -2191,6 +2248,7 @@ export default function App() {
     try {
       const path = await chooseFile('open');
       if (!path) return;
+      if (pathOwner(path)) { showNotice('此文件已打开'); return; }
       const loaded = deserializeDocument(await loadDocument(path));
       if (pathOwner(path)) { showNotice('此文件已打开'); return; }
       if (transformRef.current || strokeRef.current) { showNotice('请先完成当前编辑'); return; }
@@ -2241,12 +2299,12 @@ export default function App() {
       if (discard) {
         await invoke('recovery_release', { id, discard: true });
       } else {
-        const raw = await invoke<string>('recovery_read', { id });
+        const raw = await invoke<ArrayBuffer>('recovery_read', { id });
         acquired = true;
-        const restored = deserializeDocument(raw);
+        const restored = deserializeDocument(new Uint8Array(raw));
         if (restored.id !== id || documentsRef.current.some(d => d.id === id)) throw new Error('画布编号冲突');
         if (transformRef.current || floatingRef.current || strokeRef.current) throw new Error('请先完成当前编辑');
-        restored.savePath = restored.name + '.tilingo.json';
+        restored.savePath = restored.name + '.tilingo';
         const session = sessions.get(id);
         session.recovery.restored(session.revision);
         acquired = false;
@@ -2284,7 +2342,7 @@ export default function App() {
         try {
           if (session.dirty) {
             const saved = await session.recovery.update(item, session.revision, content =>
-              invoke<void>('recovery_write', { id: item.id, content }));
+              invoke<void>('recovery_write', content, { headers: { 'x-tilingo-id': item.id } }));
             if (saved) refreshHistory();
           } else {
             await clearRecovery(item.id);
@@ -2379,7 +2437,7 @@ export default function App() {
     commitFloating();
     const doc = docRef.current;
     if (!doc) return;
-    const path = (sessions.get(doc.id).path ?? doc.savePath).replace(/\.json$/i, '') + '.png';
+    const path = (sessions.get(doc.id).path ?? doc.savePath).replace(/\.tilingo$/i, '') + '.png';
     try {
       const saved = await savePng(path, compositeCanvasDocument(doc), doc.width, doc.height);
       if (saved) setStatus('已导出 PNG（不含参考层） · ' + saved);
@@ -2471,7 +2529,7 @@ export default function App() {
       else if (is('edit.cut')) handleCopySelection(true);
       else if (is('edit.paste')) {
         // 默认 Ctrl+V 由系统 paste 事件处理（可直接拿到剪贴板图片）；改键后由程序主动读取剪贴板
-        if (cmd === 'Ctrl+V') handled = false;
+        if (cmd === 'Ctrl+V' && !tileLayer) handled = false;
         else pasteFromClipboard();
       }
       else if (is('edit.pasteInPlace')) { pasteInPlaceGuardRef.current = Date.now(); pasteFromClipboard(true); }
@@ -2481,7 +2539,7 @@ export default function App() {
       else if (is('edit.selectAll')) handleSelectAll();
       else if (is('edit.deselect')) handleDeselect();
       else if (is('edit.escape')) {
-        if (selectionRef.current) handleDeselect();
+        if (tileLayer ? selectedTiles.length : selectionRef.current) handleDeselect();
         else if (isolatedTileRef.current) handleExitTileIsolation();
         else handled = false;
       }
@@ -2768,7 +2826,7 @@ export default function App() {
         }
       } else if (a.panel === 'tiles') {
         switch (a.action) {
-          case 'select-tile': handlePanelSelectTile(a.id); break;
+          case 'select-tile': handlePanelSelectTile(a.id, a.toggle); break;
           case 'add-blank-tile': handleAddBlankTile(); break;
           case 'create-from-template': setDialogError(''); setDialog('new-tile'); break;
           case 'clone-tile': handleCloneTile(); break;
@@ -2965,16 +3023,16 @@ export default function App() {
         { label: `重做  ${keyLabel('edit.redo')}`, action: handleRedo, disabled: !historyStateRef.current.canRedo },
         { label: 'divider', divider: true },
         { label: `全选  ${keyLabel('edit.selectAll')}`, action: handleSelectAll, disabled: !doc },
-        { label: `取消选择  ${keyLabel('edit.deselect')} / ${keyLabel('edit.escape')}`, action: handleDeselect, disabled: !selection },
+        { label: `取消选择  ${keyLabel('edit.deselect')} / ${keyLabel('edit.escape')}`, action: handleDeselect, disabled: tileLayer ? !selectedTiles.length : !selection },
         { label: 'divider', divider: true },
         { label: `自由变换  ${keyLabel('tool.transform')}`, action: beginLayerTransform, disabled: !doc || !!transform || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
-        { label: `复制  ${keyLabel('edit.copy')}`, action: () => handleCopySelection(false), disabled: !doc || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
-        { label: `剪切  ${keyLabel('edit.cut')}`, action: () => handleCopySelection(true), disabled: !doc || (isolatedTile ? !activeTileLayer : !activeLayer || activeLayer.type !== 'pixel') },
+        { label: `复制  ${keyLabel('edit.copy')}`, action: () => handleCopySelection(false), disabled: tileLayer ? !selectedTiles.length : !editLayer },
+        { label: `剪切  ${keyLabel('edit.cut')}`, action: () => handleCopySelection(true), disabled: tileLayer ? !selectedTiles.length : !editLayer },
         { label: `粘贴  ${keyLabel('edit.paste')}`, action: () => void pasteFromClipboard(), disabled: !doc },
-        { label: `原地粘贴  ${keyLabel('edit.pasteInPlace')}`, action: () => void pasteFromClipboard(true), disabled: !doc || !internalClipboardRef.current },
+        { label: `原地粘贴  ${keyLabel('edit.pasteInPlace')}`, action: () => void pasteFromClipboard(true), disabled: !doc || (tileLayer ? tileClipboard.current?.docId !== doc.id : !internalClipboardRef.current) },
         { label: 'divider', divider: true },
-        { label: '复制 Tile', action: handleCloneTile, disabled: !activeTile },
-        { label: '删除 Tile', action: handleDeleteTile, disabled: !activeTile },
+        { label: '创建 Tile 副本', action: handleCloneTile, disabled: !selectedTiles.length },
+        { label: '删除 Tile', action: handleDeleteTile, disabled: !selectedTiles.length },
         { label: 'divider', divider: true },
         { label: '首选项…', action: () => void openSettingsWindow() },
       ],
@@ -3032,8 +3090,12 @@ export default function App() {
   const contextItems: ContextMenuItem[] = contextMenu ? [
     { label: '单独编辑 Tile', action: () => handleEnterTileIsolation(contextMenu.tileId), disabled: contextMenu.tileId === isolatedTileId },
     { label: 'divider', divider: true } as ContextMenuItem,
-    { label: '复制 Tile', action: handleCloneTile },
-    { label: '删除 Tile', action: handleDeleteTile },
+    ...(selectedTiles.length ? [
+      { label: `复制 ${selectedTiles.length} 个 Tile  ${keyLabel('edit.copy')}`, action: () => editTiles('copy') },
+      { label: `剪切  ${keyLabel('edit.cut')}`, action: () => editTiles('cut') },
+      { label: '创建副本', action: handleCloneTile },
+      { label: `删除  ${keyLabel('edit.deletePixels')}`, action: handleDeleteTile },
+    ] : []),
   ] : [];
 
   return (
@@ -3089,7 +3151,11 @@ export default function App() {
         brushSize={brushSize}
         brushShape={brushShape}
         selectionMode={selectionMode}
-        hasSelection={!!selection}
+        hasSelection={tileLayer ? !!selectedTiles.length : !!selection}
+        tileCount={tileLayer ? selectedTiles.length : undefined}
+        onEditTile={() => activeTile && handleEnterTileIsolation(activeTile.id)}
+        onCloneTiles={handleCloneTile}
+        onDeleteTiles={handleDeleteTile}
         bucketTolerance={bucketTolerance}
         bucketContiguous={bucketContiguous}
         onSelectAll={handleSelectAll}
@@ -3197,15 +3263,19 @@ export default function App() {
               onDuplicateTileForDrag={handleDuplicateTileForDrag}
               canPaint={canPaint}
               transform={transform && transform.beforeDoc.id === doc.id ? transform : null}
-              selection={selection}
+              selection={tileLayer ? null : selection}
+              selectedIds={selectedIds}
+              tileLayer={tileLayer}
               onSelectionChange={handleSelectionChange}
               onBucketFill={handleBucketFill}
               checkerSize={checkerSize}
               gridSize={gridSize}
               viewCommand={viewCommand}
               onSelectLayer={setActiveLayerId}
-              onSelectTile={selectTile}
-              onMoveTileStart={handleMoveTileStart}
+              onSelectTile={(id, toggle) => {
+                if (id && toggle) handlePanelSelectTile(id, true);
+                else if (!id || !selectedIds.has(id)) selectTile(id);
+              }}
               onMoveTile={handleMoveTile}
               onMoveTileEnd={handleMoveTileEnd}
               onMoveLayerStart={handleMoveLayerStart}
@@ -3289,19 +3359,20 @@ export default function App() {
             if (panel === 'tiles') return (
             <DockPanel key={panel} {...common} title="Tile 集" actions={(
               <>
-                <button type="button" className="small-btn" disabled={!doc} onClick={handleManageTerrainSet}>地形集设置…</button>
-                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>模板新建…</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={handleManageTerrainSet}>地形集…</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>模板…</button>
               </>
             )}>
               <TileSetPanel
                 tiles={doc ? allTiles(doc) : []}
+                selectedIds={selectedIds}
                 activeTileId={activeTileId}
                 terrainSet={doc?.terrainSet ?? null}
                 onSelectTile={handlePanelSelectTile}
                 onEnterEdit={handleEnterTileIsolation}
                 onAddTile={handleAddBlankTile}
                 onCreateFromTemplate={() => { setDialogError(''); setDialog('new-tile'); }}
-                onContextMenu={(tileId, x, y) => setContextMenu({ tileId, x, y })}
+                onContextMenu={(tileId, x, y) => { if (!selectedIds.has(tileId)) handlePanelSelectTile(tileId); setContextMenu({ tileId, x, y }); }}
                 onTerrainChange={handleTerrainChange}
                 onManageTerrainSet={handleManageTerrainSet}
                 onReorderTile={handleReorderTile}

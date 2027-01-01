@@ -58,7 +58,7 @@ export function createEmptyDocument(name: string, width: number, height: number,
   return {
     id: newId(),
     name,
-    savePath: `${name}.tilingo.json`,
+    savePath: `${name}.tilingo`,
     width,
     height,
     gridSize,
@@ -557,6 +557,36 @@ export function hitTile(doc: CanvasDocument, wx: number, wy: number): TileInstan
     }
   }
   return undefined;
+}
+
+/** 按图层顺序返回与框相交的完整对象，贴边不算命中。 */
+export function selectTileRect(layer: TileLayer, previous: ReadonlySet<Id>, rect: SelectionRect | null, mode: SelectionMode): Id[] {
+  if (!layer.visible) return [];
+  return layer.tiles.filter(t => {
+    const hit = rect && t.x < rect.x + rect.width && t.x + t.width > rect.x
+      && t.y < rect.y + rect.height && t.y + t.height > rect.y;
+    const selected = previous.has(t.id);
+    switch (mode) {
+      case 'replace': return hit;
+      case 'add': return selected || hit;
+      case 'subtract': return selected && !hit;
+      case 'intersect': return selected && hit;
+    }
+  }).map(t => t.id);
+}
+
+export function hasManualTileReferences(doc: CanvasDocument, ids: ReadonlySet<Id>): boolean {
+  return doc.tilemaps.some(map => map.layers.some(layer =>
+    layer.mode === 'manual' && layer.cells.some(cell => cell && ids.has(cell.tileId))));
+}
+
+export function duplicateTiles(tiles: TileInstance[], dx: number, dy: number): TileInstance[] {
+  const created = Date.now();
+  const order = new Map([...tiles].sort((a, b) => a.createdAt - b.createdAt).map((t, i) => [t.id, i]));
+  return tiles.map(t => ({
+    ...duplicateTileInstance(t), name: t.name + ' 副本', x: t.x + dx, y: t.y + dy,
+    createdAt: created + order.get(t.id)! / tiles.length,
+  }));
 }
 
 export function isTileReferenced(doc: CanvasDocument, tileId: Id): boolean {

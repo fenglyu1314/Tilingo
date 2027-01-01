@@ -14,6 +14,46 @@ const { serializeDocument, deserializeDocument } = require('./src/model/serializ
 const { DocumentSessions } = require('./src/model/history.ts');
 const { createTilemap } = require('./src/tiles/tilemap/model.ts');
 
+test('Tile 框选按交叠面积命中，四种模式保持图层顺序并排除隐藏层', () => {
+  const layer = d.createTileLayer();
+  const [a, b, c] = layer.tiles = [0, 8, 16].map(x => d.createTileInstance(8, 8, 'T', x, 0));
+  const pick = mode => d.selectTileRect(layer, new Set([b.id, c.id]), { x: 7, y: 0, width: 9, height: 1 }, mode);
+  assert.deepEqual(pick('replace'), [a.id, b.id]);
+  assert.deepEqual(pick('add'), [a.id, b.id, c.id]);
+  assert.deepEqual(pick('subtract'), [c.id]);
+  assert.deepEqual(pick('intersect'), [b.id]);
+  layer.visible = false;
+  assert.deepEqual(pick('replace'), []);
+});
+
+test('Tile 成组复制保留偏移与叠放次序，内部图层、像素、地形位彼此独立', () => {
+  const a = d.createTileInstance(8, 8, 'A', -1, 1);
+  const b = d.createTileInstance(8, 8, 'B', 7, 3);
+  a.createdAt = 2;
+  b.createdAt = 1;
+  a.terrain = { terrain: 1, peeringBits: { top: 2 } };
+  const [x, y] = d.duplicateTiles([a, b], 5, -1);
+  assert.deepEqual([x.x, x.y, y.x, y.y], [4, 0, 12, 2]);
+  assert.ok(x.createdAt > y.createdAt);
+  assert.notEqual(x.id, a.id);
+  assert.notEqual(x.layers[0].id, a.layers[0].id);
+  x.layers[0].rgba[0] = 37;
+  x.terrain.peeringBits.top = 3;
+  assert.equal(a.layers[0].rgba[0], 0);
+  assert.equal(a.terrain.peeringBits.top, 2);
+});
+
+test('手动地图只要引用组中一个 Tile，整组都受删除保护', () => {
+  const doc = d.createEmptyDocument('A', 8, 8);
+  const map = createTilemap({ name: 'Map', geometry: 'ortho', width: 2, height: 2, cellWidth: 8, cellHeight: 8 });
+  const layer = require('./src/tiles/tilemap/model.ts').createManualLayer(map, 'set', '手动');
+  map.layers.push(layer);
+  doc.tilemaps.push(map);
+  layer.cells[2] = { tileId: 'b', flipX: false, flipY: false, rot: 0 };
+  assert.equal(d.hasManualTileReferences(doc, new Set(['a', 'b'])), true);
+  assert.equal(d.hasManualTileReferences(doc, new Set(['a'])), false);
+});
+
 function paint(session, layer, value, tileId) {
   const before = layer.rgba.slice();
   d.writePixel(layer, 0, 0, [value, 0, 0, 255], false);
@@ -290,16 +330,56 @@ test('自动保存按秒调度，更改间隔和退出时清理原定时器', ()
   assert.equal(timers.size, 0);
 });
 
-test('自动保存跨编码分块保持全部 RGBA 字节和原始 Base64 格式', async () => {
+test('自动保存跨编码分块保持全部 RGBA 字节和原始二进制格式', async () => {
   const doc = d.createEmptyDocument('分块', 257, 129);
   const layer = doc.layers[0];
   for (let i = 0; i < layer.rgba.length; i++) layer.rgba[i] = (i * 13 + (i >>> 9)) % 256;
   const session = new DocumentSessions().get(doc.id);
   let text;
   await session.recovery.update(doc, 0, async value => { text = value; });
-  assert.equal(JSON.parse(text).layers[0].rgba, Buffer.from(layer.rgba).toString('base64'));
+  assert.ok(text instanceof Uint8Array);
+  assert.deepEqual(Buffer.from(text.slice(-layer.rgba.length)), Buffer.from(layer.rgba));
   assert.deepEqual(deserializeDocument(text).layers[0].rgba, layer.rgba);
   assert.ok(session.recovery.savedAt);
   await session.recovery.discard(async () => {});
   assert.equal(session.recovery.savedAt, null);
+});
+
+test('V1 快照独立于后续编辑，保留透明颜色、地形、嵌套参考层和手动地图标志', () => {
+  const doc = d.createEmptyDocument('混合工程', 16, 8);
+  const group = d.createTileLayer();
+  const t = d.createTileInstance(4, 4, '水', -1, 2);
+  t.layers.push(d.createReferenceLayer(t, 2));
+  t.terrain = { terrainSetId: doc.terrainSet.id, terrain: 0, peeringBits: { TL: -1 }, probability: 0 };
+  t.layers[0].rgba.set([1, 2, 3, 0, 50, 60, 70, 255]);
+  group.tiles.push(t);
+  doc.layers.push(group);
+  const map = createTilemap({ name: 'M', width: 2, height: 1, cellWidth: 4, cellHeight: 4, geometry: 'iso' });
+  map.layers.push(maps.createManualLayer(map, doc.terrainSet.id, '手动'));
+  map.layers[0].cells[1] = { tileId: t.id, rot: 3, flipX: true, flipY: true };
+  doc.tilemaps.push(map);
+  const expected = structuredClone(doc);
+  const snapshot = serializeDocument(doc);
+  assert.deepEqual(new Uint8ClampedArray(snapshot.slice(12, 12 + 16 * 8 * 4)), d.compositeCanvasDocument(doc));
+  t.layers[0].rgba.fill(255);
+  map.layers[0].cells[1] = null;
+  assert.deepEqual(deserializeDocument(snapshot), expected);
+  const native = new Uint8Array(snapshot.length - 16 * 8 * 4);
+  native.set(snapshot.subarray(0, 4));
+  native.set(snapshot.subarray(12 + 16 * 8 * 4), 12);
+  assert.deepEqual(deserializeDocument(native), expected);
+  native[native.length - 1] = 255;
+  assert.throws(() => deserializeDocument(native), /地图索引/);
+});
+
+test('损坏快照、旧 JSON 及多余字节不会作为有效画布打开', () => {
+  const doc = d.createEmptyDocument('损坏', 8, 8);
+  const frame = serializeDocument(doc);
+  assert.throws(() => deserializeDocument(frame.slice(0, -1)));
+  assert.throws(() => deserializeDocument(new TextEncoder().encode('{"format":"tilingo-canvas","version":6}')));
+  const oversized = new Uint8Array(frame.length + 1);
+  oversized.set(frame);
+  assert.throws(() => deserializeDocument(oversized), /多余/);
+  new DataView(frame.buffer).setUint32(0, 0xffffffff, true);
+  assert.throws(() => deserializeDocument(frame), /快照长度/);
 });

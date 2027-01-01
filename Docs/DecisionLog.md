@@ -69,3 +69,4 @@
 | D-065 | 模板统一以平铺同名 `<id>.json` + `<id>.png` 文件对存储（格式版本 2）：JSON 存 `id/name/mode/tileWidth/tileHeight/columns/slots/tiles[{name,corners}]`，PNG 为按 `columns` 自由列数切分的图集（允许末行不满），不含 `rgbaBase64`；文件名 stem 必须等于 `id`，内置身份仅由目录决定且不写入文件。内置模板目录 `src-tauri/resources/templates/` 通过 `bundle.resources` 映射到 `$RESOURCE/templates/`，发布版制作的模板直接拷贝文件对到该目录即成为内置模板；用户模板统一存 `app_config_dir/templates/`，配 `library.json` 记录顺序；旧 `templates.json`（v1）首次启动迁移为 v2 并备份原文件。修订 D-064 的存储方式并纳入模板文件读写 | 已确认 | 2026-12-31 | `Docs/07-TileTemplateManager.md` |
 | D-066 | 每张画布独立管理编辑会话、撤销和保存位置。像素笔画使用局部差异历史，结构操作保留快照。沿用画布文件格式。 | 已确认 | 2026-12-31 | `Docs/06-TileArchitecture.md` |
 | D-067 | 自动保存默认间隔 60 秒，可在首选项中调整。应用配置目录内每张未保存画布保留最新恢复副本，启动时询问恢复，原文件仅由手动保存写入。 | 已确认 | 2027-01-01 | `Docs/06-TileArchitecture.md` |
+| D-068 | 画布和恢复副本统一采用 `.tilingo` V1，ZIP 容器内保存 JSON 元数据、原始 RGBA、二进制地图和 PNG 缩略图。Rust 后台读写，主窗口通过二进制快照传输，保留安全替换与独立恢复语义。停止读取旧 JSON 工程，修订 D-066 的文件格式约定。 | 已确认 | 2027-01-01 | `Docs/06-TileArchitecture.md` |

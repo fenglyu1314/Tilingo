@@ -35,6 +35,7 @@ export interface PanelTileSnapshot {
   height: number;
   rgbaBase64: string;
   active: boolean;
+  selected?: boolean;
   terrain?: TileTerrainConfig;
 }
 
@@ -85,7 +86,7 @@ export type PanelAction =
   | { panel: 'layers'; action: 'reorder-layer'; id: Id; toIndex: number }
   | { panel: 'layers'; action: 'opacity'; id: Id; opacity: number }
   | { panel: 'layers'; action: 'select-layer'; id: Id }
-  | { panel: 'tiles'; action: 'select-tile'; id: Id }
+  | { panel: 'tiles'; action: 'select-tile'; id: Id; toggle?: boolean }
   | { panel: 'tiles'; action: 'add-blank-tile' }
   | { panel: 'tiles'; action: 'create-from-template' }
   | { panel: 'tiles'; action: 'clone-tile' }

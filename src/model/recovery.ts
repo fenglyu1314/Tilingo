@@ -30,7 +30,7 @@ export class RecoveryCopy {
     this.revision = revision;
   }
 
-  async update(doc: CanvasDocument, revision: number, write: (content: string) => Promise<void>) {
+  async update(doc: CanvasDocument, revision: number, write: (content: Uint8Array) => Promise<void>) {
     if (this.pending || this.revision === revision) return false;
     const data = serializeDocument(doc);
     const operation = write(data).then(() => {

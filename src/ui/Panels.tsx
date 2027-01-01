@@ -388,11 +388,27 @@ export function LayerPanel(props: LayerPanelProps) {
   );
 }
 
+/** 只滚动缩略图区域，不改变外层停靠列的位置。 */
+export function useTileGrid(id: Id | null, painting: boolean, inspect: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const grid = ref.current;
+    if (!grid || !id || painting) return;
+    const item = grid.querySelector<HTMLElement>('[aria-current="true"]')?.getBoundingClientRect();
+    if (!item) return;
+    const bounds = grid.getBoundingClientRect();
+    if (item.top < bounds.top) grid.scrollTop += item.top - bounds.top - 3;
+    else if (item.bottom > bounds.bottom) grid.scrollTop += item.bottom - bounds.bottom + 3;
+  }, [id, painting, inspect]);
+  return ref;
+}
+
 export interface TileSetPanelProps {
   tiles: TileInstance[];
+  selectedIds: ReadonlySet<Id>;
   activeTileId: Id | null;
   terrainSet: TerrainSetDef | null;
-  onSelectTile: (id: Id) => void;
+  onSelectTile: (id: Id, toggle?: boolean) => void;
   onEnterEdit: (id: Id) => void;
   onAddTile: () => void;
   onCreateFromTemplate: () => void;
@@ -413,7 +429,9 @@ export interface TileSetPanelProps {
 export function TileSetPanel(props: TileSetPanelProps) {
   const active = props.tiles.find((t) => t.id === props.activeTileId) ?? null;
   const paintSet = props.terrainSet;
+  const [inspect, setInspect] = useState(false);
   const painting = props.paint.active && !!paintSet;
+  const grid = useTileGrid(props.activeTileId, painting, inspect);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const suppressClickRef = useRef(false);
   const { swatchDrag } = useSwatchDrag(
@@ -438,7 +456,11 @@ export function TileSetPanel(props: TileSetPanelProps) {
   return (
     <div className="tile-set-panel-body">
       <div className="tile-set-terrain-bar">
-        <span className="hint">Tile {props.tiles.length} 个 · 地形集</span>
+        <span className="hint">{props.selectedIds.size ? `已选 ${props.selectedIds.size} / ` : 'Tile '}{props.tiles.length}</span>
+        {painting ? <button type="button" className="small-btn active" onClick={() => props.onPaintChange({ ...props.paint, active: false })}>结束绘制</button> :
+        <button type="button" className={inspect ? 'small-btn active' : 'small-btn'}
+          aria-expanded={inspect && !painting}
+          onClick={() => setInspect(v => !v)}>地形配置 {inspect ? '▾' : '▸'}</button>}
         <button
           type="button"
           className="icon-btn"
@@ -468,7 +490,7 @@ export function TileSetPanel(props: TileSetPanelProps) {
       {painting && paintSet && (
         <TerrainPaintBar set={paintSet} brush={brush} onChange={(b) => props.onPaintChange({ active: true, brush: b })} />
       )}
-      <div className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
+      <div ref={grid} className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
         {props.tiles.map((tile, index) => {
           const set = paintSet;
           const terrainName = tile.terrain ? set?.terrains.find((t) => t.id === tile.terrain?.terrain)?.name ?? `地形 ${tile.terrain.terrain}` : '未归属';
@@ -476,16 +498,18 @@ export function TileSetPanel(props: TileSetPanelProps) {
           const empty = bits.filter((v) => v === -1).length;
           const tips = painting
             ? '左键涂 · Shift+拖动换位 · 右键空白 · Alt+左键任意 · 双击编辑像素'
-            : '单击选中 · 拖动换位 · 双击编辑像素 · 右键菜单';
+            : '单击选中 · Ctrl 单击多选 · 拖动换位 · 双击编辑像素 · 右键菜单';
           const detail = `${tile.name}\n${tile.width}×${tile.height} px · ID ${tile.id.slice(0, 8)}\n本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
           return (
             <button
               key={tile.id}
               type="button"
               data-tile-id={tile.id}
-              className={`tile-slot ${tile.id === props.activeTileId ? 'selected' : ''}`}
+              className={`tile-slot ${props.selectedIds.has(tile.id) ? 'selected' : ''}`}
               {...swatchDrag(index, tile.id)}
-              onClick={() => { if (!suppressClickRef.current) props.onSelectTile(tile.id); }}
+              aria-current={tile.id === props.activeTileId}
+              aria-pressed={props.selectedIds.has(tile.id)}
+              onClick={e => { if (!suppressClickRef.current) props.onSelectTile(tile.id, !painting && e.ctrlKey); }}
               onDoubleClick={() => props.onEnterEdit(tile.id)}
               onContextMenu={(e) => {
                 if (painting && (e.target as Element).closest?.('[data-paint-key]')) return;
@@ -504,7 +528,7 @@ export function TileSetPanel(props: TileSetPanelProps) {
           <Icon name="plus" size={18} />
         </button>
       </div>
-      <TileTerrainEditor
+      {inspect && !painting && <TileTerrainEditor
         tile={active}
         terrainSet={props.terrainSet}
         onChange={props.onTerrainChange}
@@ -514,7 +538,7 @@ export function TileSetPanel(props: TileSetPanelProps) {
         showPaintBar={false}
         doc={props.doc}
         onChangeSet={props.onChangeSet}
-      />
+      />}
     </div>
   );
 }

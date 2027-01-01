@@ -42,7 +42,7 @@ export const SHORTCUT_ACTIONS = [
   { id: 'edit.save', label: '保存画布', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+S', scope: 'global' },
   { id: 'edit.selectAll', label: '全选', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+A', scope: 'global' },
   { id: 'edit.deselect', label: '取消选择', group: '编辑', kind: 'command', defaultBinding: 'Ctrl+D', scope: 'global' },
-  { id: 'edit.deletePixels', label: '删除选区像素', group: '编辑', kind: 'command', defaultBinding: 'Delete', scope: 'global' },
+  { id: 'edit.deletePixels', label: '删除选区像素或所选 Tile', group: '编辑', kind: 'command', defaultBinding: 'Delete', scope: 'global' },
   { id: 'edit.escape', label: '取消选择 / 退出 Tile 单独编辑', group: '编辑', kind: 'command', defaultBinding: 'Esc', scope: 'global' },
   { id: 'transform.commit', label: '提交变换', group: '自由变换', kind: 'command', defaultBinding: 'Enter', scope: 'transform' },
   { id: 'transform.cancel', label: '取消变换', group: '自由变换', kind: 'command', defaultBinding: 'Esc', scope: 'transform' },

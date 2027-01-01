@@ -100,7 +100,7 @@ select:disabled { opacity: 0.6; }
 .option-field { display: flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 11px; }
 .option-field select { padding: 2px 4px; height: 22px; }
 .option-sep { width: 1px; height: 18px; background: var(--border); }
-.option-hint { color: var(--text-muted); font-size: 11px; }
+.option-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); font-size: 11px; }
 .option-right { margin-left: auto; display: flex; align-items: center; gap: 5px; }
 .option-check { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 11px; cursor: pointer; }
 .zoom-value { min-width: 42px; text-align: right; }
@@ -113,6 +113,11 @@ select:disabled { opacity: 0.6; }
 .main-layout { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
 
 /* 左侧工具箱 */
+@media (max-height: 460px) {
+  .tool-rail { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+  .tool-rail > * { flex-shrink: 0; }
+  .tool-rail .rail-tooltip { display: none !important; }
+}
 .tool-rail {
   width: 55px; flex-shrink: 0; background: var(--bg-rail); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; align-items: center; padding: 6px 0;
@@ -256,7 +261,14 @@ select:disabled { opacity: 0.6; }
 .dock-panel.sized .palette-panel-body,
 .dock-panel.sized .color-panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .dock-panel.sized .layer-rows { flex: 1; min-height: 0; max-height: none; }
-.dock-panel.sized .tile-grid { flex: 1; min-height: 0; overflow: auto; align-content: start; }
+.tile-set-panel-body { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: auto; }
+.tile-set-panel-body > .tile-set-terrain-bar, .tile-set-panel-body > .panel-footer { flex: none; }
+.tile-set-panel-body > .tile-grid { flex: 1 0 58px; min-height: 58px; }
+.tile-set-panel-body > .terrain-paint-bar { flex: 0 1 auto; min-height: 42px; max-height: 45%; overflow: auto; }
+.tile-set-panel-body > .tile-terrain-editor { flex: 0 1 auto; min-height: 64px; max-height: 58%; overflow: auto; }
+.tile-terrain-editor > *, .layer-row { flex-shrink: 0; }
+.dock-column, .tile-grid, .layer-rows, .palette-grid, .tile-terrain-editor { scrollbar-width: thin; }
+.dock-actions .hint { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .dock-resize-handle {
   position: absolute; left: 0; right: 0; bottom: 0; height: 5px; z-index: 2;
   cursor: row-resize; touch-action: none;
@@ -275,15 +287,21 @@ select:disabled { opacity: 0.6; }
 .dock-drag-ghost span { color: var(--text-muted); font-size: 10px; }
 .dock-chevron { color: var(--text-muted); transition: transform 0.12s; display: flex; }
 .dock-chevron.open { transform: rotate(180deg); }
-.dock-actions { margin-left: auto; display: flex; align-items: center; gap: 5px; }
+.dock-actions { min-width: 0; margin-left: auto; display: flex; align-items: center; gap: 5px; }
 .dock-body { background: var(--surface); }
 
 /* 图层面板 */
 .layer-controls { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-bottom: 1px solid var(--border); }
 .mini-field { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 10px; }
 .mini-field select { padding: 1px 3px; height: 20px; }
-.opacity-field { flex: 1; }
-.opacity-field input[type='range'] { flex: 1; height: 12px; min-width: 40px; }
+.opacity-field { flex: 1; min-width: 0; }
+.layer-panel-body, .palette-panel-body, .panel-window-body { container-type: inline-size; }
+@container (max-width: 245px) {
+  .layer-controls > label:has(select:disabled) { display: none; }
+  .palette-toolbar + .palette-toolbar { gap: 2px; padding-inline: 4px; }
+  .palette-toolbar + .palette-toolbar > svg { display: none; }
+}
+.opacity-field input[type='range'] { flex: 1; width: 0; height: 12px; min-width: 40px; }
 .layer-rows { max-height: 132px; overflow: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; user-select: none; }
 .layer-row {
   display: flex; align-items: center; gap: 5px; padding: 3px 4px;
@@ -714,7 +732,7 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 
 /* 逐 tile 地形邻接位编辑（D-056） */
 .tile-terrain-editor { border-top: 1px solid var(--border); margin-top: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
-.dock-panel.sized .tile-terrain-editor { flex: 0 1 auto; min-height: 0; overflow: auto; }
+
 .tile-terrain-editor .studio-side-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; }
 .terrain-set-form { display: flex; flex-direction: column; gap: 5px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-bar-alt); }
 .terrain-set-form label { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--text-muted); }

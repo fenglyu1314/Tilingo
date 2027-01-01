@@ -33,8 +33,8 @@ const GROUPS = (sc: ShortcutMap): { id: EditorTool; name: string; key: string; i
   const k = (id: ShortcutId) => sc[id] ?? '未设置';
   return [
     [
-      { id: 'select', name: TOOL_NAMES.select, key: k('tool.select'), icon: 'cursor', description: `整体平移 Tile 或参考图图层；按住 ${k('hold.tempSelect')} 可临时切换；${k('mod.duplicate')}+拖动复制 Tile 或选区像素` },
-      { id: 'marquee', name: TOOL_NAMES.marquee, key: k('tool.marquee'), icon: 'marquee', description: `拖拽框选；${k('mod.selectAdd')} 加选 / ${k('mod.selectSubtract')} 减选；选区内才允许编辑像素；${k('edit.selectAll')} 全选，${k('edit.deselect')} / ${k('edit.escape')} 取消` },
+      { id: 'select', name: TOOL_NAMES.select, key: k('tool.select'), icon: 'cursor', description: `空白处拖动框选 Tile，拖动选中对象整体移动或平移参考图；按住 ${k('hold.tempSelect')} 可临时切换；${k('mod.duplicate')}+拖动复制 Tile 或选区像素` },
+      { id: 'marquee', name: TOOL_NAMES.marquee, key: k('tool.marquee'), icon: 'marquee', description: `拖拽框选；${k('mod.selectAdd')} 加选 / ${k('mod.selectSubtract')} 减选；Tile 图层选择完整对象，像素图层限制编辑范围；${k('edit.selectAll')} 全选，${k('edit.deselect')} / ${k('edit.escape')} 取消` },
       { id: 'transform', name: TOOL_NAMES.transform, key: k('tool.transform'), icon: 'transform', description: `缩放/旋转/平移当前像素图层，${k('transform.commit')} 提交栅格化` },
       { id: 'hand', name: TOOL_NAMES.hand, key: k('tool.hand'), icon: 'hand', description: `拖动平移画布，或按住 ${k('hold.pan')} 临时平移` },
     ],

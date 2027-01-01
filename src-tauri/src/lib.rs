@@ -1,5 +1,6 @@
 mod file_dialog;
 mod recovery;
+mod project;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -14,27 +15,22 @@ use tauri::webview::PageLoadEvent;
 const DISABLE_DEFAULT_CONTEXT_MENU: &str =
     "document.addEventListener('contextmenu', (e) => e.preventDefault(), true);";
 
-#[tauri::command]
-fn save_document(path: String, content: String) -> Result<(), String> {
-    let target = Path::new(&path);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
-        }
-    }
-    replace_file(target, content.as_bytes())
-}
-
 fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    replace_with(path, |file| file.write_all(bytes).map_err(|e| e.to_string()))
+}
+
+fn replace_with(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<(), String>) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let tmp = Path::new(&name);
     let mut file = fs::OpenOptions::new().create_new(true).write(true).open(tmp)
         .map_err(|e| format!("无法创建临时文件: {e}"))?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    let result = write(&mut file).and_then(|_| file.sync_all().map_err(|e| e.to_string()));
     drop(file);
-    result.and_then(|_| fs::rename(tmp, path)).map_err(|e| {
+    result.and_then(|_| fs::rename(tmp, path).map_err(|e| e.to_string())).map_err(|e| {
         let _ = fs::remove_file(tmp);
         format!("保存失败: {e}")
     })
@@ -46,11 +42,6 @@ fn save_png(path: String, bytes: Vec<u8>) -> Result<(), String> {
         return Err("PNG 编码或扩展名错误".into());
     }
     replace_file(Path::new(&path), &bytes)
-}
-
-#[tauri::command]
-fn load_document(path: String) -> Result<String, String> {
-    fs::read_to_string(Path::new(&path)).map_err(|e| format!("读取文件失败: {e}"))
 }
 
 #[tauri::command]
@@ -1639,11 +1630,11 @@ pub fn run() {
             recovery::recovery_read,
             recovery::recovery_write,
             recovery::recovery_release,
-            save_document,
+            project::save_document,
             save_png,
             file_dialog::choose_file,
             file_dialog::finish_exit,
-            load_document,
+            project::load_document,
             document_saved,
             pick_screen_color,
             open_preview_window,

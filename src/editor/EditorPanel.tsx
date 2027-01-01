@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, compositeCanvasDocument, getTileById, wrapPixel, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
+import { selectTileRect, affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, compositeCanvasDocument, getTileById, wrapPixel, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { getShortcuts, isModifierHeld, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 import { Ruler } from '../ui/Ruler';
@@ -74,8 +74,9 @@ export interface EditorPanelProps {
   gridSize: number;
   viewCommand?: ViewCommand;
   onSelectLayer: (id: Id) => void;
-  onSelectTile: (id: Id | null) => void;
-  onMoveTileStart: () => void;
+  onSelectTile: (id: Id | null, toggle?: boolean) => void;
+  selectedIds: ReadonlySet<Id>;
+  tileLayer?: import('../types').TileLayer;
   onMoveTile: (tileId: Id, x: number, y: number) => void;
   onMoveTileEnd: () => void;
   onMoveLayerStart: () => void;
@@ -810,8 +811,12 @@ export function EditorPanel(props: EditorPanelProps) {
     }
 
     // Tile 实例高亮与像素网格（仅主画布裁切范围内可见）
-    const activeTile = isoTile ? undefined : activeTileOf(doc, activeTileId);
-    if (activeTile) {
+    const tileLayer = props.tileLayer;
+    const highlight = tileLayer && marqueeDraft
+      ? new Set(selectTileRect(tileLayer, props.selectedIds, marqueeDraft, marqueeMode))
+      : props.selectedIds;
+    if (tileLayer?.visible) for (const activeTile of tileLayer.tiles) {
+      if (!highlight.has(activeTile.id)) continue;
       const tx = ox + activeTile.x * s;
       const ty = oy + activeTile.y * s;
       ctx.strokeStyle = activeTile.id === activeTileId ? theme['accent'] : theme['select'];
@@ -910,7 +915,7 @@ export function EditorPanel(props: EditorPanelProps) {
         ctx.stroke();
       }
     }
-  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, context, composite, props.repeat, props.peekReference, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld]);
+  }, [doc, effectiveTool, foreground, activeLayerId, activeTileId, activeTileLayerId, view, size, renderTick, hover, context, composite, props.repeat, props.peekReference, props.hideReferences, showGrid, brushSize, brushShape, canPaint, transform, props.checkerSize, props.gridSize, props.selection, props.isolatedTileId, props.floating, theme, transformPreview, lineModHeld, props.tileLayer, props.selectedIds, marqueeDraft, marqueeMode]);
 
   function localPoint(e: React.MouseEvent<HTMLCanvasElement>) {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -946,12 +951,12 @@ export function EditorPanel(props: EditorPanelProps) {
   function handleContextMenu(e: React.MouseEvent<HTMLCanvasElement>) {
     e.preventDefault();
     // 画笔 / 油漆桶 / 吸管的右键用于背景色，此时不再弹出 Tile 上下文菜单
-    if (usesColorButtons(effectiveTool) && canPaint && !transform && !spaceHeld) return;
+    if (!props.tileLayer && usesColorButtons(effectiveTool) && canPaint && !transform && !spaceHeld) return;
     const { sx, sy } = localPoint(e);
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
     const hit = tileAt(wx, wy);
     if (!hit) return;
-    propsRef.current.onSelectTile(hit.id);
+    if (!isoTile) propsRef.current.onSelectTile(hit.id);
     propsRef.current.onOpenTileContextMenu(hit.id, e.clientX, e.clientY);
   }
 
@@ -980,7 +985,7 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
     // 取色 / 绘色工具（画笔、油漆桶、吸管）统一：左键前景色、右键背景色；其余工具右键沿用原有行为
-    const backgroundStroke = e.button === 2 && usesColorButtons(effectiveTool) && canPaint && !transform;
+    const backgroundStroke = !p.tileLayer && e.button === 2 && usesColorButtons(effectiveTool) && canPaint && !transform;
     if (e.button !== 0 && !backgroundStroke) return;
     const colorSource: StrokeColorSource = backgroundStroke ? 'background' : 'foreground';
 
@@ -999,7 +1004,9 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
 
-    if (effectiveTool === 'select') {
+    // 空白处拖动可直接框选，矩形选区工具还允许从对象内部起框。
+    const boxFromSelect = effectiveTool === 'select' && p.tileLayer && !hit;
+    if (effectiveTool === 'select' && !boxFromSelect) {
       // Alt 拖动复制（D-032）：命中选区时复制选区像素为悬浮像素；已有悬浮像素时直接拖动它
       const duplicate = isModifierHeld(sc['mod.duplicate'], e);
       const insideSelection = inSelection(props.selection, Math.floor(wx), Math.floor(wy));
@@ -1038,6 +1045,10 @@ export function EditorPanel(props: EditorPanelProps) {
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
         return;
       }
+      if (hit && p.tileLayer && !duplicate && isModifierHeld(sc['mod.selectAdd'], e)) {
+        p.onSelectTile(hit.id, true);
+        return;
+      }
       if (hit && duplicate) {
         // Alt 拖动 Tile：原位复制出新 Tile（新 ID）后拖动副本，原 Tile 不动
         const copyId = p.onDuplicateTileForDrag(hit.id);
@@ -1048,7 +1059,6 @@ export function EditorPanel(props: EditorPanelProps) {
       }
       if (hit) {
         p.onSelectTile(hit.id);
-        p.onMoveTileStart();
         dragRef.current = { kind: 'move', tileId: hit.id, offsetX: wx - hit.x, offsetY: wy - hit.y };
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       } else {
@@ -1057,7 +1067,7 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
 
-    if (effectiveTool === 'marquee') {
+    if (effectiveTool === 'marquee' || boxFromSelect) {
       const mode = isModifierHeld(sc['mod.selectAdd'], e) ? 'add' : isModifierHeld(sc['mod.selectSubtract'], e) ? 'subtract' : p.selectionMode;
       dragRef.current = {
         kind: 'marquee', startWx: wx, startWy: wy, startSx: sx, startSy: sy,
@@ -1067,7 +1077,7 @@ export function EditorPanel(props: EditorPanelProps) {
       setMarqueeMode(mode);
       setMarqueeDraft(null);
       // 新选区模式：按下左键即清除旧选区，不必等拖动结束
-      if (mode === 'replace') p.onSelectionChange(null, 'replace');
+      if (!p.tileLayer && mode === 'replace') p.onSelectionChange(null, 'replace');
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
       return;
     }
@@ -1200,10 +1210,12 @@ export function EditorPanel(props: EditorPanelProps) {
     if (drag.kind === 'marquee') {
       const { sx, sy } = localPoint(e);
       const { x: wx, y: wy } = screenToWorld(view, sx, sy);
-      // 未拖动（允许 1px 抖动）视为点击：不框选；replace 模式按既有约定取消选择
+      // 点击时 Tile 按一个像素的命中范围选择，像素选区仍按原规则取消。
       const moved = drag.moved || Math.abs(sx - drag.startSx) > 1 || Math.abs(sy - drag.startSy) > 1;
+      const click = props.tileLayer && inEditBounds(wx, wy)
+        ? { x: Math.floor(wx), y: Math.floor(wy), width: 1, height: 1 } : null;
       propsRef.current.onSelectionChange(
-        moved ? marqueeRect(drag.startWx, drag.startWy, wx, wy) : null,
+        moved ? marqueeRect(drag.startWx, drag.startWy, wx, wy) : click,
         drag.mode,
       );
       setMarqueeDraft(null);
@@ -1221,11 +1233,11 @@ export function EditorPanel(props: EditorPanelProps) {
   const outlinePath = useMemo(() => {
     if (transformedSelection !== undefined) return selectionOutlinePath(transformedSelection);
     if (marqueeDraft) {
-      if (marqueeMode === 'replace') return rectOutlinePath(marqueeDraft);
+      if (props.tileLayer || marqueeMode === 'replace') return rectOutlinePath(marqueeDraft);
       return selectionOutlinePath(combineSelection(props.selection, marqueeDraft, marqueeMode));
     }
     return selectionOutlinePath(props.selection);
-  }, [props.selection, marqueeDraft, marqueeMode, transformedSelection]);
+  }, [props.tileLayer, props.selection, marqueeDraft, marqueeMode, transformedSelection]);
   // 1px 描边落在物理像素中心，避免半像素抗锯齿把蚂蚁线冲淡成灰线
   const selectionTransform = `translate(${Math.round(view.offsetX) + 0.5} ${Math.round(view.offsetY) + 0.5}) scale(${view.scale})`;
 

@@ -19,6 +19,10 @@ export interface ToolOptionsBarProps {
   brushShape: BrushShape;
   selectionMode: SelectionMode;
   hasSelection: boolean;
+  tileCount?: number;
+  onEditTile: () => void;
+  onCloneTiles: () => void;
+  onDeleteTiles: () => void;
   bucketTolerance: number;
   bucketContiguous: boolean;
   onSelectAll: () => void;
@@ -65,6 +69,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
       window.removeEventListener('blur', clear);
     };
   }, []);
+  const tilePaint = props.tileCount !== undefined && ['brush', 'line', 'eraser', 'bucket', 'picker'].includes(props.tool);
   const effectiveSelectionMode = heldModifierMode ?? props.selectionMode;
   return (
     <div className={`tool-options-bar ${props.disabled ? 'disabled' : ''}`}>
@@ -88,7 +93,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCommit} title={`提交并栅格化 (${k('transform.commit')})`}>提交 {k('transform.commit')}</button>
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onTransformCancel} title={`取消 (${k('transform.cancel')})`}>取消 {k('transform.cancel')}</button>
         </>
-      ) : props.tool === 'select' && <span className="option-hint">点选并拖动 Tile 实例或参考图图层；按住 {k('hold.tempSelect')} 可临时切换；{k('mod.duplicate')}+拖动复制 Tile 或选区像素</span>}
+      ) : props.tool === 'select' && <span className="option-hint">{props.tileCount !== undefined ? `空白处框选 · 拖动移动 · ${k('mod.duplicate')}+拖动复制` : <>点选并拖动 Tile 实例或参考图图层；按住 {k('hold.tempSelect')} 可临时切换；{k('mod.duplicate')}+拖动复制 Tile 或选区像素</>}</span>}
       {props.tool === 'marquee' && (
         <>
           <span className="option-field">
@@ -106,11 +111,15 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
               ><Icon name={m.icon} viewBox="0.8 0.8 14.4 14.4" /></button>
             ))}
           </span>
-          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title={`全选画布 (${k('edit.selectAll')})`}>全选</button>
-          <span className="option-hint">拖拽框选 · {k('mod.selectAdd')} 加选 · {k('mod.selectSubtract')} 减选 · {k('edit.deselect')} / {k('edit.escape')} 取消 · 仅选区内可编辑像素</span>
+          <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onSelectAll} title={`全选${props.tileCount !== undefined ? '当前层 Tile' : '画布'} (${k('edit.selectAll')})`}>全选</button>
+          <span className="option-hint">拖拽框选 · {k('mod.selectAdd')} 加选 · {k('mod.selectSubtract')} 减选 · {k('edit.deselect')} / {k('edit.escape')} 取消 · {props.tileCount !== undefined ? '选中相交的完整 Tile' : '仅选区内可编辑像素'}</span>
         </>
       )}
-      {props.tool === 'bucket' && (
+      {tilePaint && <>
+        <span className="option-hint">双击 Tile 编辑像素，或切换到框选工具选择多个 Tile</span>
+        <button type="button" className="small-btn" onClick={() => props.onSelectTool('marquee')}>框选 Tile</button>
+      </>}
+      {!tilePaint && props.tool === 'bucket' && (
         <>
           <label className="option-field">
             <span>容差</span>
@@ -132,7 +141,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <span className="option-hint">前景色填充同色区域{props.hasSelection ? ' · 仅限选区内' : ''}</span>
         </>
       )}
-      {(props.tool === 'brush' || props.tool === 'line' || props.tool === 'eraser') && (
+      {!tilePaint && (props.tool === 'brush' || props.tool === 'line' || props.tool === 'eraser') && (
         <>
           <label className="option-field">
             <span>形状</span>
@@ -171,7 +180,15 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           </button>
         </>
       )}
-      {props.tool === 'picker' && <span className="option-hint">从当前像素图层取色；Tile 内容需双击进入单独编辑模式</span>}
+      {!tilePaint && props.tool === 'picker' && <span className="option-hint">从当前像素图层取色；Tile 内容需双击进入单独编辑模式</span>}
+      {!!props.tileCount && (
+        <>
+          <span>选中 {props.tileCount} 个 Tile</span>
+          {props.tileCount === 1 && <button type="button" className="small-btn" onClick={props.onEditTile}>编辑像素</button>}
+          <button type="button" className="small-btn" onClick={props.onCloneTiles}>创建副本</button>
+          <button type="button" className="small-btn" onClick={props.onDeleteTiles}>删除</button>
+        </>
+      )}
       {props.hasSelection && (
         <div className="option-right">
           <button type="button" className="small-btn" disabled={props.disabled} onClick={props.onDeselect} title={`取消选择 (${k('edit.deselect')})`}>取消选择</button>

@@ -6,23 +6,25 @@ import {
 } from '../tiles/templates/model';
 import { decodeImageFile, rgbaToPngBase64 } from '../ui/tiles/common';
 
-const FALLBACK_KEY = 'tilingo-prototype-document';
+// 非桌面开发预览只缓存当前浏览器的二进制快照。
+const FALLBACK_KEY = 'tilingo-preview-v1';
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export async function saveDocument(path: string, content: string): Promise<void> {
+export async function saveDocument(path: string, content: Uint8Array): Promise<void> {
   if (isTauri()) {
-    await invoke<void>('save_document', { path, content });
-    await invoke<void>('document_saved', { path });
+    await invoke<void>('save_document', content, { headers: { 'x-tilingo-path': encodeURIComponent(path) } });
+    // 文件已安全替换，通知失败不能将保存点回退为未保存。
+    await invoke<void>('document_saved', { path }).catch(error => console.warn('工程保存通知失败', error));
   } else {
-    localStorage.setItem(FALLBACK_KEY, content);
+    localStorage.setItem(FALLBACK_KEY, bytesToBase64(new Uint8ClampedArray(content.buffer, content.byteOffset, content.byteLength)));
   }
 }
 
 export async function chooseFile(kind: 'save' | 'open' | 'png', name = '') {
-  if (!isTauri()) return kind === 'open' ? 'browser.tilingo.json' : name;
+  if (!isTauri()) return kind === 'open' ? 'browser.tilingo' : name;
   const safeName = name.replace(/[<>:"/\\|?*]/g, '_');
   return invoke<string | null>('choose_file', { kind, name: safeName });
 }
@@ -43,13 +45,13 @@ export async function savePng(path: string, rgba: Uint8ClampedArray, width: numb
   return target;
 }
 
-export async function loadDocument(path: string): Promise<string> {
+export async function loadDocument(path: string): Promise<Uint8Array> {
   if (isTauri()) {
-    return await invoke<string>('load_document', { path });
+    return new Uint8Array(await invoke<ArrayBuffer>('load_document', { path }));
   }
   const content = localStorage.getItem(FALLBACK_KEY);
   if (!content) throw new Error('浏览器中尚无已保存的文档');
-  return content;
+  return new Uint8Array(base64ToBytes(content));
 }
 
 /** 把 RGBA 像素写入 Windows 系统剪贴板（CF_DIB + 本应用标记），使外部复制可覆盖内部剪贴板 */

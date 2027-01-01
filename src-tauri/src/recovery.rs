@@ -1,9 +1,11 @@
-use serde::{Deserialize, Serialize};
+use crate::project;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State};
+use tauri::ipc::{Request, Response};
+use tauri::{AppHandle, Manager};
 
 #[derive(Default)]
 pub struct Recovery(Mutex<HashMap<String, File>>);
@@ -13,13 +15,6 @@ pub struct Candidate {
     id: String,
     name: String,
     modified: u64,
-}
-
-#[derive(Deserialize)]
-struct Header {
-    name: String,
-    id: String,
-    format: String,
 }
 
 fn directory(app: &AppHandle) -> Result<PathBuf, String> {
@@ -36,10 +31,10 @@ fn target(dir: &Path, id: &str) -> Result<PathBuf, String> {
     if !super::valid_template_id(id) {
         return Err("恢复副本编号无效".into());
     }
-    Ok(dir.join(format!("{id}.json")))
+    Ok(dir.join(format!("{id}.tilingo")))
 }
 
-// 单独锁定旁文件，替换 JSON 时锁仍然有效，进程异常退出后可重新获取。
+// 单独锁定旁文件，替换工程文件 时锁仍然有效，进程异常退出后可重新获取。
 fn lease(path: &Path) -> Result<File, String> {
     let file = OpenOptions::new()
         .create(true)
@@ -58,7 +53,7 @@ impl Recovery {
         let mut found = Vec::new();
         for file in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let path = file.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            if path.extension().and_then(|s| s.to_str()) != Some("tilingo") {
                 continue;
             }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -75,10 +70,9 @@ impl Recovery {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_millis() as u64);
-            let name = fs::read(&path)
+            let name = project::inspect(&path)
                 .ok()
-                .and_then(|data| serde_json::from_slice::<Header>(&data).ok())
-                .filter(|h| h.format == "tilingo-canvas" && h.id == id)
+                .filter(|h| h.id == id)
                 .map_or_else(|| format!("无法读取 · {id}"), |h| h.name);
             found.push(Candidate {
                 id: id.to_owned(),
@@ -90,31 +84,27 @@ impl Recovery {
         Ok(found)
     }
 
-    fn write(&self, dir: &Path, id: String, content: String) -> Result<(), String> {
+    fn write(&self, dir: &Path, id: String, content: &[u8]) -> Result<(), String> {
         let path = target(dir, &id)?;
-        let header: Header = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-        if header.id != id || header.format != "tilingo-canvas" {
-            return Err("画布编号或格式不符".into());
-        }
         let mut locks = self.0.lock().map_err(|e| e.to_string())?;
         if !locks.contains_key(&id) {
             let lock = lease(&path)?;
             if path.exists() {
                 return Err("恢复副本已存在，请先恢复".into());
             }
-            locks.insert(id, lock);
+            locks.insert(id.clone(), lock);
         }
-        super::replace_file(&path, content.as_bytes())
+        project::write(&path, Some(&id), content)
     }
 
-    fn read(&self, dir: &Path, id: String) -> Result<String, String> {
+    fn read(&self, dir: &Path, id: String) -> Result<Vec<u8>, String> {
         let path = target(dir, &id)?;
         let mut locks = self.0.lock().map_err(|e| e.to_string())?;
         let lock = lease(&path)?;
         if path.is_symlink() {
             return Err("恢复路径无效".into());
         }
-        let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let text = project::read(&path, Some(&id))?;
         locks.insert(id, lock);
         Ok(text)
     }
@@ -143,40 +133,41 @@ impl Recovery {
 }
 
 #[tauri::command]
-pub async fn recovery_list(
-    app: AppHandle,
-    state: State<'_, Recovery>,
-) -> Result<Vec<Candidate>, String> {
-    state.list(&directory(&app)?)
+pub async fn recovery_list(app: AppHandle) -> Result<Vec<Candidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Recovery>().list(&directory(&app)?))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn recovery_write(
-    app: AppHandle,
-    state: State<'_, Recovery>,
-    id: String,
-    content: String,
-) -> Result<(), String> {
-    state.write(&directory(&app)?, id, content)
+pub async fn recovery_write(app: AppHandle, request: Request<'_>) -> Result<(), String> {
+    let (id, data) = project::snapshot(&request, "x-tilingo-id")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Recovery>().write(&directory(&app)?, id, &data)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn recovery_read(
-    app: AppHandle,
-    state: State<'_, Recovery>,
-    id: String,
-) -> Result<String, String> {
-    state.read(&directory(&app)?, id)
+pub async fn recovery_read(app: AppHandle, id: String) -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Recovery>()
+            .read(&directory(&app)?, id)
+            .map(Response::new)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn recovery_release(
-    app: AppHandle,
-    state: State<'_, Recovery>,
-    id: String,
-    discard: bool,
-) -> Result<(), String> {
-    state.release(&directory(&app)?, &id, discard)
+pub async fn recovery_release(app: AppHandle, id: String, discard: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Recovery>()
+            .release(&directory(&app)?, &id, discard)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -197,19 +188,20 @@ mod tests {
         let a = Recovery::default();
         let b = Recovery::default();
         let id = "canvas-1";
-        let text = r#"{"format":"tilingo-canvas","name":"初稿","id":"canvas-1"}"#;
+        let text = project::test_frame("初稿", &[1, 2, 3, 0]);
         assert!(target(&dir, "../outside").is_err());
-        a.write(&dir, id.into(), text.into()).unwrap();
-        let latest = text.replace("初稿", "定稿");
-        a.write(&dir, id.into(), latest.clone()).unwrap();
-        assert!(a.write(&dir, id.into(), "invalid".into()).is_err());
+        a.write(&dir, id.into(), &text).unwrap();
+        let latest = project::test_frame("定稿", &[4, 5, 6, 0]);
+        a.write(&dir, id.into(), &latest).unwrap();
+        assert!(a.write(&dir, id.into(), b"invalid").is_err());
         assert!(b.list(&dir).unwrap().is_empty());
         assert!(b.release(&dir, id, true).is_err());
         drop(a);
         let found = b.list(&dir).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "定稿");
-        assert_eq!(b.read(&dir, id.into()).unwrap(), latest);
+        let loaded = b.read(&dir, id.into()).unwrap();
+        assert_eq!(&loaded[12..], &latest[16..]);
         b.release(&dir, id, false).unwrap();
         assert_eq!(b.list(&dir).unwrap().len(), 1);
         b.release(&dir, id, true).unwrap();

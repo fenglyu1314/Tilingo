@@ -41,7 +41,7 @@ mod native {
     pub fn choose(owner: Handle, kind: &str, name: &str) -> Result<Option<String>, String> {
         let (label, ext) = match kind {
             "png" => ("PNG 图片\0*.png\0\0", "png\0"),
-            "save" | "open" => ("Tilingo 画布\0*.json\0\0", "json\0"),
+            "save" | "open" => ("Tilingo 工程\0*.tilingo\0\0", "tilingo\0"),
             _ => return Err("未知文件类型".into()),
         };
         let filter: Vec<u16> = label.encode_utf16().collect();

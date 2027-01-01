@@ -16,7 +16,7 @@ import {
 } from '../ipc/panels';
 import { ContextMenu } from '../ui/Dialogs';
 import { Icon } from '../ui/icons';
-import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag, useSwatchDrag } from '../ui/Panels';
+import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag, useSwatchDrag, useTileGrid } from '../ui/Panels';
 import {
   normalizeBrush, TerrainPaintBar, TilePeeringOverlay, TileTerrainEditor, usePeeringPaint,
   paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint,
@@ -57,7 +57,9 @@ export function PanelWindow() {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const activeTileSnapshot = state?.tiles.find((t) => t.active) ?? null;
   const paintSet = state?.terrainSet ?? null;
+  const [inspect, setInspect] = useState(false);
   const painting = paint.active && !!paintSet;
+  const grid = useTileGrid(state?.activeTileId ?? null, painting, inspect);
   const suppressClickRef = useRef(false);
   const { swatchDrag } = useSwatchDrag(
     (fromIndex, toIndex) => send({ panel: 'tiles', action: 'reorder-tile', fromIndex, toIndex }),
@@ -187,9 +189,13 @@ export function PanelWindow() {
           </>
         )}
         {panel === 'tiles' && (
-          <>
+          <div className="tile-set-panel-body">
             <div className="tile-set-terrain-bar">
               <span className="hint">Tile {state?.tiles.length ?? 0} 个</span>
+              {painting ? <button type="button" className="small-btn active" onClick={() => setPaint({ ...paint, active: false })}>结束绘制</button> :
+              <button type="button" className={inspect ? 'small-btn active' : 'small-btn'}
+                aria-expanded={inspect && !painting}
+                onClick={() => setInspect(v => !v)}>地形配置 {inspect ? '▾' : '▸'}</button>}
               <button
                 type="button" className="icon-btn" title="Tile 集菜单" aria-label="Tile 集菜单"
                 onClick={(e) => {
@@ -220,7 +226,7 @@ export function PanelWindow() {
                 onChange={(brush) => setPaint({ active: true, brush })}
               />
             )}
-            <div className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
+            <div ref={grid} className={`tile-grid ${painting ? 'painting' : ''}`} {...(painting ? paintHandlers : {})}>
               {(state?.tiles ?? []).map((t, index) => {
                 const set = paintSet;
                 const terrainName = t.terrain ? set?.terrains.find((x) => x.id === t.terrain?.terrain)?.name ?? `地形 ${t.terrain.terrain}` : '未归属';
@@ -235,9 +241,11 @@ export function PanelWindow() {
                     key={t.id}
                     type="button"
                     data-tile-id={t.id}
-                    className={`tile-slot ${t.active ? 'selected' : ''}`}
+                    className={`tile-slot ${t.selected || t.active ? 'selected' : ''}`}
                     {...swatchDrag(index, t.id)}
-                    onClick={() => { if (!suppressClickRef.current) send({ panel: 'tiles', action: 'select-tile', id: t.id }); }}
+                    aria-current={t.active}
+                    aria-pressed={t.selected ?? t.active}
+                    onClick={e => { if (!suppressClickRef.current) send({ panel: 'tiles', action: 'select-tile', id: t.id, toggle: !painting && e.ctrlKey }); }}
                     onDoubleClick={() => send({ panel: 'tiles', action: 'isolate-tile', id: t.id })}
                     onContextMenu={(e) => {
                       if (painting && (e.target as Element).closest?.('[data-paint-key]')) return;
@@ -255,10 +263,10 @@ export function PanelWindow() {
               <button type="button" className="tile-slot add-slot" onClick={() => send({ panel: 'tiles', action: 'add-blank-tile' })} title="新建单个 Tile"><Icon name="plus" size={18} /></button>
             </div>
             <div className="panel-footer two-actions">
-              <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'clone-tile' })}>复制</button>
-              <button type="button" disabled={!state?.activeTileId} onClick={() => send({ panel: 'tiles', action: 'delete-tile' })}>删除</button>
+              <button type="button" disabled={!state?.activeTileId || !state.allowTileLayer} onClick={() => send({ panel: 'tiles', action: 'clone-tile' })}>复制</button>
+              <button type="button" disabled={!state?.activeTileId || !state.allowTileLayer} onClick={() => send({ panel: 'tiles', action: 'delete-tile' })}>删除</button>
             </div>
-            <TileTerrainEditor
+            {inspect && !painting && <TileTerrainEditor
               tile={activeTileSnapshot}
               terrainSet={paintSet}
               onChange={(id, terrain) => send({ panel: 'tiles', action: 'set-terrain', id, terrain })}
@@ -267,8 +275,8 @@ export function PanelWindow() {
               onPaintChange={setPaint}
               showPaintBar={false}
               onChangeSet={(set) => send({ panel: 'tiles', action: 'update-terrain-set', set })}
-            />
-          </>
+            />}
+          </div>
         )}
         {panel === 'palette' && (
           <PalettePanel
