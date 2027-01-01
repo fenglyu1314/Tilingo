@@ -513,6 +513,44 @@ export function readPixel(layer: PixelLayer, x: number, y: number): RGBA | null 
   return [layer.rgba[i], layer.rgba[i + 1], layer.rgba[i + 2], layer.rgba[i + 3]];
 }
 
+/** 只合成命中位置的 RGBA，坐标保留小数以定位高清参考图的源像素。 */
+export function sampleCanvasColor(
+  frame: CanvasBase<CanvasLayer>, x: number, y: number,
+  options: { allLayers: boolean; activeId: Id | null; hideReferences?: boolean; peekReference?: boolean },
+): RGBA | null {
+  if (!(x >= 0 && y >= 0 && x < frame.width && y < frame.height)) return null;
+  const { allLayers, activeId, hideReferences, peekReference } = options;
+  const result = new Uint8ClampedArray(4);
+  let found = false;
+  for (const layer of frame.layers) {
+    if (!layer.visible || (!allLayers && layer.id !== activeId)) continue;
+    const reference = isReferenceLayer(layer);
+    if (peekReference ? !reference : hideReferences && reference) continue;
+    found = true;
+    if (layer.type === 'pixel') {
+      const px = Math.floor(x * layer.resolutionScale);
+      const py = Math.floor(y * layer.resolutionScale);
+      if (!allLayers) return readPixel(layer, px, py);
+      const i = (py * layer.width + px) * 4;
+      blendLayer(result, 1, 1, layer.rgba.subarray(i, i + 4), 1, 1, peekReference ? 1 : layer.opacity);
+      continue;
+    }
+    // 主画布逐个叠放 Tile，内部参考图只在单独编辑时显示。
+    for (const tile of layer.tiles) {
+      const tx = Math.floor(x - tile.x), ty = Math.floor(y - tile.y);
+      if (tx < 0 || ty < 0 || tx >= tile.width || ty >= tile.height) continue;
+      const src = new Uint8ClampedArray(4);
+      for (const sub of tile.layers) {
+        if (!sub.visible || isReferenceLayer(sub)) continue;
+        const i = (ty * sub.width + tx) * 4;
+        blendLayer(src, 1, 1, sub.rgba.subarray(i, i + 4), 1, 1, sub.opacity);
+      }
+      blendLayer(result, 1, 1, src, 1, 1, allLayers ? layer.opacity : 1);
+    }
+  }
+  return found || allLayers ? [result[0], result[1], result[2], result[3]] : null;
+}
+
 export function findLayerById(layers: PixelLayer[], id: Id): PixelLayer | undefined {
   return layers.find((l) => l.id === id);
 }

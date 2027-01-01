@@ -383,3 +383,69 @@ test('损坏快照、旧 JSON 及多余字节不会作为有效画布打开', ()
   new DataView(frame.buffer).setUint32(0, 0xffffffff, true);
   assert.throws(() => deserializeDocument(frame), /快照长度/);
 });
+
+test('吸管当前层读取原始 RGBA，所有图层按可见性和透明度合成', () => {
+  const doc = d.createEmptyDocument('取色', 2, 1);
+  const base = doc.layers[0];
+  d.fillLayer(base, [255, 0, 0, 255]);
+  const top = d.createPixelLayer(2, 1);
+  top.rgba.set([0, 0, 255, 255, 4, 5, 6, 0]);
+  top.opacity = 0.5;
+  doc.layers.push(top);
+  const current = { allLayers: false, activeId: top.id };
+  const all = { ...current, allLayers: true };
+  assert.deepEqual(d.sampleCanvasColor(doc, 0, 0, current), [0, 0, 255, 255]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 1, 0, current), [4, 5, 6, 0]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 0, 0, all), [128, 0, 128, 255]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 1, 0, all), [255, 0, 0, 255]);
+  top.visible = false;
+  assert.equal(d.sampleCanvasColor(doc, 0, 0, current), null);
+  assert.deepEqual(d.sampleCanvasColor(doc, 0, 0, all), [255, 0, 0, 255]);
+  assert.equal(d.sampleCanvasColor(doc, -0.01, 0, all), null);
+  assert.equal(d.sampleCanvasColor(doc, 2, 0, all), null);
+  base.visible = false;
+  assert.deepEqual(d.sampleCanvasColor(doc, 0, 0, all), [0, 0, 0, 0]);
+});
+
+test('高清参考图按源像素取色，支持隐藏和临时仅显示参考图', () => {
+  const doc = d.createEmptyDocument('参考图', 2, 1);
+  const ref = d.createReferenceLayer(doc, 4);
+  ref.opacity = 0.5;
+  d.writePixel(ref, 7, 3, [40, 80, 150, 240], false);
+  doc.layers.unshift(ref);
+  const current = { allLayers: false, activeId: ref.id };
+  const all = { allLayers: true, activeId: doc.layers[1].id };
+  assert.deepEqual(d.sampleCanvasColor(doc, 1.74, 0.99, current), [0, 0, 0, 0]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 1.75, 0.99, current), [40, 80, 150, 240]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 1.99, 0.99, all), [40, 80, 150, 120]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 1.99, 0.99, { ...all, hideReferences: true }), [0, 0, 0, 0]);
+  d.fillLayer(doc.layers[1], [70, 30, 10, 255]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 1.99, 0.99, { ...all, peekReference: true }), [40, 80, 150, 240]);
+});
+
+test('吸管按画布层序采样重叠 Tile，子参考层只在单独编辑中可见', () => {
+  const doc = d.createEmptyDocument('拼格', 3, 2);
+  const group = d.createTileLayer();
+  const a = d.createTileInstance(2, 2, 'A', -1, 0);
+  const b = d.createTileInstance(2, 2, 'B', 0, 1);
+  d.writePixel(a.layers[0], 1, 1, [230, 20, 70, 255], false);
+  d.fillLayer(b.layers[0], [10, 60, 130, 255]);
+  b.layers[0].opacity = 0.5;
+  const ref = d.createReferenceLayer(b, 2);
+  d.fillLayer(ref, [4, 5, 6, 255]);
+  b.layers.push(ref);
+  group.tiles.push(a, b);
+  doc.layers.push(group);
+  const all = { allLayers: true, activeId: doc.layers[0].id };
+  const current = { allLayers: false, activeId: group.id };
+  const raw = d.sampleCanvasColor(doc, 0.5, 1.5, current);
+  assert.deepEqual(raw, Array.from(d.compositeCanvasDocument(doc).slice(12, 16)));
+  assert.deepEqual(d.sampleCanvasColor(b, 0.5, 0.5, all), [4, 5, 6, 255]);
+  group.opacity = 0.4;
+  d.fillLayer(doc.layers[0], [12, 20, 30, 255]);
+  assert.deepEqual(d.sampleCanvasColor(doc, 0, 1, current), raw);
+  const composite = d.compositeCanvasDocument(doc);
+  for (let i = 0; i < 6; i++) {
+    assert.deepEqual(d.sampleCanvasColor(doc, i % 3, Math.floor(i / 3), all), Array.from(composite.slice(i * 4, i * 4 + 4)));
+  }
+});

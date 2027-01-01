@@ -105,14 +105,14 @@
 - **提取色板**：`ExtractPaletteDialog`（`src/ui/PaletteDialogs.tsx`）支持「从当前画布」与「从图片文件」（`<input type="file">` + `createImageBitmap` / `getImageData`，不新增依赖）。当前画布取合成结果（与导出一致，排除参考图；Tile 单独编辑模式取该 Tile 合成结果）；算法为 `extractPaletteColors`：默认精确 RGBA 出现频次（像素画保真），可选中位切分量化（每箱取频次最高的真实色作代表，适合照片 / 抗锯齿图）；可设最大色数 8–128、是否包含全透明色，目标为新建 / 追加 / 替换色板，替换与追加需解锁。超大图片按取样上限截断（性能实测 `[待验证]`）。
 - 调色板面板不含拾色器按钮（D-038 删除）；前景色拾色器仍位于工具箱色块与颜色面板。
 
-## 5. 画布吸管
+## 5. 画布吸管（D-069）
 
-- 工具 `picker`（快捷键 `I`，`EditorTool` 之一）在可绘制时可用；`ColorButton`、颜色面板及色块就地编辑器的 `onCanvasPick` 都指向 `handleSelectTool('picker')`，浮动面板经 `color` 面板的 `activate-canvas-picker` 动作回传（调色板自身入口已由 D-038 删除）。
-- `pickCanvasColor(wx, wy, hit)`（`src/editor/EditorPanel.tsx`）按画布世界坐标读取**当前激活图层**的真实 RGBA（含 alpha）：普通像素图层用 `readPixel(layer, px, py)`；命中 Tile 时先由 `strokeTargetAt` 定位目标，再换算 Tile 内局部坐标读取 Tile 内部图层。
-- 点击（`handlePointerDown`）在可编辑范围内（画布 W×H；Tile 单独编辑模式下为该 Tile 矩形，D-030）原样取 RGBA，完全透明像素同样取色；取色不进入绘制分支、不产生撤销记录。
-- 左键写入前景色、右键写入背景色（`onPickColor(color, 'foreground' | 'background')`）；画笔、油漆桶、吸管共用 `usesColorButtons()` 判定，三者右键均不弹出 Tile 上下文菜单。
-- 无悬停预览；吸管工具生效时画布光标为吸管图标（`PICKER_CURSOR`，SVG data URL，热点在尖端，回退 `crosshair`）。
-- 画笔工具下按住 Alt 临时切换为吸管（`App.tsx` 的 `tempPicker` → `EditorPanel` 的 `effectiveTool`），松开或窗口失焦恢复；Alt 按下 / 松开均 `preventDefault`，避免激活窗口菜单。
+- 打开画布后可从工具箱、快捷键 `I` 或颜色面板进入吸管。参考图和 Tile 图层都可取色，不改变绘制权限。
+- 工具选项栏的「取色范围」默认选中「当前图层」。当前运行期间切换工具或画布保留选择，关闭软件后重置。画笔、直线和油漆桶的临时吸管（默认按住 Alt）共用此设置。
+- **当前图层**读取可见像素层的原始 RGBA，保留完全透明像素的颜色，不叠加图层不透明度。选中 Tile 图层时只合成该层命中的 Tile，保留各子层不透明度。当前层隐藏时不改变颜色。
+- **所有图层**按画布显示顺序和不透明度叠加可见图层及悬浮像素，包括参考图和 Tile。隐藏参考图时跳过参考图，临时仅显示参考图时按完整不透明度采样。网格、棋盘格和选框不参与取色。
+- `src/editor/EditorPanel.tsx` 将点击位置换算到当前画布，`src/model/document.ts` 的 `sampleCanvasColor` 只计算命中位置。参考图按分辨率倍率读取源像素。主画布不显示 Tile 内部参考图，单独编辑时可采样该 Tile 的可见子层及其参考图，不混入父画布。
+- 左键取前景色，右键取背景色。吸管右键不弹出 Tile 菜单。取色不修改文档或撤销历史。吸管使用尖端为热点的光标，无悬停预览。
 
 ## 6. 全屏吸管（Windows）
 

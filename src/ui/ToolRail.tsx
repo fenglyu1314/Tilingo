@@ -44,7 +44,7 @@ const GROUPS = (sc: ShortcutMap): { id: EditorTool; name: string; key: string; i
       { id: 'eraser', name: TOOL_NAMES.eraser, key: k('tool.eraser'), icon: 'eraser', description: '擦除当前像素图层', paint: true },
       { id: 'bucket', name: TOOL_NAMES.bucket, key: k('tool.bucket'), icon: 'bucket', description: `用前景色填充同色区域；容差与「连续」在工具选项栏设置；有选区时仅限选区内；按住 ${k('hold.tempPicker')} 临时吸管`, paint: true },
     ],
-    [{ id: 'picker', name: TOOL_NAMES.picker, key: k('tool.picker'), icon: 'picker', description: '从当前像素图层取色', paint: true }],
+    [{ id: 'picker', name: TOOL_NAMES.picker, key: k('tool.picker'), icon: 'picker', description: '取当前图层或所有可见图层的颜色，支持参考图和 Tile。左键取前景色，右键取背景色' }],
   ];
 };
 

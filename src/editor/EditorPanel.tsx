@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { selectTileRect, affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, compositeCanvasDocument, getTileById, wrapPixel, cutTransformSource, findLayerById, hitTile, inSelection, isReferenceLayer, readPixel, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
+import { selectTileRect, affineCorners, brushMask, clipSelection, combineSelection, compositeCanvas, compositeCanvasDocument, getTileById, wrapPixel, cutTransformSource, hitTile, inSelection, isReferenceLayer, sampleCanvasColor, blendLayer, selectionRectFromPoints, transformSelection, writeTransformResult } from '../model/document';
 import type { AffineMatrix, BrushShape, CanvasDocument, CanvasLayer, EditorTool, FloatingPixels, Id, PixelLayer, RGBA, SelectionMask, SelectionMode, SelectionRect, TileInstance, TransformSession, ViewTransform } from '../types';
 import { getShortcuts, isModifierHeld, useShortcuts, type ShortcutId } from '../ipc/shortcuts';
 import { Ruler } from '../ui/Ruler';
@@ -12,10 +12,6 @@ export interface HoverInfo { worldX: number | null; worldY: number | null; pixel
 export type StrokeTarget = { kind: 'tile'; tileId: Id; layerId: Id } | { kind: 'canvas'; layerId: Id };
 /** 颜色来源：左键前景色、右键背景色（画笔、油漆桶、吸管通用）；画笔一笔内固定 */
 export type StrokeColorSource = 'foreground' | 'background';
-
-function usesColorButtons(tool: EditorTool): boolean {
-  return tool === 'brush' || tool === 'line' || tool === 'bucket' || tool === 'picker';
-}
 
 /** 上色工具（画笔 / 直线 / 油漆桶）按住 hold.tempPicker 可临时切换为吸管；橡皮只写透明像素，不需要取色 */
 export function supportsTempPicker(tool: EditorTool): boolean {
@@ -65,6 +61,7 @@ export interface EditorPanelProps {
   /** Alt 拖动 Tile：原位复制出新 Tile 并返回其 ID */
   onDuplicateTileForDrag: (tileId: Id) => Id | null;
   canPaint: boolean;
+  sampleAllLayers: boolean;
   transform: TransformSession | null;
   /** 当前画布的位图选区（世界像素坐标），null 表示无选区 */
   selection: SelectionMask | null;
@@ -890,7 +887,7 @@ export function EditorPanel(props: EditorPanelProps) {
     const activeLayer = doc.layers.find((l) => l.id === activeLayerId);
     if (hover && (isoTile || activeLayer?.visible) && canPaint && !transform
       && effectiveTool !== 'hand' && effectiveTool !== 'select'
-      && effectiveTool !== 'marquee' && effectiveTool !== 'bucket'
+      && effectiveTool !== 'marquee' && effectiveTool !== 'bucket' && effectiveTool !== 'picker'
       && (inEditBounds(hover.wx, hover.wy) || (repeatTool && insideRepeat(hover.wx, hover.wy)))) {
       const tile = isoTile ? isoTile : null;
       if ((!isoTile && activeLayer?.type === 'pixel') || tile) {
@@ -934,24 +931,41 @@ export function EditorPanel(props: EditorPanelProps) {
     return active.type === 'pixel' && !isReferenceLayer(active) ? { kind: 'canvas', layerId: active.id } : null;
   }
 
-  /** 读取当前激活图层在画布世界坐标处的真实 RGBA（含 alpha），供吸管点击与悬停预览共用 */
-  function pickCanvasColor(wx: number, wy: number, hit: TileInstance | undefined): RGBA | null {
-    if (!inEditBounds(wx, wy)) return null;
-    const target = strokeTargetAt(hit);
-    if (!target) return null;
-    const tileForTarget = target.kind === 'tile' ? activeTileOf(doc, target.tileId) : undefined;
-    const px = tileForTarget ? Math.floor(wx - tileForTarget.x) : Math.floor(wx);
-    const py = tileForTarget ? Math.floor(wy - tileForTarget.y) : Math.floor(wy);
-    const layer = target.kind === 'tile'
-      ? findLayerById(tileForTarget?.layers ?? [], target.layerId)
-      : doc.layers.find((l): l is PixelLayer => l.id === target.layerId);
-    return layer ? readPixel(layer, px, py) : null;
+  // 取色是只读操作，不依赖图层是否允许画笔写入。
+  function picking(altKey: boolean) {
+    return effectiveTool === 'picker' || (altKey && sc['hold.tempPicker'] === 'Alt' && supportsTempPicker(effectiveTool));
+  }
+
+  function pickCanvasColor(wx: number, wy: number): RGBA | null {
+    const copy = !inEditBounds(wx, wy);
+    if (copy && (!insideRepeat(wx, wy) || props.peekReference)) return null;
+    const x = wx - editBounds.x0, y = wy - editBounds.y0;
+    const color = sampleCanvasColor(frame, copy ? wrapPixel(x, frame.width) : x, copy ? wrapPixel(y, frame.height) : y, {
+      allLayers: props.sampleAllLayers,
+      activeId: isoTile ? isoLayer?.id ?? null : activeLayerId,
+      hideReferences: props.hideReferences || copy,
+      peekReference: props.peekReference,
+    });
+    const fl = props.floating;
+    if (!color || !props.sampleAllLayers || copy || props.peekReference || !fl || fl.docId !== doc.id) return color;
+    const fx = Math.floor((wx - fl.bx - fl.dx) * fl.scale);
+    const fy = Math.floor((wy - fl.by - fl.dy) * fl.scale);
+    if (fx < 0 || fy < 0 || fx >= fl.bw * fl.scale || fy >= fl.bh * fl.scale) return color;
+    const i = (fy * fl.bw * fl.scale + fx) * 4;
+    const result = new Uint8ClampedArray(color);
+    blendLayer(result, 1, 1, fl.rgba.subarray(i, i + 4), 1, 1, 1);
+    return [result[0], result[1], result[2], result[3]];
+  }
+
+  function usesColorButtons(altKey: boolean) {
+    return !spaceHeld && !transform && (picking(altKey) ||
+      (!props.tileLayer && canPaint && (effectiveTool === 'brush' || effectiveTool === 'line' || effectiveTool === 'bucket')));
   }
 
   function handleContextMenu(e: React.MouseEvent<HTMLCanvasElement>) {
     e.preventDefault();
     // 画笔 / 油漆桶 / 吸管的右键用于背景色，此时不再弹出 Tile 上下文菜单
-    if (!props.tileLayer && usesColorButtons(effectiveTool) && canPaint && !transform && !spaceHeld) return;
+    if (usesColorButtons(e.altKey)) return;
     const { sx, sy } = localPoint(e);
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
     const hit = tileAt(wx, wy);
@@ -976,7 +990,6 @@ export function EditorPanel(props: EditorPanelProps) {
   function handlePointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
     const { sx, sy } = localPoint(e);
     const { x: wx, y: wy } = screenToWorld(view, sx, sy);
-    const hit = tileAt(wx, wy);
     const p = propsRef.current;
 
     if (e.button === 1 || spaceHeld || effectiveTool === 'hand') {
@@ -985,10 +998,16 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
     // 取色 / 绘色工具（画笔、油漆桶、吸管）统一：左键前景色、右键背景色；其余工具右键沿用原有行为
-    const backgroundStroke = !p.tileLayer && e.button === 2 && usesColorButtons(effectiveTool) && canPaint && !transform;
+    const backgroundStroke = e.button === 2 && usesColorButtons(e.altKey);
     if (e.button !== 0 && !backgroundStroke) return;
     const colorSource: StrokeColorSource = backgroundStroke ? 'background' : 'foreground';
-
+    if (!transform && picking(e.altKey)) {
+      const color = pickCanvasColor(wx, wy);
+      if (color) p.onPickColor(color, colorSource);
+      else if (inEditBounds(wx, wy)) p.onStatus('当前图层不可见，请显示图层或切换到所有图层取色');
+      return;
+    }
+    const hit = tileAt(wx, wy);
     if (transform) {
       const part = hitTransform(transform.matrix, wx, wy, view.scale);
       if (part.kind === 'rotate') {
@@ -1087,17 +1106,6 @@ export function EditorPanel(props: EditorPanelProps) {
     // 可编辑范围内绘制（画布 W×H，单独编辑时为 Tile 矩形）；目标由当前唯一激活图层决定
     const onCopy = repeatTool && insideRepeat(wx, wy);
     if (!inEditBounds(wx, wy) && !onCopy) return;
-    // 指针事件自带修饰键状态：即使临时态尚未同步，按住 Alt 也即时按吸管取色
-    const pickerNow = effectiveTool === 'picker'
-      || (e.altKey && getShortcuts()['hold.tempPicker'] === 'Alt' && supportsTempPicker(effectiveTool) && canPaint);
-    if (pickerNow) {
-      const picked = onCopy ? pickCanvasColor(
-        editBounds.x0 + wrapPixel(Math.floor(wx - editBounds.x0), frame.width),
-        editBounds.y0 + wrapPixel(Math.floor(wy - editBounds.y0), frame.height), isoTile)
-        : pickCanvasColor(wx, wy, hit);
-      if (picked) p.onPickColor([picked[0], picked[1], picked[2], picked[3]], colorSource);
-      return;
-    }
     const target = strokeTargetAt(onCopy ? isoTile : hit);
     if (!target) {
       // 主画布激活 Tile 图层时，写入类工具给出明确提示（D-034）
@@ -1259,8 +1267,8 @@ export function EditorPanel(props: EditorPanelProps) {
       : effectiveTool === 'select'
         ? (dragRef.current?.kind === 'move' || dragRef.current?.kind === 'move-layer' || dragRef.current?.kind === 'float' ? 'move' : 'default')
         : effectiveTool === 'marquee' || effectiveTool === 'bucket' ? 'crosshair'
-          : !canPaint ? 'not-allowed'
-            : effectiveTool === 'picker' ? PICKER_CURSOR : 'crosshair';
+          : effectiveTool === 'picker' ? PICKER_CURSOR
+            : !canPaint ? 'not-allowed' : 'crosshair';
 
   return (
     <div className="editor-stage">

@@ -250,6 +250,7 @@ export default function App() {
   const [documents, setDocuments] = useState<CanvasDocument[]>([]);
   const [activeDocId, setActiveDocId] = useState<Id | null>(null);
   const [tool, setTool] = useState<EditorTool>('brush');
+  const [sampleAllLayers, setSampleAllLayers] = useState(false);
   const [brushSize, setBrushSize] = useState(1);
   const [brushShape, setBrushShape] = useState<BrushShape>('circle');
   const [selectionMode, setSelectionMode] = useState<SelectionMode>('replace');
@@ -1230,7 +1231,7 @@ export default function App() {
     cancelTransform();
     setTempSelect(false);
     setTempPicker(false);
-    const allowed = canPaintRef.current || nextTool === 'select' || nextTool === 'hand' || nextTool === 'marquee';
+    const allowed = canPaintRef.current || nextTool === 'picker' || nextTool === 'select' || nextTool === 'hand' || nextTool === 'marquee';
     setTool(allowed ? nextTool : 'select');
   }
 
@@ -2551,7 +2552,7 @@ export default function App() {
       else if (is('tool.brush') && paint) setTool('brush');
       else if (is('tool.line') && paint) setTool('line');
       else if (is('tool.eraser') && paint) setTool('eraser');
-      else if (is('tool.picker') && paint) setTool('picker');
+      else if (is('tool.picker') && doc) setTool('picker');
       else handled = false;
       if (handled) {
         e.preventDefault();
@@ -2587,7 +2588,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (!canPaint && (tool === 'brush' || tool === 'line' || tool === 'eraser' || tool === 'picker' || tool === 'bucket')) {
+    if (!canPaint && (tool === 'brush' || tool === 'line' || tool === 'eraser' || tool === 'bucket')) {
       setTool('select');
       setTempPicker(false);
     }
@@ -3148,6 +3149,8 @@ export default function App() {
         tool={toolState.effectiveTool}
         disabled={!doc}
         canPaint={canPaint}
+        sampleAllLayers={sampleAllLayers}
+        onSampleAllLayersChange={setSampleAllLayers}
         brushSize={brushSize}
         brushShape={brushShape}
         selectionMode={selectionMode}
@@ -3262,6 +3265,7 @@ export default function App() {
               onMoveFloating={handleMoveFloating}
               onDuplicateTileForDrag={handleDuplicateTileForDrag}
               canPaint={canPaint}
+              sampleAllLayers={sampleAllLayers}
               transform={transform && transform.beforeDoc.id === doc.id ? transform : null}
               selection={tileLayer ? null : selection}
               selectedIds={selectedIds}

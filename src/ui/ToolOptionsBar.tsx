@@ -15,6 +15,8 @@ export interface ToolOptionsBarProps {
   /** 无画布时整条选项栏禁用（灰色不可使用） */
   disabled?: boolean;
   canPaint: boolean;
+  sampleAllLayers: boolean;
+  onSampleAllLayersChange: (all: boolean) => void;
   brushSize: number;
   brushShape: BrushShape;
   selectionMode: SelectionMode;
@@ -69,7 +71,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
       window.removeEventListener('blur', clear);
     };
   }, []);
-  const tilePaint = props.tileCount !== undefined && ['brush', 'line', 'eraser', 'bucket', 'picker'].includes(props.tool);
+  const tilePaint = props.tileCount !== undefined && ['brush', 'line', 'eraser', 'bucket'].includes(props.tool);
   const effectiveSelectionMode = heldModifierMode ?? props.selectionMode;
   return (
     <div className={`tool-options-bar ${props.disabled ? 'disabled' : ''}`}>
@@ -84,7 +86,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <option value="line" disabled={!props.canPaint}>直线 ({k('tool.line')})</option>
           <option value="eraser" disabled={!props.canPaint}>橡皮 ({k('tool.eraser')})</option>
           <option value="bucket" disabled={!props.canPaint}>油漆桶 ({k('tool.bucket')})</option>
-          <option value="picker" disabled={!props.canPaint}>吸管 ({k('tool.picker')})</option>
+          <option value="picker">吸管 ({k('tool.picker')})</option>
         </select>
       </label>
       <span className="option-sep" />
@@ -180,7 +182,21 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           </button>
         </>
       )}
-      {!tilePaint && props.tool === 'picker' && <span className="option-hint">从当前像素图层取色；Tile 内容需双击进入单独编辑模式</span>}
+      {props.tool === 'picker' && (
+        <>
+          <label className="option-field">
+            <span>取色范围</span>
+            <select disabled={props.disabled} value={props.sampleAllLayers ? 'all' : 'current'}
+              onChange={e => props.onSampleAllLayersChange(e.target.value === 'all')}>
+              <option value="current">当前图层</option>
+              <option value="all">所有图层</option>
+            </select>
+          </label>
+          <span className="option-hint">
+            {props.sampleAllLayers ? '合成所有可见图层，包含参考图和 Tile' : '仅取当前图层原色'} · 左键前景色 · 右键背景色
+          </span>
+        </>
+      )}
       {!!props.tileCount && (
         <>
           <span>选中 {props.tileCount} 个 Tile</span>
