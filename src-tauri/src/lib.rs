@@ -4,6 +4,7 @@ mod startup;
 mod win32;
 mod recovery;
 mod project;
+mod recent;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -1150,6 +1151,15 @@ fn panel_drag_move(app: AppHandle, panel: String, offset_x: f64, offset_y: f64, 
 }
 
 #[tauri::command]
+fn set_panels_visible(app: AppHandle, visible: bool) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("panel-") {
+            let _ = if visible { window.show() } else { window.hide() };
+        }
+    }
+}
+
+#[tauri::command]
 fn close_panel_window(app: AppHandle, panel: String) -> Result<(), String> {
     let label = format!("panel-{panel}");
     if let Some(window) = app.get_webview_window(&label) {
@@ -1479,6 +1489,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup::startup_progress,
+            recent::recent_files,
+            recent::recent_image,
+            recent::check_recent,
+            recent::reveal_recent,
+            set_panels_visible,
             recovery::recovery_list,
             recovery::recovery_read,
             recovery::recovery_write,

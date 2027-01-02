@@ -106,6 +106,36 @@ fn manifest(archive: &mut Archive) -> Result<Manifest> {
     Ok(info)
 }
 
+// 首页只取预览和必要的尺寸，不读取画布像素块。
+pub fn preview(path: &Path, dimensions: bool) -> Result<(Vec<u8>, Option<(u32, u32)>)> {
+    let mut archive = open(path)?;
+    manifest(&mut archive)?;
+    let mut png = Vec::new();
+    append(&mut archive, "thumbnail.png", 128 << 10, &mut png)?;
+    let info = png::Decoder::new(std::io::Cursor::new(&png))
+        .read_info()
+        .map_err(error)?;
+    let (w, h) = info.info().size();
+    if !(1..=128).contains(&w) || !(1..=128).contains(&h) {
+        return Err("预览尺寸无效".into());
+    }
+    let size = if dimensions {
+        #[derive(Deserialize)]
+        struct Size {
+            width: u32,
+            height: u32,
+        }
+        let mut bytes = Vec::new();
+        append(&mut archive, "document.json", MAX_META, &mut bytes)?;
+        serde_json::from_slice::<Size>(&bytes)
+            .ok()
+            .map(|s| (s.width, s.height))
+    } else {
+        None
+    };
+    Ok((png, size))
+}
+
 pub fn inspect(path: &Path) -> Result<Manifest> {
     manifest(&mut open(path)?)
 }

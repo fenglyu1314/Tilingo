@@ -197,6 +197,8 @@ import {
   type ContextMenuItem, type NewCanvasBgMode,
 } from './ui/Dialogs';
 import { DockPanel } from './ui/DockPanel';
+import { Home } from './ui/Home';
+import { filename, pinnedFirst, useRecent } from './ipc/recent';
 import { MenuBar, type MenuGroup } from './ui/MenuBar';
 import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels';
 import { ExtractPaletteDialog, type ExtractTarget } from './ui/PaletteDialogs';
@@ -251,17 +253,14 @@ function resolveToolState(args: {
 export default function App() {
   const [startupPending, finishStartupTask] = useReducer(finishTask, Object.keys(startupTasks) as StartupTask[]);
   const restorePanels = useRef<PanelGeometry[]>([]);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   // 隐藏的 WebView 可能暂停动画帧。等待 React 提交包含最后一项结果的界面即可交接。
   useEffect(() => {
     if (!isTauri()) return;
     let live = true;
     void invoke('startup_progress', startupProgress(startupPending)).then(() => {
       if (!live || startupPending.length) return;
-      for (const { panel, x, y, width, height } of restorePanels.current) {
-        void openPanelWindow(panel, { x, y, width, height });
-        setTimeout(() => void emitPanelSync(panel, buildPanelSyncRef.current(panel)), 400);
-      }
-      restorePanels.current = [];
+      setWorkspaceReady(true);
     }).catch(error => console.error('无法更新启动窗口', error));
     return () => { live = false; };
   }, [startupPending]);
@@ -485,6 +484,21 @@ export default function App() {
     if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
     noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2600);
   };
+
+  const recent = useRecent(showNotice, workspaceReady);
+  const clearRecent = useRef<HTMLDialogElement>(null);
+  const showClearRecent = () => clearRecent.current?.showModal();
+  const editing = !!doc;
+  useEffect(() => {
+    if (!workspaceReady || !isTauri()) return;
+    void invoke('set_panels_visible', { visible: editing }).catch(error => console.error(error));
+    if (!editing) return;
+    for (const { panel, x, y, width, height } of restorePanels.current) {
+      void openPanelWindow(panel, { x, y, width, height });
+      setTimeout(() => void emitPanelSync(panel, buildPanelSyncRef.current(panel)), 400);
+    }
+    restorePanels.current = [];
+  }, [workspaceReady, editing]);
 
   /** 主画布是否激活 Tile 图层（此时 Tile 内部像素不可直接写入，D-034） */
   const isTileLayerActive = (current: CanvasDocument | null): boolean =>
@@ -1839,7 +1853,7 @@ export default function App() {
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [editing]);
 
   const dockLayout = useMemo(
     () => resolveDockLayout(dockColumnHeight, dockOrder, collapsedPanels, panelHeights),
@@ -1943,6 +1957,7 @@ export default function App() {
   }, []);
 
   const handleResetLayout = () => {
+    restorePanels.current = [];
     for (const p of floatingPanels) void closePanelWindow(p);
     floatGeometryRef.current = {};
     setFloatingPanels([]);
@@ -2248,6 +2263,7 @@ export default function App() {
       const revision = session.revision;
       await saveDocument(path, serializeDocument(current));
       session.markSaved(path, revision);
+      await recent.change({ kind: 'use', path, width: current.width, height: current.height });
       refreshHistory();
       setStatus('已保存 ' + path);
       if (!session.dirty) await clearRecovery(id).catch(error =>
@@ -2352,23 +2368,29 @@ export default function App() {
     return true;
   }
 
-  async function handleLoad(dropped?: string[]) {
+  async function handleLoad(dropped?: string[], relocate?: string) {
     if (opening.current) { showNotice('正在打开工程，请稍候'); return; }
     if (!canOpenProjects()) return;
     opening.current = true;
     try {
       const paths = dropped ?? [await chooseFile('open')];
       const loaded: CanvasDocument[] = [];
+      const used: { path: string; width: number; height: number }[] = [];
       const failed: string[] = [];
       let target: CanvasDocument | undefined;
       for (const path of paths) {
         if (!path || !canOpenProjects()) return;
         const existing = pathOwner(path);
-        if (existing) { target = existing; continue; }
+        if (existing) {
+          target = existing;
+          used.push({ path, width: existing.width, height: existing.height });
+          continue;
+        }
         try {
           const canvas = deserializeDocument(await loadDocument(path));
           if (!canOpenProjects()) return;
           const owner = pathOwner(path);
+          used.push({ path, width: canvas.width, height: canvas.height });
           if (owner) { target = owner; continue; }
           canvas.id = newId();
           canvas.savePath = path;
@@ -2386,6 +2408,7 @@ export default function App() {
         setStatus(loaded.length > 1 ? `已打开 ${loaded.length} 个画布` :
           loaded.length ? '已打开 ' + loaded[0].savePath : '画布已打开 · ' + target.name);
       }
+      for (const file of used) void recent.change({ kind: 'use', ...file, relocate });
       if (failed.length) showNotice(`${failed.length} 个工程打开失败 · ${failed[0]}`);
     } catch (error) {
       showNotice('打开失败 · ' + String(error));
@@ -2596,6 +2619,7 @@ export default function App() {
     const nativeManaged = (binding: string | null) => binding === 'Alt' && nativeAltRef.current !== null;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (clearRecent.current?.open || (e.key === ' ' && e.target instanceof HTMLElement && e.target.closest('.home button'))) return;
       if (closing || candidates.length || (e.target instanceof HTMLElement && e.target.closest('.peek-reference') && e.key === ' ')) return;
       // Alt 单按会激活窗口菜单并抢走焦点，统一阻止
       if (e.key === 'Alt') e.preventDefault();
@@ -3146,6 +3170,13 @@ export default function App() {
       items: [
         { label: '新建画布…', shortcut: keyLabel('file.new'), action: fileCommands['file.new'] },
         { label: '打开画布…', shortcut: keyLabel('file.open'), action: fileCommands['file.open'] },
+        { label: '最近打开', disabled: !recent.rows.length, children: [
+          ...[...recent.rows].sort(pinnedFirst).map(row => ({
+            label: (row.pinned ? '★  ' : '') + filename(row.path), title: row.path, action: () => void handleLoad([row.path]),
+          })),
+          { label: 'divider', divider: true },
+          { label: '清除最近记录…', action: showClearRecent },
+        ] },
         { label: 'divider', divider: true },
         { label: '保存画布', shortcut: keyLabel('edit.save'), action: fileCommands['edit.save'], disabled: !doc },
         { label: '画布另存为…', shortcut: keyLabel('file.saveAs'), action: fileCommands['file.saveAs'], disabled: !doc },
@@ -3219,7 +3250,7 @@ export default function App() {
         ...PANEL_IDS.map((p) => ({
           label: `显示「${PANEL_TITLES[p]}」面板`,
           action: () => handleShowPanel(p),
-          disabled: dockOrder.includes(p),
+          disabled: !doc || dockOrder.includes(p),
         })),
         { label: 'divider', divider: true },
         { label: '复位布局', action: handleResetLayout },
@@ -3286,7 +3317,18 @@ export default function App() {
           </div>
         </dialog>
       )}
+      <dialog ref={clearRecent} className="save-dialog" aria-label="清除最近记录">
+        <h2>清除所有最近记录？</h2>
+        <p>将移除全部记录和缩略图缓存，包括已固定的画布。磁盘上的工程文件会保留。</p>
+        <form method="dialog" className="workspace-actions">
+          <button autoFocus>取消</button>
+          <button className="primary" onClick={() => void recent.change({ kind: 'clear' })}>清除记录</button>
+        </form>
+      </dialog>
       <MenuBar groups={menuGroups} />
+      {!doc ? <Home recent={recent} create={newCanvas} clear={showClearRecent} notify={showNotice}
+        open={(path, relocate) => void handleLoad(path ? [path] : undefined, relocate)}
+        keys={[keyLabel('file.new'), keyLabel('file.open')]} /> : <>
       <ToolOptionsBar
         tool={toolState.effectiveTool}
         disabled={!doc}
@@ -3365,7 +3407,6 @@ export default function App() {
             )}
             <span className="tab-mode">{isolatedTile && isolatedTile.name + ' › '}{editMode}</span>
           </div>
-          {doc ? (
             <EditorPanel
               doc={doc}
               effectiveTool={toolState.effectiveTool}
@@ -3430,16 +3471,6 @@ export default function App() {
               onTransformCommit={commitTransform}
               onTransformCancel={cancelTransform}
             />
-          ) : (
-            <div className="empty-workspace">
-              <div className="empty-workspace-title">Tilingo</div>
-              <p>新建画布，或将 .tilingo 工程拖到窗口中打开。</p>
-              <div className="workspace-actions">
-                <button type="button" className="primary" onClick={newCanvas} title={keyLabel('file.new')}>新建画布</button>
-                <button type="button" onClick={fileCommands['file.open']} title={keyLabel('file.open')}>打开画布</button>
-              </div>
-            </div>
-          )}
         </section>
         <div
           className="dock-splitter"
@@ -3565,6 +3596,7 @@ export default function App() {
           mode: editMode,
         }}
       />
+      </>}
       {dialog === 'new-canvas' && (
         <NewCanvasDialog
           name={newCanvasName}
