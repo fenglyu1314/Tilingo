@@ -234,7 +234,6 @@ function resolveToolState(args: {
   spaceHeld: boolean;
   tempSelect: boolean;
   tempPicker: boolean;
-  canPaint: boolean;
   shortcuts: ShortcutMap;
 }): ToolState {
   const baseTool = args.tool;
@@ -247,7 +246,7 @@ function resolveToolState(args: {
   if (args.transform) return make('transform', null);
   if (args.spaceHeld) return make('hand', args.shortcuts['hold.pan'] ?? null);
   if (args.tempSelect) return make('select', args.shortcuts['hold.tempSelect'] ?? null);
-  if (args.tempPicker && args.canPaint && supportsTempPicker(baseTool)) return make('picker', args.shortcuts['hold.tempPicker'] ?? null);
+  if (args.tempPicker && supportsTempPicker(baseTool)) return make('picker', args.shortcuts['hold.tempPicker'] ?? null);
   return make(baseTool, null);
 }
 
@@ -469,12 +468,13 @@ export default function App() {
   useEffect(() => {
     if (doc && !activeLayer && doc.layers.length) setActiveLayerId(doc.layers.at(-1)!.id);
   }, [doc, activeLayer]);
-  const canPaint = !!doc && (isolatedTile ? !isReferenceLayer(activeTileLayer) : !isReferenceLayer(activeLayer));
+  // 切层只改变写入权限。持久工具保留，回到可绘制层后立即恢复。
+  const canPaint = editLayer?.type === 'pixel' && editLayer.visible && !isReferenceLayer(editLayer);
   const transformRef = useRef(transform);
   transformRef.current = transform;
   const canPaintRef = useRef(canPaint);
   canPaintRef.current = canPaint;
-  const toolState = resolveToolState({ tool, transform, spaceHeld, tempSelect, tempPicker, canPaint, shortcuts });
+  const toolState = resolveToolState({ tool, transform, spaceHeld, tempSelect, tempPicker, shortcuts });
 
   /** 弹出提示：短时显示并写到状态栏；连续尝试时 1.2s 内只弹一次，避免刷屏 */
   const showNotice = (text: string) => {
@@ -1033,7 +1033,6 @@ export default function App() {
       // Tile 内参考图按 Tile 宽高取整数倍，只在单独编辑模式下渲染（D-031）
       const layer = createReferenceLayer(iso, scale, `参考图 ${scale}×`);
       handleTileLayerChange((t) => { t.layers.unshift(layer); }, layer.id);
-      setTool('select');
       setStatus(`已在 ${iso.name} 内新增 ${scale}× 参考图图层（${layer.width}×${layer.height}），仅单独编辑时显示`);
       return;
     }
@@ -1042,7 +1041,6 @@ export default function App() {
     next.layers.unshift(layer); // 参考图置于底层，便于在像素画下方描画
     commit(next);
     setActiveLayerId(layer.id);
-    setTool('select');
     setStatus(`已新增 ${scale}× 参考图图层（${layer.width}×${layer.height}），可导入或粘贴图片`);
   }
 
@@ -1285,11 +1283,11 @@ export default function App() {
       if (!transformRef.current) beginLayerTransform();
       return;
     }
+    if (!canPaintRef.current && ['brush', 'line', 'eraser', 'bucket'].includes(nextTool)) return;
     cancelTransform();
     setTempSelect(false);
     setTempPicker(false);
-    const allowed = canPaintRef.current || nextTool === 'picker' || nextTool === 'select' || nextTool === 'hand' || nextTool === 'marquee';
-    setTool(allowed ? nextTool : 'select');
+    setTool(nextTool);
   }
 
   function handleSelectAll() {
@@ -2614,7 +2612,7 @@ export default function App() {
       if (sc['hold.pan'] === 'Alt') setSpaceHeld(held);
       if (sc['hold.tempSelect'] === 'Alt') setTempSelect(held);
       if (sc['hold.tempPicker'] === 'Alt') {
-        setTempPicker(held && supportsTempPicker(toolRef.current) && canPaintRef.current);
+        setTempPicker(held && supportsTempPicker(toolRef.current) && !!docRef.current);
       }
     };
     void listen<boolean>('alt://state', (e) => applyNativeAlt(e.payload)).then((fn) => {
@@ -2688,7 +2686,7 @@ export default function App() {
       if (hold) {
         if (hold === sc['hold.tempSelect'] && !nativeManaged(sc['hold.tempSelect'])) { e.preventDefault(); setTempSelect(true); }
         if (hold === sc['hold.tempPicker'] && !nativeManaged(sc['hold.tempPicker'])
-          && supportsTempPicker(toolRef.current) && canPaintRef.current) { e.preventDefault(); setTempPicker(true); }
+          && supportsTempPicker(toolRef.current) && !!docRef.current) { e.preventDefault(); setTempPicker(true); }
       }
       if (!cmd) return;
       const paint = canPaintRef.current;
@@ -2728,7 +2726,7 @@ export default function App() {
           const altHeld = nativeAltRef.current === true;
           setTempSelect(nativeManaged(sc['hold.tempSelect']) ? altHeld : false);
           setTempPicker(nativeManaged(sc['hold.tempPicker'])
-            ? altHeld && supportsTempPicker(toolRef.current) && canPaintRef.current : false);
+            ? altHeld && supportsTempPicker(toolRef.current) && !!docRef.current : false);
         }
       }
     };
@@ -2754,13 +2752,6 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   });
-
-  useEffect(() => {
-    if (!canPaint && (tool === 'brush' || tool === 'line' || tool === 'eraser' || tool === 'bucket')) {
-      setTool('select');
-      setTempPicker(false);
-    }
-  }, [canPaint, tool]);
 
   // 悬浮像素随选区状态保持：切换工具 / 图层 / Tile 单独编辑不落下，只在取消选择、新建选区或文档级操作时写入
 

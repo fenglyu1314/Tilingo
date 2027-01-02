@@ -71,13 +71,15 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
       window.removeEventListener('blur', clear);
     };
   }, []);
-  const tilePaint = props.tileCount !== undefined && ['brush', 'line', 'eraser', 'bucket'].includes(props.tool);
+  const paintTool = ['brush', 'line', 'eraser', 'bucket'].includes(props.tool);
+  const tilePaint = props.tileCount !== undefined && paintTool;
+  const unavailable = !props.canPaint && paintTool && !props.disabled;
   const effectiveSelectionMode = heldModifierMode ?? props.selectionMode;
   return (
     <div className={`tool-options-bar ${props.disabled ? 'disabled' : ''}`}>
       <label className="option-field">
         <span>工具</span>
-        <select value={props.tool} disabled={props.disabled} onChange={(e) => props.onSelectTool(e.target.value as EditorTool)}>
+        <select className={unavailable ? 'tool-unavailable' : undefined} value={props.tool} disabled={props.disabled} onChange={(e) => props.onSelectTool(e.target.value as EditorTool)}>
           <option value="select">选择/移动 ({k('tool.select')})</option>
           <option value="marquee">矩形选区 ({k('tool.marquee')})</option>
           <option value="transform">自由变换 ({k('tool.transform')})</option>
@@ -117,6 +119,7 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
           <span className="option-hint">拖拽框选 · {k('mod.selectAdd')} 加选 · {k('mod.selectSubtract')} 减选 · {k('edit.deselect')} / {k('edit.escape')} 取消 · {props.tileCount !== undefined ? '选中相交的完整 Tile' : '仅选区内可编辑像素'}</span>
         </>
       )}
+      {unavailable && !tilePaint && <span className="option-hint">当前图层不可绘制，切回可见像素层即可继续</span>}
       {tilePaint && <>
         <span className="option-hint">双击 Tile 编辑像素，或切换到框选工具选择多个 Tile</span>
         <button type="button" className="small-btn" onClick={() => props.onSelectTool('marquee')}>框选 Tile</button>
@@ -131,23 +134,23 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
               min={0}
               max={255}
               value={props.bucketTolerance}
-              disabled={props.disabled}
+              disabled={props.disabled || unavailable}
               onChange={(e) => props.onBucketToleranceChange(Math.max(0, Math.min(255, Math.round(Number(e.target.value) || 0))))}
               title="同色判定容差（RGBA 各通道最大差值，0–255）"
             />
           </label>
           <label className="option-check">
-            <input type="checkbox" checked={props.bucketContiguous} disabled={props.disabled} onChange={(e) => props.onBucketContiguousChange(e.target.checked)} />
+            <input type="checkbox" checked={props.bucketContiguous} disabled={props.disabled || unavailable} onChange={(e) => props.onBucketContiguousChange(e.target.checked)} />
             <span>连续</span>
           </label>
-          <span className="option-hint">前景色填充同色区域{props.hasSelection ? ' · 仅限选区内' : ''}</span>
+          {!unavailable && <span className="option-hint">前景色填充同色区域{props.hasSelection ? ' · 仅限选区内' : ''}</span>}
         </>
       )}
       {!tilePaint && (props.tool === 'brush' || props.tool === 'line' || props.tool === 'eraser') && (
         <>
           <label className="option-field">
             <span>形状</span>
-            <select value={props.brushShape} disabled={props.disabled} onChange={(e) => props.onBrushShapeChange(e.target.value as BrushShape)} title="笔刷形状">
+            <select value={props.brushShape} disabled={props.disabled || unavailable} onChange={(e) => props.onBrushShapeChange(e.target.value as BrushShape)} title="笔刷形状">
               <option value="circle">圆形</option>
               <option value="square">方形</option>
               <option value="line">线</option>
@@ -161,16 +164,16 @@ export function ToolOptionsBar(props: ToolOptionsBarProps) {
               min={1}
               max={64}
               value={props.brushSize}
-              disabled={props.disabled}
+              disabled={props.disabled || unavailable}
               onChange={(e) => props.onBrushSizeChange(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
               title="笔刷大小（1–64px）"
             />
             <span className="hint">px</span>
           </label>
-          <button type="button" className={props.repeat ? 'active' : ''} disabled={props.disabled}
+          <button type="button" className={props.repeat ? 'active' : ''} disabled={props.disabled || unavailable}
             aria-pressed={props.repeat} onClick={props.onToggleRepeat} title="3×3 平铺，跨边界写入同一图层">无缝平铺</button>
-          {props.tool === 'brush' && <span className="option-hint">按住 {k('mod.brushLine')} 点击：从上一笔位置拉出直线</span>}
-          {props.tool === 'line' && <span className="option-hint">按住拖动拉出直线，松开写入</span>}
+          {!unavailable && props.tool === 'brush' && <span className="option-hint">按住 {k('mod.brushLine')} 点击：从上一笔位置拉出直线</span>}
+          {!unavailable && props.tool === 'line' && <span className="option-hint">按住拖动拉出直线，松开写入</span>}
         </>
       )}
       {props.tool === 'hand' && (

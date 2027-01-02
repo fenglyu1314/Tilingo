@@ -1116,20 +1116,16 @@ export function EditorPanel(props: EditorPanelProps) {
       return;
     }
 
-    if (!canPaint) return;
+    if (!canPaint) {
+      if (p.tileLayer && inEditBounds(wx, wy)) p.onStatus(TILE_DIRECT_WRITE_NOTICE);
+      return;
+    }
 
     // 可编辑范围内绘制（画布 W×H，单独编辑时为 Tile 矩形）；目标由当前唯一激活图层决定
     const onCopy = repeatTool && insideRepeat(wx, wy);
     if (!inEditBounds(wx, wy) && !onCopy) return;
     const target = strokeTargetAt(onCopy ? isoTile : hit);
-    if (!target) {
-      // 主画布激活 Tile 图层时，写入类工具给出明确提示（D-034）
-      if (!isoTile && doc.layers.find((l) => l.id === activeLayerId)?.type === 'tile'
-        && (effectiveTool === 'brush' || effectiveTool === 'line' || effectiveTool === 'eraser' || effectiveTool === 'bucket')) {
-        p.onStatus(TILE_DIRECT_WRITE_NOTICE);
-      }
-      return;
-    }
+    if (!target) return;
     const tileForTarget = target.kind === 'tile' ? activeTileOf(doc, target.tileId) : undefined;
     const px = tileForTarget ? Math.floor(wx - tileForTarget.x) : Math.floor(wx);
     const py = tileForTarget ? Math.floor(wy - tileForTarget.y) : Math.floor(wy);
@@ -1281,7 +1277,7 @@ export function EditorPanel(props: EditorPanelProps) {
       ? (dragRef.current?.kind === 'pan' ? 'grabbing' : 'grab')
       : effectiveTool === 'select'
         ? (dragRef.current?.kind === 'move' || dragRef.current?.kind === 'move-layer' || dragRef.current?.kind === 'float' ? 'move' : 'default')
-        : effectiveTool === 'marquee' || effectiveTool === 'bucket' ? 'crosshair'
+        : effectiveTool === 'marquee' ? 'crosshair'
           : effectiveTool === 'picker' ? PICKER_CURSOR
             : !canPaint ? 'not-allowed' : 'crosshair';
 

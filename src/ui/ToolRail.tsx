@@ -58,7 +58,7 @@ export function ToolRail(props: ToolRailProps) {
           {gi > 0 && <div className="rail-divider" />}
           {group.map((t) => {
             const hint = props.disabled ? '（需先新建画布）'
-              : t.paint && !props.canPaint ? '（参考图图层不可用）' : '';
+              : t.paint && !props.canPaint ? '（当前图层不可绘制）' : '';
             const active = props.effectiveTool === t.id;
             const temporaryBase = isTemporary && props.tool === t.id;
             const tempHint = isTemporary && props.tempKey

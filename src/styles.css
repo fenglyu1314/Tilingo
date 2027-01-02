@@ -139,6 +139,8 @@ select:disabled { opacity: 0.6; }
 .rail-tool { width: 32px; height: 32px; padding: 0; position: relative; display: flex; align-items: center; justify-content: center; background: transparent; border-color: transparent; }
 .rail-tool:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
 .rail-tool.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+.rail-tool.active:disabled { color: var(--text-muted); background: var(--hover); border-color: var(--text-muted); opacity: 0.65; }
+.tool-options-bar select.tool-unavailable { color: var(--text-muted); }
 /* 临时切换中保留原工具的半透明橙色提示，不与生效工具争夺视觉主次 */
 .rail-tool.temporary-base { border-color: transparent; color: var(--accent); opacity: 0.45; }
 .rail-tool.temporary-base:hover:not(:disabled) { opacity: 0.75; }
