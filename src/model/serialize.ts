@@ -148,7 +148,10 @@ export function deserializeDocument(frame: Uint8Array): CanvasDocument {
     check(typeof item.visible === 'boolean' && Number.isFinite(item.opacity) && item.opacity >= 0 && item.opacity <= 1, '图层属性');
   }
   canvas(meta);
-  check(terrainSet && validId(terrainSet.id) && ['edge', 'blob', 'dual-corner'].includes(terrainSet.mode)
+  check(terrainSet && (terrainSet.geometry === undefined || ['ortho', 'iso'].includes(terrainSet.geometry))
+    && (terrainSet.nextId === undefined || (Number.isInteger(terrainSet.nextId) && terrainSet.nextId >= 0 && terrainSet.nextId <= 32768))
+    && Number.isInteger(terrainSet.baseTerrain)
+    && validId(terrainSet.id) && ['edge', 'blob', 'dual-corner'].includes(terrainSet.mode)
     && positive(terrainSet.tileWidth, 8192) && positive(terrainSet.tileHeight, 8192)
     && Array.isArray(terrainSet.terrains) && terrainSet.terrains.every(t => Number.isInteger(t.id)
       && typeof t.name === 'string' && Array.isArray(t.color) && t.color.length === 4
@@ -175,7 +178,8 @@ export function deserializeDocument(frame: Uint8Array): CanvasDocument {
   function tile(t: StoredTile): TileInstance {
     canvas(t);
     check(Number.isSafeInteger(t.x) && Number.isSafeInteger(t.y) && Number.isFinite(t.createdAt), 'Tile 位置');
-    if (t.terrain) check(t.terrain.terrainSetId === terrainSet.id && Number.isInteger(t.terrain.terrain)
+    if (t.terrain) check(t.terrain.terrainSetId === terrainSet.id && (Number.isInteger(t.terrain.terrain) || (terrainSet.mode === 'dual-corner' && t.terrain.terrain === undefined))
+      && (t.terrain.enabled === undefined || typeof t.terrain.enabled === 'boolean')
       && Number.isFinite(t.terrain.probability) && t.terrain.probability >= 0 && t.terrain.peeringBits
       && Object.values(t.terrain.peeringBits).every(Number.isInteger), 'Tile 地形');
     return { ...t, layers: t.layers.map(p => pixel(p, t, 'tiles')) };
@@ -186,6 +190,7 @@ export function deserializeDocument(frame: Uint8Array): CanvasDocument {
     const bytes = take(path, count * (g.mode === 'auto' ? 2 : 4), 'tilemaps');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (g.mode === 'auto') {
+      if ('boundary' in g) check(Number.isInteger(g.boundary), '图层边界地形');
       const cells = new Int16Array(count);
       for (let i = 0; i < count; i++) cells[i] = view.getInt16(i * 2, true);
       return { ...g, mode: 'auto', cells };

@@ -27,6 +27,7 @@ interface TilemapLayerBase {
 /** 自动图层：逻辑格存地形 id（权威数据），由绑定 Tileset 的规则表解算 */
 export interface AutoTilemapLayer extends TilemapLayerBase {
   mode: 'auto';
+  boundary?: TerrainId;
   cells: Int16Array;
 }
 
@@ -64,20 +65,20 @@ export function createTilemap(opts: NewTilemapOptions): Tilemap {
 }
 
 export function createAutoLayer(map: Tilemap, tilesetId: Id, name: string, fill: TerrainId): AutoTilemapLayer {
-  return { id: newId(), name, visible: true, opacity: 1, tilesetId, mode: 'auto', cells: new Int16Array(map.width * map.height).fill(fill) };
+  return { id: newId(), name, visible: true, opacity: 1, tilesetId, mode: 'auto', boundary: fill, cells: new Int16Array(map.width * map.height).fill(fill) };
 }
 
 /** 每个 4×4 小区独立放置一种邻接组合，中心显示格坐标为 (4i+1, 4j+1)。 */
 export function createSampleMap(set: TerrainSetDef, foreground: number, background: number, name: string): Tilemap {
   if (!set.terrains.some(t => t.id === foreground) ||
       (background !== EMPTY_TERRAIN && !set.terrains.some(t => t.id === background)) ||
-      foreground === background || (set.mode === 'dual-corner' && background === EMPTY_TERRAIN)) {
+      foreground === background) {
     throw new Error('请选择两个不同的有效地形');
   }
   const signatures = presetSignatures(set.mode);
   const columns = Math.ceil(Math.sqrt(signatures.length));
   const map = createTilemap({
-    name, geometry: 'ortho', cellWidth: set.tileWidth, cellHeight: set.tileHeight,
+    name, geometry: set.geometry ?? 'ortho', cellWidth: set.tileWidth, cellHeight: set.tileHeight,
     width: 4 * columns, height: 4 * Math.ceil(signatures.length / columns),
   });
   const auto = createAutoLayer(map, set.id, '拼接检查', background);
@@ -107,7 +108,7 @@ export function cloneLayerCells<T extends TilemapLayer>(layer: T): T {
 }
 
 export function terrainGrid(map: Tilemap, layer: AutoTilemapLayer): TerrainGrid {
-  return { width: map.width, height: map.height, cells: layer.cells };
+  return { width: map.width, height: map.height, boundary: layer.boundary, cells: layer.cells };
 }
 
 export function inMap(map: Tilemap, cx: number, cy: number): boolean {

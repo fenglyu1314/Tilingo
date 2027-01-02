@@ -48,18 +48,18 @@ export function presetSize(mode: AutotileMode): number {
   return presetSignatures(mode).length;
 }
 
-export function edgeMatch(sig: number): Rule['match'] {
+export function edgeMatch(sig: number, center: TerrainId, background: TerrainId): Rule['match'] {
   const match: Rule['match'] = {};
-  for (const [k, bit] of Object.entries(EDGE_BIT) as [SampleKey, number][]) match[k] = sig & bit ? 'same' : 'other';
+  for (const [k, bit] of Object.entries(EDGE_BIT) as [SampleKey, number][]) match[k] = sig & bit ? { terrain: center } : { terrain: background };
   return match;
 }
 
-export function blobMatch(sig: number): Rule['match'] {
+export function blobMatch(sig: number, center: TerrainId, background: TerrainId): Rule['match'] {
   const match: Rule['match'] = {};
-  for (const k of ['N', 'E', 'S', 'W'] as SampleKey[]) match[k] = sig & BLOB_BIT[k]! ? 'same' : 'other';
+  for (const k of ['N', 'E', 'S', 'W'] as SampleKey[]) match[k] = sig & BLOB_BIT[k]! ? { terrain: center } : { terrain: background };
   for (const [corner, a, b] of BLOB_CORNERS) {
-    // 两侧边都相连时角才有意义；否则该角不参与判定（any）
-    if ((sig & BLOB_BIT[a]!) && (sig & BLOB_BIT[b]!)) match[corner] = sig & BLOB_BIT[corner]! ? 'same' : 'other';
+    // 两侧边都相连时角才有意义；否则该角不参与判定
+    if ((sig & BLOB_BIT[a]!) && (sig & BLOB_BIT[b]!)) match[corner] = sig & BLOB_BIT[corner]! ? { terrain: center } : { terrain: background };
   }
   return match;
 }
@@ -96,7 +96,7 @@ export function presetCombos(ruleset: Ruleset, terrain?: TerrainId): PresetCombo
   }
   if (terrain === undefined) return [];
   const make = ruleset.mode === 'blob' ? blobMatch : edgeMatch;
-  return sigs.map((signature, index) => ({ index, signature, terrain, match: make(signature) }));
+  return sigs.map((signature, index) => ({ index, signature, terrain, match: make(signature, terrain, ruleset.terrains.find(t => t.id !== terrain)?.id ?? -1) }));
 }
 
 export function sameMatch(a: Rule['match'], b: Rule['match']): boolean {

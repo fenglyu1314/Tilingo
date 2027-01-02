@@ -1,34 +1,27 @@
 import type { Id, RGBA } from '../../core/types';
 import type { SampleKey } from '../geometry';
 
-/**
- * 自动拼接规则表（D-046 / D-048）：「邻域采样 + 谓词 → tile」的声明式数据，随 Tile 文档以 JSON 保存。
- * - edge / blob：自连接模型，谓词为 same / other / any（邻格与本格地形是否相同），每种地形独立一套规则；
- * - dual-corner：双网格过渡模型，谓词为 { terrain } / any（显示格四角逻辑格的地形 id），支持多地形。
- */
-
 export type TerrainId = number;
-/** 自动图层中的空格（edge / blob 可用；双网格暂不支持空格，D-054） */
+/** 空白是可参与精确匹配的保留地形。 */
 export const EMPTY_TERRAIN: TerrainId = -1;
 
 export interface Terrain {
   id: TerrainId;
   name: string;
   color: RGBA;
-  /** 代表 tile：无规则命中时的兜底贴图（§7.5） */
+  /** 图集代表图块 */
   tileId?: Id | null;
 }
 
 export type AutotileMode = 'edge' | 'blob' | 'dual-corner';
 
 export const AUTOTILE_MODE_LABELS: Record<AutotileMode, string> = {
-  'dual-corner': '双网格角模式（tile16）',
-  blob: '边+角 blob（47）',
-  edge: '边模式（16）',
+  'dual-corner': '四角（双网格）',
+  blob: '八邻域（Blob）',
+  edge: '四边',
 };
 
-/** Godot 单值邻接位口径（D-056）：单值地形 id、-1 空白或相对谓词 */
-export type Predicate = 'same' | 'other' | 'any' | 'empty' | { terrain: TerrainId };
+export type Predicate = { terrain: TerrainId };
 
 export interface RuleTile {
   tileId: Id;
@@ -39,7 +32,7 @@ export interface Rule {
   id: Id;
   /** edge / blob：本格地形；dual-corner 不用 */
   terrain?: TerrainId;
-  /** 未列出的采样位视为 any */
+  /** 仅 Blob 无效角可省略 */
   match: Partial<Record<SampleKey, Predicate>>;
   /** 多张时按权重以格坐标哈希稳定随机 */
   tiles: RuleTile[];
@@ -61,10 +54,7 @@ export function nextTerrainId(ruleset: Ruleset): TerrainId {
 }
 
 export function predicateEquals(a: Predicate | undefined, b: Predicate | undefined): boolean {
-  const na = a ?? 'any';
-  const nb = b ?? 'any';
-  if (typeof na === 'string' || typeof nb === 'string') return na === nb;
-  return na.terrain === nb.terrain;
+  return a?.terrain === b?.terrain;
 }
 
 export const DEFAULT_TERRAIN_COLORS: RGBA[] = [

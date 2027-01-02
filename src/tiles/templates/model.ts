@@ -1,10 +1,9 @@
 import type { RGBA, TerrainSetDef, TileTerrainConfig } from '../../types';
-import { defaultTileTerrain } from '../autotile/godot';
-import { DUAL_BIT } from '../autotile/presets';
+import { defaultTileTerrain, modeKeys } from '../autotile/godot';
+import { BLOB_BIT, EDGE_BIT, presetSignatures, DUAL_BIT } from '../autotile/presets';
 import type { AutotileMode, TerrainId } from '../autotile/model';
-import { modeKeys } from '../autotile/godot';
 import type { SampleKey } from '../geometry';
-import { DIRT_COLOR, GRASS_COLOR } from '../terrain/model';
+import { DIRT_COLOR, GRASS_COLOR, terrainOptions } from '../terrain/model';
 import { placeholderPixels } from '../tileset/placeholder';
 
 /** 模板产出的一张 tile 草稿：像素已按目标地形集尺寸生成，邻接位已映射为真实地形 id */
@@ -192,6 +191,32 @@ export function createBuiltinBlankTemplate(tileWidth = 32, tileHeight = 32): Til
   };
 }
 
+// 四边和 Blob 预设以 A 为中心，B 为背景，保留所有有效位的明确值。
+export function connectionTemplate(mode: 'edge' | 'blob'): TileTemplate {
+  const bits = mode === 'blob' ? BLOB_BIT : EDGE_BIT;
+  const slots: TemplateSlot[] = [
+    { key: 'A', label: '中心地形', color: GRASS_COLOR },
+    { key: 'B', label: '背景地形', color: DIRT_COLOR },
+  ];
+  return {
+    id: 'preset-' + mode, name: mode === 'blob' ? '八邻域 Tile47' : '四边 Tile16',
+    width: 32, height: 32, mode, slots, builtin: true,
+    tiles: presetSignatures(mode).map((sig, index) => {
+      const corners: Partial<Record<SampleKey, string>> = {};
+      for (const k of modeKeys(mode)) corners[k] = (sig & bits[k]!) ? 'A' : 'B';
+      const rgba = new Uint8ClampedArray(32 * 32 * 4);
+      for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+        const v = y < 6 ? 'N' : y >= 26 ? 'S' : '';
+        const h = x < 6 ? 'W' : x >= 26 ? 'E' : '';
+        const bg = (v && corners[v] === 'B') || (h && corners[h] === 'B')
+          || (v && h && corners[(v + h) as SampleKey] === 'B');
+        rgba.set(bg ? DIRT_COLOR : GRASS_COLOR, 4 * (y * 32 + x));
+      }
+      return { name: String(index + 1), corners, rgba };
+    }),
+  };
+}
+
 export function createBuiltinTemplates(): TileTemplate[] {
   return [createBuiltinTile16Template(), createBuiltinBlankTemplate()];
 }
@@ -204,14 +229,18 @@ function resizeAndRecolor(
   const colorMap = new Map<string, RGBA>();
   for (const slot of slots) {
     const tid = mapping[slot.key];
-    const target = set.terrains.find((t) => t.id === tid)?.color;
+    const target = terrainOptions(set).find((t) => t.id === tid)?.color;
     if (target) colorMap.set(`${slot.color[0]},${slot.color[1]},${slot.color[2]},${slot.color[3]}`, target);
   }
   const out = new Uint8ClampedArray(dw * dh * 4);
   for (let y = 0; y < dh; y++) {
-    const sy = Math.min(sh - 1, Math.floor((y + 0.5) * sh / dh));
+    const v = (y + 0.5) / dh;
     for (let x = 0; x < dw; x++) {
-      const sx = Math.min(sw - 1, Math.floor((x + 0.5) * sw / dw));
+      const u = (x + 0.5) / dw;
+      const gx = set.geometry === 'iso' ? u + v - 0.5 : u;
+      const gy = set.geometry === 'iso' ? v - u + 0.5 : v;
+      if (gx < 0 || gy < 0 || gx >= 1 || gy >= 1) continue;
+      const sx = Math.floor(gx * sw), sy = Math.floor(gy * sh);
       const si = (sy * sw + sx) * 4;
       const di = (y * dw + x) * 4;
       const r = src[si], g = src[si + 1], b = src[si + 2], a = src[si + 3];
@@ -219,7 +248,7 @@ function resizeAndRecolor(
       out[di] = mapped ? mapped[0] : r;
       out[di + 1] = mapped ? mapped[1] : g;
       out[di + 2] = mapped ? mapped[2] : b;
-      out[di + 3] = a;
+      out[di + 3] = mapped?.[3] ?? a;
     }
   }
   return out;
@@ -234,20 +263,17 @@ export function instantiateTemplate(
   tileHeight: number,
   namePrefix = '',
 ): TileDraft[] {
+  if (template.mode !== set.mode) throw new Error('模板与画布拼接模式不一致');
   const keys = modeKeys(template.mode);
   return template.tiles.map((t, i) => {
     const peeringBits: Partial<Record<SampleKey, TerrainId>> = {};
-    const counts = new Map<TerrainId, number>();
     for (const key of keys) {
       const slotKey = t.corners[key];
-      if (slotKey === undefined) continue;
-      const tid = mapping[slotKey];
-      if (tid === undefined) continue;
-      peeringBits[key] = tid;
-      counts.set(tid, (counts.get(tid) ?? 0) + 1);
+      if (slotKey !== undefined && mapping[slotKey] !== undefined) peeringBits[key] = mapping[slotKey];
     }
-    const terrain = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? set.baseTerrain;
-    const rgba = resizeAndRecolor(t.rgba, template.width, template.height, tileWidth, tileHeight, template.slots, mapping, set);
+    const terrain = set.mode === 'dual-corner' ? undefined : mapping[template.slots[0].key];
+    const allBlank = set.mode === 'dual-corner' && keys.every(k => peeringBits[k] === -1);
+    const rgba = allBlank ? new Uint8ClampedArray(tileWidth * tileHeight * 4) : resizeAndRecolor(t.rgba, template.width, template.height, tileWidth, tileHeight, template.slots, mapping, set);
     return {
       name: `${namePrefix.trim() || template.name} ${t.name || i + 1}`,
       width: tileWidth,

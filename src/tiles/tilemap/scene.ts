@@ -1,7 +1,7 @@
 import type { Id } from '../../core/types';
 import { EMPTY_TERRAIN, type Ruleset } from '../autotile/model';
 import { modeKeys, reducedCornerKeys } from '../autotile/godot';
-import { compileRuleset, resolveAll, resolveChanged, type CompiledRuleset, type ResolvedGrid } from '../autotile/resolve';
+import { ruleKey, sampleRule, compileRuleset, resolveAll, resolveChanged, type CompiledRuleset, type ResolvedGrid } from '../autotile/resolve';
 import { createGeometry, tileDrawRect, type Cell, type GridGeometry, type Point } from '../geometry';
 import { tileIndexMap, type Tileset } from '../tileset/model';
 import { manualMatrix, terrainGrid, type AutoTilemapLayer, type Tilemap, type TilemapLayer } from './model';
@@ -25,9 +25,10 @@ export function neighborhood(grid: ResolvedGrid, ids: Id[], x: number, y: number
   });
 }
 
-export function hitSource(quads: TileQuad[], x: number, y: number) {
+export function hitSource(quads: TileQuad[], x: number, y: number, diamond = false) {
   for (let i = quads.length - 1; i >= 0; i--) {
     const q = quads[i];
+    if (diamond && Math.abs((x - q.x) / q.w - 0.5) + Math.abs((y - q.y) / q.h - 0.5) > 0.5) continue;
     if (x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h) return q;
   }
   return undefined;
@@ -43,15 +44,10 @@ export function describeNeighborhood(map: Tilemap, layer: AutoTilemapLayer, rule
   const labels = { TL: '左上', TR: '右上', BL: '左下', BR: '右下',
     N: '上', NE: '右上', E: '右', SE: '右下', S: '下', SW: '左下', W: '左', NW: '左上' };
   const keys = modeKeys(rules.mode);
-  const values = Object.fromEntries(keys.map(k => {
-    const offset = geo.sampleOffset(k);
-    const i = x + offset.cx, j = y + offset.cy;
-    const cell = i < 0 || j < 0 || i >= map.width || j >= map.height ? self : layer.cells[j * map.width + i];
-    return [k, dual && cell === EMPTY_TERRAIN ? rules.baseTerrain : cell];
-  }));
+  const { bits: values } = sampleRule(rules, terrainGrid(map, layer), x, y, k => geo.sampleOffset(k));
   const ignored = reducedCornerKeys(rules.mode, self, values);
   return (dual ? '' : '中心 ' + name(self) + '  ') +
-    keys.filter(k => !ignored.includes(k)).map(k => labels[k] + ' ' + name(values[k])).join('  ');
+    keys.filter(k => !ignored.includes(k)).map(k => labels[k] + ' ' + name(values[k]!)).join('  ');
 }
 
 export interface LayerScene {
@@ -162,4 +158,33 @@ export function transformTilePixels(src: Uint8ClampedArray, w: number, h: number
     }
   }
   return out;
+}
+
+/** 按当前显示格重新采样，避免预览窗口过期时创建重复或错误的规则。 */
+export function missingCombination(map: Tilemap, layer: AutoTilemapLayer, rules: Ruleset, x: number, y: number) {
+  const pad = rules.mode === 'dual-corner' ? 1 : 0;
+  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= map.width + pad || y >= map.height + pad) return;
+  const geo = mapGeometry(map);
+  const { center, bits } = sampleRule(rules, terrainGrid(map, layer), x, y, k => geo.sampleOffset(k));
+  const key = ruleKey(rules.mode, center, bits);
+  if (!key || (rules.mode === 'dual-corner' && Object.values(bits).every(v => v === EMPTY_TERRAIN))) return;
+  const index = new Map(rules.rules.flatMap(r => r.tiles.map(t => [t.tileId, 0] as const)));
+  if (compileRuleset(rules, index).candidates.has(key)) return;
+  return { terrainSetId: layer.tilesetId, terrain: center, peeringBits: bits, probability: 1 };
+}
+
+/** 用户主动检查时才遍历缺失位置。相同规则在多个位置重复出现只算一种。 */
+export function missingSummary(map: Tilemap, layer: AutoTilemapLayer, rules: Ruleset, resolved: ResolvedGrid) {
+  const geo = mapGeometry(map);
+  const grid = terrainGrid(map, layer);
+  const keys = new Set<string>();
+  let cells = 0;
+  for (let i = 0; i < resolved.missing.length; i++) {
+    if (!resolved.missing[i]) continue;
+    cells++;
+    const { center, bits } = sampleRule(rules, grid, i % resolved.width, Math.floor(i / resolved.width), k => geo.sampleOffset(k));
+    const key = ruleKey(rules.mode, center, bits);
+    if (key !== null) keys.add(key);
+  }
+  return { combinations: keys.size, cells };
 }

@@ -7,6 +7,7 @@ import { compileRulesFromTiles, type GodotTileInput } from '../tiles/autotile/go
 import { createTileDocument, type TileDocument } from '../tiles/document/model';
 import { buildTilesetSheet, renderTilemapImage } from '../tiles/io/export';
 import type { Tileset } from '../tiles/tileset/model';
+import { TilemapResolveCache } from '../tiles/tilemap/scene';
 import { createSampleMap } from '../tiles/tilemap/model';
 import { EMPTY_TERRAIN } from '../tiles/autotile/model';
 import { presetSize } from '../tiles/autotile/presets';
@@ -22,6 +23,8 @@ export function PreviewWindow() {
   const [renderTick, setRenderTick] = useState(0);
   const [spaceHeld, setSpaceHeld] = useState(false);
   const [renderer, setRenderer] = useState<'webgl2' | 'canvas2d' | null>(null);
+  const pendingCoverage = useRef<{ id: string; message: string } | null>(null);
+  const pendingMap = useRef<Set<string> | null>(null);
   const [activeMapId, setActiveMapId] = useState<string | null>(null);
   const [showSamples, setShowSamples] = useState(false);
   const [showNewMap, setShowNewMap] = useState(false);
@@ -40,10 +43,20 @@ export function PreviewWindow() {
         return;
       }
       workingRef.current = null;
+      if (pendingMap.current && event.payload?.docId === payloadRef.current?.docId) {
+        const created = event.payload?.tilemaps.find(m => !pendingMap.current?.has(m.id));
+        if (created) { setActiveMapId(created.id); pendingMap.current = null; }
+      } else pendingMap.current = null;
       setPayload(event.payload);
       if (event.payload?.docId !== payloadRef.current?.docId) { setShowSamples(false); setShowNewMap(false); setActiveMapId(null); }
       if (!event.payload) { setStatus('请在主窗口打开画布'); return; }
-      setStatus(`已同步 ${event.payload.tiles.length} 个 Tile · ${event.payload.terrainSet ? '地形集已就绪' : '无地形集'}`);
+      const coverage = pendingCoverage.current;
+      if (coverage && event.payload.tilemaps.some(m => m.id === coverage.id)) {
+        setStatus(coverage.message);
+        pendingCoverage.current = null;
+      } else {
+        setStatus(`已同步 ${event.payload.tiles.length} 个 Tile`);
+      }
       setRenderTick((t) => t + 1);
     }).then((fn) => {
       if (disposed) { fn(); return; }
@@ -67,7 +80,7 @@ export function PreviewWindow() {
     const tilesets: Tileset[] = set ? [{
       id: set.id,
       name: '地形集',
-      geometry: 'ortho',
+      geometry: set.geometry ?? 'ortho',
       tileWidth: set.tileWidth,
       tileHeight: set.tileHeight,
       anchor: { x: 0, y: 0 },
@@ -120,6 +133,9 @@ export function PreviewWindow() {
       else setRenderTick((t) => t + 1);
     },
     status(text) { setStatus(text); },
+    createMissing(mapId, layerId, x, y) {
+      void emitTo('main', 'tilemap://create-missing', { docId: tileDoc.id, mapId, layerId, x, y });
+    },
     editTile(tilesetId, tileId, neighbors) {
       void emitTo('main', 'tilemap://edit-tile', { docId: tileDoc.id, tilesetId, tileId, neighbors });
     },
@@ -144,8 +160,7 @@ export function PreviewWindow() {
   const terrainSet = payload?.terrainSet ?? null;
 
   const choices = terrainSet?.terrains.map(t => ({ value: String(t.id), label: t.name })) ?? [];
-  const backgrounds = terrainSet?.mode === 'dual-corner' ? choices :
-    [...choices, { value: String(EMPTY_TERRAIN), label: '空格' }];
+  const backgrounds = [...choices, { value: String(EMPTY_TERRAIN), label: '空白（透明）' }];
   const base = String(terrainSet?.baseTerrain);
   const other = choices.find(c => c.value !== base)?.value;
   const confirmSamples = (v: FormValues) => {
@@ -154,7 +169,20 @@ export function PreviewWindow() {
     if (!name || maps.some(m => m.name === name)) return '请输入未使用的地图名称';
     try {
       const sample = createSampleMap(terrainSet, Number(v.front), Number(v.back), name);
-      host.commit({ ...host.doc, tilemaps: [...maps, sample] }, '已生成拼接测试地图');
+      const layer = sample.layers[0];
+      const ts = host.doc.tilesets[0];
+      if (!ts || layer.mode !== 'auto') return '地形配置尚未就绪';
+      const resolved = new TilemapResolveCache().get(sample, layer, ts);
+      const total = presetSize(terrainSet.mode);
+      const columns = Math.ceil(Math.sqrt(total));
+      let covered = 0;
+      for (let i = 0; i < total; i++) {
+        const index = (4 * Math.floor(i / columns) + 1) * resolved.width + 4 * (i % columns) + 1;
+        if (!resolved.missing[index]) covered++;
+      }
+      const message = `测试样本覆盖 ${covered} / ${total} · 只统计每组中心格`;
+      pendingCoverage.current = { id: sample.id, message };
+      host.commit({ ...host.doc, tilemaps: [...maps, sample] }, message);
       setActiveMapId(sample.id);
       setShowSamples(false);
     } catch (error) {
@@ -167,22 +195,23 @@ export function PreviewWindow() {
     if (!cur) return '尚未连接到主窗口';
     const w = intField(v, 'w', 1, 1024);
     const h = intField(v, 'h', 1, 1024);
-    const cw = intField(v, 'cw', 1, 1024);
-    const ch = intField(v, 'ch', 1, 1024);
+    const cw = cur.terrainSet?.tileWidth ?? null;
+    const ch = cur.terrainSet?.tileHeight ?? null;
     if (w === null || h === null || cw === null || ch === null) return '宽高需为 1–1024 的整数';
+    pendingMap.current = new Set(cur.tilemaps.map(m => m.id));
     void emitCreateTilemap({
       docId: cur.docId,
       name: String(v.name).trim() || '新 Tilemap',
       width: w, height: h, cellWidth: cw, cellHeight: ch,
     });
     setShowNewMap(false);
-    setStatus('已请求主窗口新建 Tilemap');
+    setStatus('已请求主窗口新建预览地图');
   };
 
   return (
     <div className="standalone-window">
       <div className="standalone-toolbar">
-        <strong>Tilemap 预览</strong>
+        <strong>拼接预览</strong>
         {map && renderer && <span className="badge">{renderer === 'webgl2' ? 'WebGL2' : 'Canvas2D'}</span>}
         <span>{payload?.docName}</span>
         {maps.length > 1 && (
@@ -191,7 +220,7 @@ export function PreviewWindow() {
           </select>
         )}
         <button type="button" className="small-btn" disabled={!terrainSet}
-          title={terrainSet ? '新建 Tilemap 并绑定当前地形集' : '等待主窗口同步地形集'}
+          title={terrainSet ? '新建预览地图并继承画布设置' : '等待主窗口同步地形集'}
           onClick={() => setShowNewMap(true)}>+ 新地图</button>
         <button type="button" className="small-btn" disabled={!host || backgrounds.length < 2}
           title="新建独立测试地图，检查各种邻接组合" onClick={() => setShowSamples(true)}>拼接测试…</button>
@@ -203,9 +232,9 @@ export function PreviewWindow() {
         <div className="empty-workspace">
           <div className="empty-workspace-title">Tilemap</div>
           <p>{terrainSet
-            ? '地形集已就绪，新建一张 Tilemap 即可绘制预览地形。'
+            ? '新建地图自由绘制，或选择拼接测试检查素材组合。'
             : '等待主窗口同步地形集…'}</p>
-          <button type="button" className="primary" disabled={!terrainSet} onClick={() => setShowNewMap(true)}>新建 Tilemap</button>
+          <button type="button" className="primary" disabled={!terrainSet} onClick={() => setShowNewMap(true)}>新建预览地图</button>
         </div>
       )}
       <div className="standalone-status">{status}</div>
@@ -223,20 +252,16 @@ export function PreviewWindow() {
       )}
       {showNewMap && (
         <FormDialog
-          title="新建 Tilemap"
-          description="自动层将使用当前地形集的底地形填充。"
+          title="新建预览地图"
+          description={`${terrainSet?.geometry === 'iso' ? '菱形等距' : '矩形正交'} · ${terrainSet?.tileWidth} × ${terrainSet?.tileHeight} px · 自动层使用默认地形填充`}
           fields={[
             { key: 'name', label: '名称', kind: 'text' },
             { key: 'w', label: '宽（格）', kind: 'number' },
             { key: 'h', label: '高（格）', kind: 'number' },
-            { key: 'cw', label: '格宽', kind: 'number', hint: 'px' },
-            { key: 'ch', label: '格高', kind: 'number', hint: 'px' },
           ]}
           initial={{
             name: '新 Tilemap',
             w: '16', h: '12',
-            cw: String(terrainSet?.tileWidth ?? 32),
-            ch: String(terrainSet?.tileHeight ?? 32),
           }}
           confirmLabel="创建"
           onCancel={() => setShowNewMap(false)}

@@ -164,11 +164,9 @@ function rulesetToWangSet(tileset: Tileset): WangSetOut | null {
       if (tileid === undefined) continue;
       const wangid = [0, 0, 0, 0, 0, 0, 0, 0];
       for (const [k, p] of Object.entries(rule.match)) {
-        if (!p || p === 'any' || slot[k] === undefined) continue;
+        if (!p || slot[k] === undefined) continue;
         if (typeof p === 'object') wangid[slot[k]] = colorOf(p.terrain);
-        else if (p === 'same' && rule.terrain !== undefined) wangid[slot[k]] = colorOf(rule.terrain);
       }
-      // 自连接模型（edge / blob）：相连侧标本格地形颜色，不相连侧与 any 写 0（未设置）[待验证：与 Tiled blob 模板的对应]
       wangtiles.push({ tileid, wangid });
     }
   }

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { RGBA, TerrainDef, TerrainSetDef } from '../../types';
 import { AUTOTILE_MODE_LABELS, type AutotileMode } from '../../tiles/autotile/model';
 import {
-  addTerrain, canAddTerrain, canRemoveTerrain, countTerrainRefs, createTerrainSet,
+  addTerrain, canAddTerrain, canRemoveTerrain, countTerrainRefs,
   removeTerrain, renameTerrain, setBaseTerrain,
 } from '../../tiles/terrain/model';
 import { allTiles } from '../../model/document';
@@ -49,15 +49,21 @@ export function TerrainSetDialog(props: TerrainSetDialogProps) {
       <div className="modal-box modal-box-wide terrain-set-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="modal-title">地形集设置</div>
         <div className="modal-description">
-          每个画布只有一套地形集。先配置地形种类与颜色，再按模板创建 Tile；地形 id 稳定不复用，删除时保留已有引用并标缺失。
+          创建首张 Tile 或地图后，视角、模式与尺寸锁定。默认地形用于新图层的填充和边界。
         </div>
         <div className="modal-fields">
           <label className="modal-field">
-            <span>模式</span>
+            <span>画布视角</span>
+            <select disabled={locked} value={set.geometry ?? 'ortho'} onChange={e => setSet({ ...set, geometry: e.target.value === 'iso' ? 'iso' : 'ortho' })}>
+              <option value="ortho">矩形正交</option><option value="iso">菱形等距</option>
+            </select>
+          </label>
+          <label className="modal-field">
+            <span>拼接模式</span>
             <select value={mode} disabled={locked} title={locked ? '已有 Tile 或 Tilemap，模式已锁定' : undefined} onChange={(e) => {
               const next = e.target.value as AutotileMode;
               setMode(next);
-              setSet((prev) => ({ ...createTerrainSet(next, Number(tw) || 32, Number(th) || 32), id: prev.id }));
+              setSet((prev) => ({ ...prev, mode: next }));
             }}>
               {(Object.keys(AUTOTILE_MODE_LABELS) as AutotileMode[]).map((m) => <option key={m} value={m}>{AUTOTILE_MODE_LABELS[m]}</option>)}
             </select>
@@ -76,9 +82,14 @@ export function TerrainSetDialog(props: TerrainSetDialogProps) {
         <div className="terrain-set-dialog-list">
           <div className="studio-section-head">
             <strong>地形</strong>
-            <span className="hint">{set.terrains.length} 种 · 颜色用于邻接位编辑与 Tilemap 色板</span>
+            <span className="hint">{set.terrains.length + 1} 种 · 颜色用于邻接位编辑与 Tilemap 色板</span>
             <span className="tab-spacer" />
             <button type="button" className="small-btn" disabled={!canAddTerrain(set)} onClick={() => setSet((prev) => addTerrain(prev))}>+ 地形</button>
+          </div>
+          <div className="terrain-set-row">
+            <span className="terrain-swatch alpha-checker" />
+            <span className="terrain-name">空白（透明）</span>
+            <label className="check-label"><input type="radio" checked={set.baseTerrain === -1} onChange={() => setSet(prev => setBaseTerrain(prev, -1))} />默认</label>
           </div>
           {set.terrains.map((t) => {
             const r = refs(t.id);
@@ -92,7 +103,7 @@ export function TerrainSetDialog(props: TerrainSetDialogProps) {
                 <span className="mono hint">#{t.id}</span>
                 <label className="check-label" title="底地形：新建 Tilemap 自动层的填充地形">
                   <input type="radio" checked={set.baseTerrain === t.id} onChange={() => setSet((prev) => setBaseTerrain(prev, t.id))} />
-                  底
+                  默认
                 </label>
                 {r.total > 0 && <span className="hint">引用 {r.total}（tile {r.tiles} / 邻接位 {r.peeringBits} / 地图格 {r.cells}）</span>}
                 {canRemoveTerrain(set) && (confirmDelete === t.id ? (

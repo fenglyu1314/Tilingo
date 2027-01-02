@@ -146,6 +146,8 @@ const NEW_CANVAS_BG_OPTIONS: Array<{ mode: NewCanvasBgMode; label: string; swatc
 ];
 
 export interface NewSurfaceDialogProps {
+  geometry?: 'ortho' | 'iso';
+  onGeometryChange?: (geometry: 'ortho' | 'iso') => void;
   title: string;
   confirmLabel: string;
   sizePresets: readonly SizePreset[];
@@ -208,6 +210,13 @@ function NewSurfaceDialog(props: NewSurfaceDialogProps) {
               <option value={CUSTOM_CANVAS_SIZE}>自定义</option>
             </select>
           </label>
+          {props.onGeometryChange && <label className="modal-field">
+            <span>Tile 视角</span>
+            <select value={props.geometry} onChange={e => props.onGeometryChange?.(e.target.value === 'iso' ? 'iso' : 'ortho')}>
+              <option value="ortho">矩形正交 · 32 × 32</option>
+              <option value="iso">菱形等距 · 64 × 32</option>
+            </select>
+          </label>}
           <div className="modal-field nc-size-field">
             <span>宽 / 高</span>
             <div className="nc-size-controls">

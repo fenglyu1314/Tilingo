@@ -784,8 +784,8 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 }
 .tile-peering-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 .peering-region { fill-opacity: 0.62; stroke-opacity: 0.95; pointer-events: all; cursor: crosshair; }
-.peering-region.any { fill-opacity: 0; stroke-dasharray: 3 2; }
-.peering-region.reduced { fill-opacity: 0.18; stroke-opacity: 0.35; }
+.peering-region.unconfigured { fill-opacity: 0; stroke-dasharray: 3 2; }
+.peering-region.reduced { cursor: default; pointer-events: none; fill-opacity: 0.18; stroke-opacity: 0.35; }
 .peering-region:hover { fill-opacity: 0.85; stroke-opacity: 1; }
 
 /* 新建 Tile：模板选择与映射 */
@@ -812,7 +812,7 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .template-option strong { font-size: 11px; }
 .template-option span { font-size: 10px; color: var(--text-muted); margin-top: 4px; line-height: 1.35; }
 .template-preview { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 8px 0; }
-.template-preview canvas { width: 224px; height: 224px; border: 1px solid var(--border-strong); image-rendering: pixelated; }
+.template-preview canvas { max-width: 100%; max-height: 224px; width: auto; height: auto; border: 1px solid var(--border-strong); image-rendering: pixelated; }
 .png-template-fields { display: flex; flex-direction: column; gap: 6px; }
 .empty-template { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 0; }
 

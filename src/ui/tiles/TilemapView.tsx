@@ -10,7 +10,7 @@ import {
   cloneLayerCells, countPlaced, createAutoLayer, createManualLayer, floodFillLayer, resizeTilemap, rotateCellCW, setManual, setTerrain,
   type ManualCell, type Tilemap, type TilemapLayer,
 } from '../../tiles/tilemap/model';
-import { neighborhood, describeNeighborhood, hitSource, buildLayerScene, mapGeometry, TilemapResolveCache } from '../../tiles/tilemap/scene';
+import { missingSummary, neighborhood, describeNeighborhood, hitSource, buildLayerScene, mapGeometry, TilemapResolveCache } from '../../tiles/tilemap/scene';
 import { tileImageCache } from '../../tiles/tileset/cache';
 import type { Tileset } from '../../tiles/tileset/model';
 import { zoomAt } from '../../editor/view';
@@ -73,6 +73,7 @@ export function TilemapView(props: TilemapViewProps) {
   const [sourceHint, setSourceHint] = useState('');
   const missingRef = useRef<Point[][]>([]);
   const missingIndex = useRef(0);
+  const [located, setLocated] = useState<Point[] | null>(null);
   const [missingCount, setMissingCount] = useState(0);
   const [hover, setHover] = useState<Cell | null>(null);
   const [rectDraft, setRectDraft] = useState<{ a: Cell; b: Cell } | null>(null);
@@ -96,7 +97,7 @@ export function TilemapView(props: TilemapViewProps) {
 
   const layer = map.layers.find((l) => l.id === activeLayerId) ?? map.layers[map.layers.length - 1] ?? null;
   const tileset = layer ? findTileset(host.doc, layer.tilesetId) ?? null : null;
-  useEffect(() => { missingIndex.current = 0; setProbe(null); }, [layer?.id]);
+  useEffect(() => { missingIndex.current = 0; setProbe(null); setLocated(null); }, [layer?.id]);
   const isDual = (l: TilemapLayer | null, ts: Tileset | null) => !!l && l.mode === 'auto' && ts?.ruleset.mode === 'dual-corner';
   const anyDual = map.layers.some((l) => isDual(l, findTileset(host.doc, l.tilesetId) ?? null));
   const activeTerrain: TerrainId | null = tileset
@@ -297,7 +298,7 @@ export function TilemapView(props: TilemapViewProps) {
       if (probe && inspected && curTs) {
         const x = (probe.x - view.offsetX) / view.scale;
         const y = (probe.y - view.offsetY) / view.scale;
-        const hit = hitSource(inspected.quads, x, y);
+        const hit = hitSource(inspected.quads, x, y, map.geometry === 'iso');
         if (hit) {
           let count = 0;
           over.strokeStyle = theme['select'];
@@ -336,12 +337,23 @@ export function TilemapView(props: TilemapViewProps) {
     else if (hover && tool !== 'hand') outline([hover], theme['select']);
   }
 
+  function createMissing() {
+    if (!layer || layer.mode !== 'auto' || !tileset) return;
+    const poly = located ?? missingRef.current[0];
+    setLocated(null);
+    if (!poly) return;
+    const grid = geo.worldToGrid((poly[0].x + poly[2].x) / 2, (poly[0].y + poly[2].y) / 2);
+    const pad = tileset.ruleset.mode === 'dual-corner' ? 0.5 : 0;
+    host.createMissing(map.id, layer.id, Math.floor(grid.x + pad), Math.floor(grid.y + pad));
+  }
+
   function nextMissing() {
     const polys = missingRef.current;
     if (!polys.length) return;
     const index = missingIndex.current % polys.length;
     const poly = polys[index];
     missingIndex.current = index + 1;
+    setLocated(poly);
     const x = (poly[0].x + poly[2].x) / 2;
     const y = (poly[0].y + poly[2].y) / 2;
     const scale = Math.max(view.scale, 36 / Math.min(map.cellWidth, map.cellHeight));
@@ -365,13 +377,12 @@ export function TilemapView(props: TilemapViewProps) {
     for (let y = Math.min(a.cy, b.cy); y <= Math.max(a.cy, b.cy); y++) for (let x = Math.min(a.cx, b.cx); x <= Math.max(a.cx, b.cx); x++) out.push({ cx: x, cy: y });
     return out;
   }
-  function eraseValue(l: TilemapLayer, ts: Tileset): TerrainId | null {
+  function eraseValue(l: TilemapLayer): TerrainId | null {
     if (l.mode === 'manual') return null;
-    // 双网格暂不支持空格（D-054）：橡皮刷底地形
-    return ts.ruleset.mode === 'dual-corner' ? ts.ruleset.baseTerrain : EMPTY_TERRAIN;
+    return EMPTY_TERRAIN;
   }
-  function paintValue(l: TilemapLayer, erase: boolean, ts: Tileset): TerrainId | ManualCell | null | undefined {
-    if (erase) return eraseValue(l, ts);
+  function paintValue(l: TilemapLayer, erase: boolean): TerrainId | ManualCell | null | undefined {
+    if (erase) return eraseValue(l);
     if (l.mode === 'auto') return activeTerrain ?? undefined;
     return activeTileId ? { tileId: activeTileId, ...stampXf } : undefined;
   }
@@ -385,7 +396,7 @@ export function TilemapView(props: TilemapViewProps) {
     const l = m?.layers.find((x) => x.id === s.layerId);
     const ts = l ? doc.tilesets.find((t) => t.id === l.tilesetId) : undefined;
     if (!m || !l || !ts) return;
-    const value = paintValue(l, erase, ts);
+    const value = paintValue(l, erase);
     if (value === undefined) return;
     const changed: Cell[] = [];
     for (const c of cells) {
@@ -437,7 +448,7 @@ export function TilemapView(props: TilemapViewProps) {
       const x = (e.clientX - r.left - view.offsetX) / view.scale;
       const y = (e.clientY - r.top - view.offsetY) / view.scale;
       const scene = buildLayerScene(map, geo, l, ts, cacheRef.current);
-      const hit = hitSource(scene.quads, x, y);
+      const hit = hitSource(scene.quads, x, y, map.geometry === 'iso');
       if (!hit) { host.status('此处没有可编辑的 Tile，请检查当前图层和缺失标记'); return; }
       const source = ts.tiles[hit.tileIndex];
       let context: (Id | null)[] | undefined;
@@ -468,7 +479,7 @@ export function TilemapView(props: TilemapViewProps) {
       if (c.cx < 0 || c.cy < 0 || c.cx >= map.width || c.cy >= map.height) return;
       if (l.mode === 'auto') {
         const v = l.cells[c.cy * map.width + c.cx];
-        if (v !== EMPTY_TERRAIN) setTerrainBySet((p) => ({ ...p, [ts.id]: v }));
+        setTerrainBySet((p) => ({ ...p, [ts.id]: v }));
       } else {
         const cell = l.cells[c.cy * map.width + c.cx];
         if (cell) { setTileBySet((p) => ({ ...p, [ts.id]: cell.tileId })); setStampXf({ flipX: cell.flipX, flipY: cell.flipY, rot: cell.rot }); }
@@ -477,7 +488,7 @@ export function TilemapView(props: TilemapViewProps) {
       return;
     }
     if (tool === 'fill') {
-      const value = paintValue(l, false, ts);
+      const value = paintValue(l, false);
       if (value === undefined) { host.status(l.mode === 'auto' ? '请先选择地形' : '请先选择 tile'); return; }
       const next = mapTilemapLayer(host.doc, map.id, l.id, (layer0) => {
         const copy = cloneLayerCells(layer0);
@@ -495,7 +506,7 @@ export function TilemapView(props: TilemapViewProps) {
     }
     // 绘制 / 橡皮：记撤销点并复制目标图层格缓冲，随后原位写入
     const erase = tool === 'eraser' || rightErase;
-    if (paintValue(l, erase, ts) === undefined) { host.status(l.mode === 'auto' ? '请先选择地形' : '请先选择 tile'); return; }
+    if (paintValue(l, erase) === undefined) { host.status(l.mode === 'auto' ? '请先选择地形' : '请先选择 tile'); return; }
     strokeDocRef.current = host.checkpoint((d) => detachTilemapLayer(d, map.id, l.id));
     strokeRef.current = { mapId: map.id, layerId: l.id, last: c, erase };
     applyCells(brushCells(c), erase);
@@ -524,7 +535,7 @@ export function TilemapView(props: TilemapViewProps) {
   function onPointerUp(e: React.PointerEvent<HTMLCanvasElement>) {
     if (panRef.current) { panRef.current = null; return; }
     if (rectDraft && layer && tileset) {
-      const value = paintValue(layer, false, tileset);
+      const value = paintValue(layer, false);
       const draft = rectDraft;
       setRectDraft(null);
       if (value === undefined) return;
@@ -651,8 +662,8 @@ export function TilemapView(props: TilemapViewProps) {
                 {tileset.ruleset.terrains.map((t) => (
                   <button key={t.id} type="button" className={`terrain-chip ${t.id === activeTerrain ? 'selected' : ''}`}
                     onClick={() => { setInspect(false); setTerrainBySet((p) => ({ ...p, [tileset.id]: t.id })); if (tool !== 'rect' && tool !== 'fill') setTool('paint'); }}>
-                    <span className="terrain-swatch" style={{ background: rgbaCss(t.color) }} />
-                    {t.name}{t.id === tileset.ruleset.baseTerrain ? '（底）' : ''}
+                    <span className="terrain-swatch alpha-checker" style={{ backgroundColor: rgbaCss(t.color) }} />
+                    {t.name}{t.id === tileset.ruleset.baseTerrain ? '（默认）' : ''}
                   </button>
                 ))}
               </div>
@@ -682,6 +693,13 @@ export function TilemapView(props: TilemapViewProps) {
             <div className="studio-section-head"><strong>显示</strong>
               {!!missingCount && <button type="button" className="small-btn" onClick={nextMissing}>下一处缺失 ({missingCount})</button>}
             </div>
+            {layer?.mode === 'auto' && tileset && <button className="small-btn" onClick={() => {
+              const summary = missingSummary(map, layer, tileset.ruleset, cacheRef.current.get(map, layer, tileset));
+              host.status(`${layer.name} · 缺少 ${summary.combinations} 种组合，共 ${summary.cells} 处`);
+            }}>检查当前层</button>}
+            {missingCount > 0 && layer?.mode === 'auto' && <button className="small-btn" onClick={createMissing}>
+              {located ? '补画刚定位的组合' : '补画首个缺失组合'}
+            </button>}
             <div className="studio-checks">
               <label className="check-label"><input type="checkbox" checked={showGrid} onChange={(e) => setShowGrid(e.target.checked)} />逻辑网格</label>
               <label className="check-label"><input type="checkbox" checked={showDisplayGrid} onChange={(e) => setShowDisplayGrid(e.target.checked)} />双网格显示格</label>
@@ -694,6 +712,11 @@ export function TilemapView(props: TilemapViewProps) {
             <div className="studio-section-actions">
               <button type="button" className="small-btn" onClick={() => setView(fitMapView(geo, anyDual, size.width, size.height))}>适应视图</button>
               <button type="button" className="small-btn" onClick={() => setDialog('rename-map')}>重命名</button>
+              {layer && <button type="button" className="small-btn" onClick={() => updateMap(m => ({ ...m, layers: m.layers.map(l => {
+                if (l.id !== layer.id) return l;
+                return l.mode === 'auto' ? { ...l, cells: new Int16Array(l.cells.length).fill(EMPTY_TERRAIN) }
+                  : { ...l, cells: Array.from(l.cells, () => null) };
+              }) }), '已清空当前图层，可在主窗口撤销')}>清空当前层</button>}
               <button type="button" className="small-btn" onClick={() => setDialog('resize')}>调整尺寸</button>
               <button type="button" className="small-btn" onClick={() => host.exportTilemap(map.id, 'png')}>导出 PNG</button>
               <button type="button" className="small-btn" disabled title="Tiled 导出尚未开放">导出 Tiled</button>
@@ -703,21 +726,24 @@ export function TilemapView(props: TilemapViewProps) {
       </div>
       {dialog === 'add-layer' && (
         <FormDialog
-          title="新建 Tilemap 图层"
-          description="每个图层绑定一个 Tileset + 一种模式（D-046）：自动图层刷地形并由规则表解算，手动图层直接放 tile。只能绑定与地图同几何的 Tileset。"
+          title="添加预览图层"
+          description="自动层按地形拼接，手动层可直接放置任意 Tile。透明叠加时选择空白底。"
           fields={[
             { key: 'name', label: '名称', kind: 'text' },
-            { key: 'tileset', label: 'Tileset', kind: 'select', options: compatibleSets.map((t) => ({ value: t.id, label: t.name })) },
-            { key: 'mode', label: '模式', kind: 'select', options: [{ value: 'auto', label: '自动（地形）' }, { value: 'manual', label: '手动（tile 引用）' }] },
+            { key: 'mode', label: '图层类型', kind: 'select', options: [
+              { value: 'auto', label: '自动地形 · 默认底' },
+              ...(compatibleSets[0]?.ruleset.baseTerrain !== EMPTY_TERRAIN ? [{ value: 'transparent', label: '自动地形 · 空白底' }] : []),
+              { value: 'manual', label: '手动绘制' },
+            ] },
           ]}
-          initial={{ name: `图层 ${map.layers.length + 1}`, tileset: compatibleSets[0]?.id ?? '', mode: 'auto' }}
+          initial={{ name: `图层 ${map.layers.length + 1}`, mode: 'auto' }}
           confirmLabel="创建"
           onCancel={() => setDialog(null)}
           onConfirm={(v) => {
-            const ts = compatibleSets.find((t) => t.id === v.tileset);
+            const ts = compatibleSets[0];
             if (!ts) return '请选择 Tileset';
             const name = String(v.name).trim() || `图层 ${map.layers.length + 1}`;
-            const fill = ts.ruleset.mode === 'dual-corner' ? ts.ruleset.baseTerrain : EMPTY_TERRAIN;
+            const fill = v.mode === 'transparent' ? EMPTY_TERRAIN : ts.ruleset.baseTerrain;
             const created = v.mode === 'manual' ? createManualLayer(map, ts.id, name) : createAutoLayer(map, ts.id, name, fill);
             updateMap((m) => ({ ...m, layers: [...m.layers, created] }), `已新建图层 ${name}`);
             setActiveLayerId(created.id);
@@ -728,7 +754,7 @@ export function TilemapView(props: TilemapViewProps) {
       {dialog === 'resize' && (
         <FormDialog
           title="调整地图尺寸"
-          description="保留左上角对齐的已有数据；新增格在自动图层填底地形（双网格）或空格，手动图层为空。"
+          description="保留左上角对齐的已有数据；自动层新增格使用该层的边界地形，手动图层为空。"
           fields={[{ key: 'w', label: '宽（格）', kind: 'number' }, { key: 'h', label: '高（格）', kind: 'number' }]}
           initial={{ w: String(map.width), h: String(map.height) }}
           confirmLabel="调整"
@@ -739,7 +765,7 @@ export function TilemapView(props: TilemapViewProps) {
             if (w === null || h === null) return '宽高需为 1–1024 的整数';
             updateMap((m) => resizeTilemap(m, w, h, (l) => {
               const ts = findTileset(host.doc, l.tilesetId);
-              return ts?.ruleset.mode === 'dual-corner' ? ts.ruleset.baseTerrain : EMPTY_TERRAIN;
+              return l.boundary ?? ts?.ruleset.baseTerrain ?? EMPTY_TERRAIN;
             }), `地图尺寸已调整为 ${w}×${h}`);
             fittedRef.current = null;
             setDialog(null);

@@ -204,12 +204,13 @@ import { ColorPanel, LayerPanel, PalettePanel, TileSetPanel } from './ui/Panels'
 import { ExtractPaletteDialog, type ExtractTarget } from './ui/PaletteDialogs';
 import { StatusBar } from './ui/StatusBar';
 import { TerrainSetDialog } from './ui/tiles/TerrainSetDialog';
-import { paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint } from './ui/tiles/TileTerrainEditor';
-import { defaultTileTerrain } from './tiles/autotile/godot';
+import { paintRule, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint } from './ui/tiles/TileTerrainEditor';
+import { missingCombination } from './tiles/tilemap/scene';
+import { completeRule, compileRulesFromTiles, defaultTileTerrain } from './tiles/autotile/godot';
 import { NewTileDialog, type NewTileResult } from './ui/tiles/NewTileDialog';
 import {
-  createBuiltinBlankTemplate, createBuiltinTemplates, findTemplateOrigin,
-  instantiateTemplate, templateGridPositions, type TileDraft, type TileTemplate,
+  createBuiltinTemplates, findTemplateOrigin,
+  templateGridPositions, type TileDraft, type TileTemplate,
 } from './tiles/templates/model';
 import { createAutoLayer, createTilemap } from './tiles/tilemap/model';
 import { ToolOptionsBar } from './ui/ToolOptionsBar';
@@ -359,6 +360,7 @@ export default function App() {
   const [dockColumnHeight, setDockColumnHeight] = useState(0);
   const [dockDrag, setDockDrag] = useState<DockDragState | null>(null);
 
+  const [newGeometry, setNewGeometry] = useState<'ortho' | 'iso'>('ortho');
   const [newCanvasName, setNewCanvasName] = useState('未命名画布');
   const [newCanvasWidth, setNewCanvasWidth] = useState('512');
   const [newCanvasHeight, setNewCanvasHeight] = useState('512');
@@ -595,9 +597,9 @@ export default function App() {
     const set = cur.terrainSet;
     const map = createTilemap({
       name: payload.name,
-      geometry: 'ortho',
-      cellWidth: payload.cellWidth,
-      cellHeight: payload.cellHeight,
+      geometry: set.geometry ?? 'ortho',
+      cellWidth: set.tileWidth,
+      cellHeight: set.tileHeight,
       width: payload.width,
       height: payload.height,
     });
@@ -645,6 +647,8 @@ export default function App() {
     // gridSize 由首选项「网格」页全局控制，工程记录创建时的网格尺寸
     const bg = newCanvasBgMode === 'custom' ? newCanvasCustomBg : NEW_CANVAS_BG_COLORS[newCanvasBgMode];
     const created = createEmptyDocument(newCanvasName.trim() || '未命名画布', w, h, gridSize, bg);
+    created.terrainSet.geometry = newGeometry;
+    if (newGeometry === 'iso') created.terrainSet.tileWidth = 64;
     setDocuments((prev) => [...prev, created]);
     setActiveDocId(created.id);
     setActiveLayerId(created.layers[created.layers.length - 1]?.id ?? null);
@@ -685,14 +689,16 @@ export default function App() {
   function addTileDrafts(set: TerrainSetDef, drafts: TileDraft[], label = '已创建') {
     if (!doc || !drafts.length) return;
     const next = cloneDocument(doc);
-    let layer = findFirstTileLayer(next);
+    let layer = next.layers.find((l): l is NonNullable<typeof tileLayer> => l.type === 'tile' && l.visible && l.id === tileLayer?.id)
+      ?? findFirstTileLayer(next);
+    if (!layer?.visible) layer = undefined;
     if (!layer) {
       layer = createTileLayer();
       next.layers.push(layer);
     }
     const existing = layer.tiles.map((t) => ({ x: t.x, y: t.y, width: t.width, height: t.height }));
     const origin = findTemplateOrigin(existing);
-    const positions = templateGridPositions(drafts.length, set.tileWidth, set.tileHeight, origin.x, origin.y, 4, 0);
+    const positions = templateGridPositions(drafts.length, set.tileWidth, set.tileHeight, origin.x, origin.y, drafts.length > 16 ? 7 : 4, 0);
     const created = drafts.map((d, i) => {
       const pos = positions[i];
       const tile = createTileInstance(set.tileWidth, set.tileHeight, d.name, pos.x, pos.y, doc.gridSize);
@@ -709,18 +715,22 @@ export default function App() {
     setDialogError('');
     setStatus(`${label} ${created.length} 张 ${set.tileWidth}×${set.tileHeight} Tile`);
     broadcastTiles(next, created[0].id);
+    return created[0].id;
   }
 
   function handleCreateTile(result: NewTileResult) {
     addTileDrafts(result.set, result.drafts, '已按模板创建');
   }
 
-  /** Tile 集「+」号：默认创建单个空白 Tile（邻接位全指向底地形） */
+  /** Tile 集「+」号：默认创建单个空白 Tile（默认只参与手动放置） */
   function handleAddBlankTile() {
     if (!doc) return;
     const set = doc.terrainSet;
-    const template = templates.find((t) => t.id === 'builtin-blank') ?? createBuiltinBlankTemplate(set.tileWidth, set.tileHeight);
-    const drafts = instantiateTemplate(template, set, { A: set.baseTerrain }, set.tileWidth, set.tileHeight, `Tile ${allTiles(doc).length + 1}`);
+    const drafts = [{
+      name: `Tile ${allTiles(doc).length + 1}`, width: set.tileWidth, height: set.tileHeight,
+      rgba: new Uint8ClampedArray(set.tileWidth * set.tileHeight * 4),
+      terrain: { ...defaultTileTerrain(set), enabled: false },
+    }];
     addTileDrafts(set, drafts, '已创建');
   }
 
@@ -781,17 +791,8 @@ export default function App() {
     if (!doc) return;
     const tile = allTiles(doc).find((t) => t.id === tileId);
     const set = doc.terrainSet;
-    const base: TileTerrainConfig = tile?.terrain ?? defaultTileTerrain(set, set.baseTerrain);
-    const config: TileTerrainConfig = { ...base, peeringBits: { ...base.peeringBits } };
-    const bit = paintValueToBit(value);
-    if (target === 'center') {
-      if (typeof bit === 'number' && bit >= 0) config.terrain = bit;
-      else return;
-    } else if (bit === undefined) {
-      delete config.peeringBits[target];
-    } else {
-      config.peeringBits[target] = bit;
-    }
+    const config = paintRule(set, tile?.terrain, target, value);
+    if (!config) return;
     handleTerrainChange(tileId, config, true);
   }
 
@@ -880,6 +881,30 @@ export default function App() {
     } else selectTile(tileId);
   }
 
+  function createMissing({ docId, mapId, layerId, x, y }: { docId: Id; mapId: Id; layerId: Id; x: number; y: number }) {
+    if (!doc || doc.id !== docId || doc !== docRef.current || dialog || transformRef.current) return;
+    const map = doc.tilemaps.find(m => m.id === mapId);
+    const layer = map?.layers.find(l => l.id === layerId);
+    if (!map || layer?.mode !== 'auto') return;
+    const set = doc.terrainSet;
+    const cfg = missingCombination(map, layer, compileRulesFromTiles(set, allTiles(doc)), x, y);
+    if (!cfg) { setStatus('该位置已无需补画'); return; }
+    if (!completeRule(set, cfg)) { setStatus('组合包含已删除的地形，请先修正地图'); return; }
+    const id = addTileDrafts(set, [{
+      name: `补画 ${allTiles(doc).length + 1}`, width: set.tileWidth, height: set.tileHeight,
+      rgba: new Uint8ClampedArray(set.tileWidth * set.tileHeight * 4), terrain: cfg,
+    }]);
+    if (id) handleEnterTileIsolation(id);
+  }
+  const createMissingRef = useRef(createMissing);
+  createMissingRef.current = createMissing;
+  useEffect(() => {
+    if (!isTauri()) return;
+    const listener = listen<Parameters<typeof createMissing>[0]>('tilemap://create-missing',
+      event => createMissingRef.current(event.payload));
+    return () => { void listener.then(dispose => dispose()); };
+  }, []);
+
   // 独立 tilemap 窗口请求编辑某张 tile：切到主窗口的隔离编辑模式
   const enterTileIsolationRef = useRef(handleEnterTileIsolation);
   enterTileIsolationRef.current = handleEnterTileIsolation;
@@ -905,7 +930,7 @@ export default function App() {
   function handleOpenPreview() {
     void openPreviewWindow();
     broadcastTiles(doc, activeTileId);
-    setStatus('已打开独立预览窗口');
+    setStatus('已打开拼接预览');
   }
 
   function handleLayerChange(mutate: (next: CanvasDocument) => void) {
@@ -3233,7 +3258,8 @@ export default function App() {
     {
       label: '瓦片',
       items: [
-        { label: '地形集设置…', action: handleManageTerrainSet, disabled: !doc },
+        { label: '拼接预览…', action: handleOpenPreview, disabled: !doc },
+        { label: '地形设置…', action: handleManageTerrainSet, disabled: !doc },
         { label: '模板管理…', action: () => void handleManageTemplates(null) },
         { label: '+ 新建 Tile', action: handleAddBlankTile, disabled: !doc },
         { label: '从模板创建 Tile…', action: () => { setDialogError(''); setDialog('new-tile'); }, disabled: !doc },
@@ -3245,7 +3271,7 @@ export default function App() {
     {
       label: '窗口',
       items: [
-        { label: '打开独立预览窗口', action: handleOpenPreview, disabled: !doc },
+        { label: '打开拼接预览', action: handleOpenPreview, disabled: !doc },
         { label: 'divider', divider: true },
         ...PANEL_IDS.map((p) => ({
           label: `显示「${PANEL_TITLES[p]}」面板`,
@@ -3528,8 +3554,8 @@ export default function App() {
             if (panel === 'tiles') return (
             <DockPanel key={panel} {...common} title="Tile 集" actions={(
               <>
-                <button type="button" className="small-btn" disabled={!doc} onClick={handleManageTerrainSet}>地形集…</button>
-                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>模板…</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={handleManageTerrainSet}>地形设置</button>
+                <button type="button" className="small-btn" disabled={!doc} onClick={() => { setDialogError(''); setDialog('new-tile'); }}>从模板创建</button>
               </>
             )}>
               <TileSetPanel
@@ -3540,18 +3566,14 @@ export default function App() {
                 onSelectTile={handlePanelSelectTile}
                 onEnterEdit={handleEnterTileIsolation}
                 onAddTile={handleAddBlankTile}
-                onCreateFromTemplate={() => { setDialogError(''); setDialog('new-tile'); }}
                 onContextMenu={(tileId, x, y) => { if (!selectedIds.has(tileId)) handlePanelSelectTile(tileId); setContextMenu({ tileId, x, y }); }}
                 onTerrainChange={handleTerrainChange}
-                onManageTerrainSet={handleManageTerrainSet}
                 onReorderTile={handleReorderTile}
                 paint={paintState}
                 onPaintChange={setPaintState}
                 onPaintTile={handlePaintTile}
                 onPaintBegin={handlePaintBegin}
                 onPaintEnd={handlePaintEnd}
-                doc={doc}
-                onChangeSet={handleSaveTerrainSet}
               />
             </DockPanel>
             );
@@ -3599,6 +3621,7 @@ export default function App() {
       </>}
       {dialog === 'new-canvas' && (
         <NewCanvasDialog
+          geometry={newGeometry} onGeometryChange={setNewGeometry}
           name={newCanvasName}
           width={newCanvasWidth}
           height={newCanvasHeight}

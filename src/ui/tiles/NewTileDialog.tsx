@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useMemo } from 'react';
 import type { TerrainSetDef } from '../../types';
 import type { TerrainId } from '../../tiles/autotile/model';
 import { AUTOTILE_MODE_LABELS } from '../../tiles/autotile/model';
-import { instantiateTemplate, type TileDraft, type TileTemplate } from '../../tiles/templates/model';
+import { terrainOptions } from '../../tiles/terrain/model';
+import { connectionTemplate, instantiateTemplate, type TileDraft, type TileTemplate } from '../../tiles/templates/model';
 import { rgbaCss } from './common';
 
 export interface NewTileResult {
@@ -29,28 +30,34 @@ function TemplatePreview({ drafts }: { drafts: TileDraft[] }) {
     const c = ref.current;
     const ctx = c?.getContext('2d');
     if (!c || !ctx) return;
-    c.width = cell * Math.min(4, drafts.length);
-    c.height = cell * Math.ceil(Math.min(drafts.length, 16) / 4);
+    if (!drafts.length) return;
+    const columns = Math.min(drafts.length, drafts.length > 16 ? 7 : 4);
+    const count = Math.min(drafts.length, 49);
+    const ratio = drafts[0].width / drafts[0].height;
+    const w = Math.max(1, Math.round(cell * Math.min(1, ratio)));
+    const h = Math.max(1, Math.round(cell / Math.max(1, ratio)));
+    c.width = w * columns;
+    c.height = h * Math.ceil(count / columns);
     ctx.clearRect(0, 0, c.width, c.height);
     ctx.imageSmoothingEnabled = false;
-    drafts.slice(0, 16).forEach((d, i) => {
+    drafts.slice(0, count).forEach((d, i) => {
       const tmp = document.createElement('canvas');
       tmp.width = d.width; tmp.height = d.height;
       tmp.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(d.rgba), d.width, d.height), 0, 0);
-      ctx.drawImage(tmp, (i % 4) * cell, Math.floor(i / 4) * cell, cell, cell);
+      ctx.drawImage(tmp, (i % columns) * w, Math.floor(i / columns) * h, w, h);
     });
   }, [drafts]);
   return (
     <div className="template-preview">
       <canvas ref={ref} className="alpha-checker" />
-      {drafts.length > 16 && <div className="hint">仅预览前 16 张，共 {drafts.length} 张</div>}
+      {drafts.length > 49 && <div className="hint">仅预览前 49 张，共 {drafts.length} 张</div>}
     </div>
   );
 }
 
 function defaultMapping(template: TileTemplate, set: TerrainSetDef): Record<string, TerrainId> {
   const map: Record<string, TerrainId> = {};
-  template.slots.forEach((s, i) => { map[s.key] = set.terrains[Math.min(i, set.terrains.length - 1)]?.id ?? set.baseTerrain; });
+  template.slots.forEach((s, i) => { map[s.key] = set.terrains[i]?.id ?? -1; });
   return map;
 }
 
@@ -60,7 +67,12 @@ export function NewTileDialog(props: NewTileDialogProps) {
   const [name, setName] = useState(props.defaultName);
   const [error, setError] = useState('');
   const set = props.terrainSet;
-  const template = props.templates.find((t) => t.id === templateId) ?? props.templates[0] ?? null;
+  const templates = useMemo(() => {
+    if (!set) return [];
+    const matching = props.templates.filter(t => t.mode === set.mode);
+    return set.mode === 'dual-corner' ? matching : [connectionTemplate(set.mode), ...matching];
+  }, [set, props.templates]);
+  const template = templates.find(t => t.id === templateId) ?? templates[0] ?? null;
   const [mapping, setMapping] = useState<Record<string, TerrainId> | null>(null);
   const manageTemplates = () => props.onManageTemplates(setTemplateId);
 
@@ -71,28 +83,31 @@ export function NewTileDialog(props: NewTileDialogProps) {
   }, [template?.id]);
   const effectiveMapping = template && set ? { ...defaultMapping(template, set), ...mapping } : {};
 
-  const drafts = template && set
+  const drafts = useMemo(() => template && set
     ? instantiateTemplate(template, set, effectiveMapping, set.tileWidth, set.tileHeight, name)
-    : [];
+    : [], [template, set, mapping, name]);
 
   const confirm = () => {
     if (!set) { setError('当前画布没有地形集'); return; }
     if (!template || !drafts.length) { setError('请先选择模板'); return; }
+    if (template.id.startsWith('preset-') && new Set(Object.values(effectiveMapping)).size < template.slots.length) {
+      setError('各槽位请选择不同的地形'); return;
+    }
     props.onSave({ set, template, name: name.trim(), drafts });
   };
 
   return (
     <div className="modal-backdrop">
       <div className="modal-box modal-box-wide new-tile-dialog" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">新建 Tile</div>
+        <div className="modal-title">从模板创建 Tile</div>
         <div className="modal-description">
           选择模板库中的模板，再把模板自带的地形槽位映射到当前地形集的地形，即可批量创建并写入邻接位。
         </div>
         {!set ? (
           <div className="empty-template"><p>当前画布没有地形集。</p></div>
-        ) : !props.templates.length ? (
+        ) : !templates.length ? (
           <div className="empty-template">
-            <p>模板库为空，请先创建模板。</p>
+            <p>没有适合当前拼接模式的模板。</p>
             <button type="button" className="primary" onClick={manageTemplates}>模板管理…</button>
           </div>
         ) : (
@@ -100,13 +115,13 @@ export function NewTileDialog(props: NewTileDialogProps) {
             <div className="modal-fields">
               <label className="modal-field">
                 <span>地形集</span>
-                <span className="hint">{AUTOTILE_MODE_LABELS[set.mode]} · {set.tileWidth}×{set.tileHeight} · {set.terrains.map((t) => t.name).join(' / ')}</span>
+                <span className="hint">{AUTOTILE_MODE_LABELS[set.mode]} · {set.tileWidth}×{set.tileHeight} · {terrainOptions(set).map((t) => t.name).join(' / ')}</span>
               </label>
               <label className="modal-field">
                 <span>模板</span>
                 <span className="template-select-row">
                   <select value={template?.id ?? ''} onChange={(e) => setTemplateId(e.target.value)}>
-                    {props.templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                    {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                   </select>
                   <button type="button" className="small-btn" onClick={manageTemplates}>模板管理…</button>
                 </span>
@@ -129,7 +144,7 @@ export function NewTileDialog(props: NewTileDialogProps) {
                       value={effectiveMapping[slot.key] ?? ''}
                       onChange={(e) => setMapping((prev) => ({ ...prev, [slot.key]: Number(e.target.value) }))}
                     >
-                      {set.terrains.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                      {terrainOptions(set).filter(t => t.id !== -1 || set.mode === 'dual-corner' || slot !== template.slots[0]).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
                     </select>
                   </div>
                 ))}

@@ -1,16 +1,9 @@
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent } from 'react';
-import { useRef, useState } from 'react';
+import { useRef } from 'react';
 import type { SampleKey } from '../../tiles/geometry';
-import type { CanvasDocument, Id, TerrainSetDef, TileTerrainConfig } from '../../types';
-import { reducedCornerKeys } from '../../tiles/autotile/godot';
-import { EMPTY_TERRAIN, type TerrainId } from '../../tiles/autotile/model';
-import {
-  addTerrain, canAddTerrain, canRemoveTerrain, countTerrainRefs,
-  removeTerrain, renameTerrain, setBaseTerrain, setTerrainColor,
-} from '../../tiles/terrain/model';
-import { ColorButton } from '../ColorPicker';
-import { Icon } from '../icons';
-
+import type { Id, TerrainSetDef, TileTerrainConfig } from '../../types';
+import { completeRule, defaultTileTerrain, reducedCornerKeys } from '../../tiles/autotile/godot';
+import { AUTOTILE_MODE_LABELS, EMPTY_TERRAIN, type TerrainId } from '../../tiles/autotile/model';
 export interface TerrainEditableTile {
   id: Id;
   name: string;
@@ -19,7 +12,7 @@ export interface TerrainEditableTile {
   terrain?: TileTerrainConfig;
 }
 
-export type TerrainPaintValue = TerrainId | 'empty' | 'any';
+export type TerrainPaintValue = TerrainId | 'empty';
 export type TerrainPaintTarget = SampleKey | 'center';
 
 export interface TileTerrainPaint {
@@ -31,27 +24,12 @@ export interface TileTerrainEditorProps {
   tile: TerrainEditableTile | null;
   terrainSet: TerrainSetDef | null;
   onChange: (tileId: Id, config: TileTerrainConfig) => void;
-  onManageTerrainSet: () => void;
-  paint?: TileTerrainPaint | null;
-  onPaintChange?: (next: TileTerrainPaint) => void;
-  /** 外部（Tile 网格顶部）已提供画笔条时隐藏重复控件 */
-  showPaintBar?: boolean;
-  /** 单一地形集编辑（颜色即绘制邻接位时的覆盖颜色） */
-  doc?: CanvasDocument | null;
-  onChangeSet?: (set: TerrainSetDef) => void;
 }
-
-const MODE_LABELS: Record<TerrainSetDef['mode'], string> = {
-  'dual-corner': '4 角 / 双网格 tile16',
-  blob: 'blob47（8 邻位，3×3 minimal 归约）',
-  edge: '4 边（16）',
-};
 
 /** 遮罩区域几何：SVG viewBox 0 0 100 100，角/边圆角留缝，双网格四角以圆弧无缝相接 */
 interface RegionSpec { key: TerrainPaintTarget; path: string }
 
 const CENTER_SQUARE = 'M 28 28 H 72 V 72 H 28 Z';
-const CENTER_DOT = 'M 50 41 A 9 9 0 1 0 50 59 A 9 9 0 1 0 50 41 Z';
 const EDGE_REGIONS: RegionSpec[] = [
   { key: 'N', path: 'M 20 2 H 80 V 24 H 20 Z' },
   { key: 'E', path: 'M 76 20 V 80 H 98 V 20 Z' },
@@ -73,25 +51,30 @@ const DUAL_REGIONS: RegionSpec[] = [
 ];
 
 export function regionSpecs(mode: TerrainSetDef['mode']): RegionSpec[] {
-  if (mode === 'dual-corner') return [...DUAL_REGIONS, { key: 'center', path: CENTER_DOT }];
+  if (mode === 'dual-corner') return DUAL_REGIONS;
   const regions = [...EDGE_REGIONS];
   if (mode === 'blob') regions.push(...CORNER_REGIONS);
   regions.push({ key: 'center', path: CENTER_SQUARE });
   return regions;
 }
 
-export function paintValueToBit(value: TerrainPaintValue): TerrainId | undefined {
-  return value === 'empty' ? EMPTY_TERRAIN : value === 'any' ? undefined : value;
+export function paintValueToBit(value: TerrainPaintValue): TerrainId {
+  return value === 'empty' ? EMPTY_TERRAIN : value;
 }
 
-export function bitToPaintValue(value: TerrainId | undefined): TerrainPaintValue {
-  return value === undefined ? 'any' : value === EMPTY_TERRAIN ? 'empty' : value;
+export function paintRule(set: TerrainSetDef, current: TileTerrainConfig | undefined, target: TerrainPaintTarget, value: TerrainPaintValue) {
+  const cfg = current ?? defaultTileTerrain(set);
+  const bit = paintValueToBit(value);
+  if (target === 'center') {
+    if (set.mode === 'dual-corner' || bit === EMPTY_TERRAIN) return null;
+    return { ...cfg, enabled: true, terrain: bit };
+  }
+  return { ...cfg, enabled: true, peeringBits: { ...cfg.peeringBits, [target]: bit } };
 }
 
-/** 地形集地形变动后修正失效画笔（保留空白 / 任意工具） */
 export function normalizeBrush(brush: TerrainPaintValue, set: TerrainSetDef | null): TerrainPaintValue {
-  if (!set || brush === 'empty' || brush === 'any') return brush;
-  return set.terrains.some((t) => t.id === brush) ? brush : set.baseTerrain;
+  if (!set || brush === 'empty') return brush;
+  return set.terrains.some((t) => t.id === brush) ? brush : set.baseTerrain === EMPTY_TERRAIN ? 'empty' : set.baseTerrain;
 }
 
 function terrainColor(set: TerrainSetDef | undefined, id: TerrainId): string | undefined {
@@ -99,9 +82,9 @@ function terrainColor(set: TerrainSetDef | undefined, id: TerrainId): string | u
   return c ? `rgb(${c[0]}, ${c[1]}, ${c[2]})` : undefined;
 }
 
-function regionColors(value: TerrainPaintValue, set: TerrainSetDef | undefined): { fill: string; stroke: string } {
+function regionColors(value: TerrainPaintValue | undefined, set: TerrainSetDef | undefined): { fill: string; stroke: string } {
   if (value === 'empty') return { fill: 'url(#peering-empty-hatch)', stroke: 'var(--border-strong)' };
-  if (value === 'any') return { fill: 'transparent', stroke: 'rgba(160,160,170,0.45)' };
+  if (value === undefined) return { fill: 'transparent', stroke: 'rgba(160,160,170,0.45)' };
   const color = terrainColor(set, value);
   return color
     ? { fill: color, stroke: color }
@@ -117,12 +100,12 @@ export interface TilePeeringOverlayProps {
 
 /** 涂在 tile 缩略图上的半透明邻接位遮罩（Tiled 风格色块 + Godot 单值语义） */
 export function TilePeeringOverlay({ tile, set, enabled = true }: TilePeeringOverlayProps) {
-  const cfg = tile.terrain;
-  if (!enabled || !cfg) return null;
+  if (!enabled) return null;
+  const cfg = tile.terrain ?? defaultTileTerrain(set);
   const reduced = new Set(reducedCornerKeys(set.mode, cfg.terrain, cfg.peeringBits));
   const baseName = set.terrains.find((t) => t.id === cfg.terrain)?.name ?? String(cfg.terrain);
   return (
-    <svg className="tile-peering-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    <svg style={{ opacity: tile.terrain && cfg.enabled !== false ? 1 : 0.55 }} className="tile-peering-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
       <defs>
         <pattern id="peering-empty-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <rect width="8" height="8" fill="rgba(20,22,28,0.55)" />
@@ -130,20 +113,20 @@ export function TilePeeringOverlay({ tile, set, enabled = true }: TilePeeringOve
         </pattern>
       </defs>
       {regionSpecs(set.mode).map(({ key, path }) => {
-        const value: TerrainPaintValue = key === 'center'
-          ? cfg.terrain
-          : bitToPaintValue(cfg.peeringBits[key]);
+        const bit = key === 'center' ? cfg.terrain : cfg.peeringBits[key];
+        const value = bit === EMPTY_TERRAIN ? 'empty' : bit;
         const isReduced = key !== 'center' && reduced.has(key as SampleKey);
         const colors = regionColors(value, set);
-        const name = value === 'any' ? '任意' : value === 'empty' ? '空白' : set.terrains.find((t) => t.id === value)?.name ?? `地形 ${value}`;
+        const name = value === undefined ? '未配置' : value === 'empty' ? '空白' : set.terrains.find((t) => t.id === value)?.name ?? `地形 ${value}`;
         const sides = isReduced ? `（3×3 minimal 归约：需两侧边位均为「${baseName}」才生效）` : '';
         return (
           <path
             key={key}
+            transform={set.geometry === 'iso' ? 'matrix(.5 .5 -.5 .5 50 0)' : undefined}
             d={path}
-            className={`peering-region ${isReduced ? 'reduced' : ''} ${value === 'any' ? 'any' : ''}`}
+            className={`peering-region ${isReduced ? 'reduced' : ''} ${value === undefined ? 'unconfigured' : ''}`}
             data-paint-tile={tile.id}
-            data-paint-key={key}
+            data-paint-key={isReduced ? undefined : key}
             fill={colors.fill}
             stroke={colors.stroke}
             strokeWidth="1.4"
@@ -171,13 +154,13 @@ export function usePeeringPaint(options: {
   const draggingRef = useRef(false);
   const lastRef = useRef('');
 
-  const paintAt = (el: Element | null, buttons: number, altKey: boolean) => {
+  const paintAt = (el: Element | null, buttons: number) => {
     const path = el?.closest<SVGPathElement>('[data-paint-key]');
     if (!path) return;
     const tileId = path.dataset.paintTile;
     const key = path.dataset.paintKey as TerrainPaintTarget | undefined;
     if (!tileId || !key) return;
-    const value: TerrainPaintValue = (buttons & 2) !== 0 ? 'empty' : altKey ? 'any' : brushRef.current;
+    const value: TerrainPaintValue = (buttons & 2) !== 0 ? 'empty' : brushRef.current;
     const sig = `${tileId}|${key}|${value}`;
     if (sig === lastRef.current) return;
     lastRef.current = sig;
@@ -186,7 +169,7 @@ export function usePeeringPaint(options: {
 
   const moveDrag = (e: PointerEvent) => {
     if (!draggingRef.current || e.buttons === 0) return;
-    paintAt(document.elementFromPoint(e.clientX, e.clientY), e.buttons, e.altKey);
+    paintAt(document.elementFromPoint(e.clientX, e.clientY), e.buttons);
   };
   const endDrag = () => {
     if (!draggingRef.current) return;
@@ -210,18 +193,18 @@ export function usePeeringPaint(options: {
       window.addEventListener('pointerup', endDrag);
       window.addEventListener('pointercancel', endDrag);
       optionsRef.current.onStrokeBegin?.();
-      paintAt(e.target as Element, e.buttons, e.altKey);
+      paintAt(e.target as Element, e.buttons);
     },
     onContextMenu: (e: ReactMouseEvent<HTMLElement>) => {
       if (!(e.target as Element).closest?.('[data-paint-key]')) return;
       e.preventDefault();
       e.stopPropagation();
-      paintAt(e.target as Element, 2, false);
+      paintAt(e.target as Element, 2);
     },
   };
 }
 
-/** 地形画笔条：选地形 / 空白(-1) / 任意(清除)，左键涂、右键空白、Alt+左键清除 */
+/** 地形画笔条：选地形 / 空白(-1)，左键涂、右键空白 */
 export function TerrainPaintBar(props: {
   set: TerrainSetDef;
   brush: TerrainPaintValue;
@@ -248,142 +231,31 @@ export function TerrainPaintBar(props: {
           title="涂空白（-1，表示邻接空格）"
           onClick={() => onChange('empty')}
         >空白</button>
-        <button
-          type="button"
-          className={`terrain-paint-special ${brush === 'any' ? 'active' : ''}`}
-          title="清除为任意（不限制该方向邻接）"
-          onClick={() => onChange('any')}
-        >任意</button>
       </div>
-      <div className="panel-hint">左键涂邻接位 · 右键空白 · Alt+左键任意 · Shift+拖动换位 · 双击编辑像素</div>
+      <div className="panel-hint">左键涂色并启用拼接 · 右键空白 · Shift+拖动换位</div>
     </div>
   );
 }
 
-const SET_MODE_LABELS: Record<TerrainSetDef['mode'], string> = {
-  'dual-corner': '4角',
-  blob: '8邻',
-  edge: '4边',
-};
-
-export interface TerrainSetEditorProps {
-  set: TerrainSetDef;
-  doc?: CanvasDocument | null;
-  onChangeSet: (set: TerrainSetDef) => void;
-  onManageSet?: () => void;
-}
-
-/** 单一地形集编辑：管理地形种类与颜色（颜色决定邻接位遮罩覆盖色） */
-export function TerrainSetEditor(props: TerrainSetEditorProps) {
-  const { set, doc, onChangeSet, onManageSet } = props;
-  const [confirmTerrain, setConfirmTerrain] = useState<TerrainId | null>(null);
-
-  return (
-    <div className="terrain-set-list">
-      <div className="studio-section-head">
-        <strong>地形集</strong>
-        <span className="hint mono">{SET_MODE_LABELS[set.mode]} · {set.tileWidth}×{set.tileHeight}</span>
-        <span className="tab-spacer" />
-        {onManageSet && (
-          <button type="button" className="small-btn" title="设置地形集模式与 tile 尺寸" onClick={onManageSet}>设置…</button>
-        )}
-      </div>
-      <div className="terrain-set-item-body">
-        {set.terrains.map((t) => {
-          const tRefs = doc ? countTerrainRefs(doc, set, t.id).total : 0;
-          const confirming = confirmTerrain === t.id;
-          return (
-            <div key={t.id} className="terrain-set-list-row">
-              <ColorButton
-                value={t.color}
-                onChange={(color) => onChangeSet(setTerrainColor(set, t.id, color))}
-                title={`设置「${t.name}」的覆盖颜色（决定绘制邻接位时的遮罩颜色）`}
-              />
-              <input
-                type="text" className="terrain-name" value={t.name}
-                onChange={(e) => onChangeSet(renameTerrain(set, t.id, e.target.value))}
-              />
-              <label className="check-label" title="底地形：新建 Tilemap 自动层的填充地形">
-                <input
-                  type="radio" name={`base-${set.id}`}
-                  checked={set.baseTerrain === t.id}
-                  onChange={() => onChangeSet(setBaseTerrain(set, t.id))}
-                />底
-              </label>
-              {canRemoveTerrain(set) && (confirming ? (
-                <span className="terrain-delete-confirm">
-                  <button type="button" className="small-btn" onClick={() => { onChangeSet(removeTerrain(set, t.id)); setConfirmTerrain(null); }}>确认</button>
-                  <button type="button" className="small-btn" onClick={() => setConfirmTerrain(null)}>取消</button>
-                </span>
-              ) : (
-                <button
-                  type="button" className="icon-btn"
-                  title={tRefs > 0 ? `被 ${tRefs} 处引用，删除后按缺失兜底` : '删除地形（id 不复用）'}
-                  onClick={() => tRefs > 0 ? setConfirmTerrain(t.id) : onChangeSet(removeTerrain(set, t.id))}
-                ><Icon name="trash" size={11} /></button>
-              ))}
-            </div>
-          );
-        })}
-        {canAddTerrain(set) && (
-          <button type="button" className="small-btn" onClick={() => onChangeSet(addTerrain(set))}>+ 地形</button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** 逐 tile 地形配置（D-056）：涂色模式下直接在 Tile 缩略图覆盖遮罩，不再逐格点击循环 */
-export function TileTerrainEditor(props: TileTerrainEditorProps) {
-  const { tile, terrainSet, onChange, onManageTerrainSet, paint, onPaintChange } = props;
-  const showBar = props.showPaintBar !== false;
-  const cfg = tile?.terrain;
-  const set = terrainSet;
-  const painting = !!paint?.active && !!onPaintChange && !!set;
-
-  function update(patch: Partial<TileTerrainConfig>) {
-    if (!tile || !cfg) return;
-    onChange(tile.id, { ...cfg, ...patch });
-  }
-
+export function TileTerrainEditor({ tile, terrainSet: set, onChange }: TileTerrainEditorProps) {
+  if (!tile || !set) return <div className="panel-hint">选择一张 Tile 查看属性</div>;
+  const cfg = tile.terrain;
+  const enabled = !!cfg && cfg.enabled !== false;
   return (
     <div className="tile-terrain-editor">
-      <div className="studio-side-head">
-        <strong>地形配置</strong>
-        <button type="button" className="small-btn" onClick={onManageTerrainSet}>地形集…</button>
-      </div>
-      {props.onChangeSet && set && (
-        <TerrainSetEditor
-          set={set}
-          doc={props.doc}
-          onChangeSet={props.onChangeSet}
-          onManageSet={onManageTerrainSet}
-        />
-      )}
-      {!tile && <div className="panel-hint">先选中一个 Tile 以设置其地形与邻接位</div>}
-      {tile && !cfg && (
-        <div className="panel-hint">该 Tile 尚未配置地形，请按模板创建 Tile 或进入「绘制邻接位」</div>
-      )}
-      {tile && cfg && set && (
-        <>
-          <div className="terrain-row">
-            <label className="mini-field">本格地形
-              <select value={cfg.terrain} onChange={(e) => update({ terrain: Number(e.target.value) })}>
-                {set.terrains.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-            </label>
-            <label className="mini-field" title="概率系数（相对权重，默认 1）：满足同一邻接位的多张 Tile 按此比例随机出现">
-              概率<input type="number" min={0.01} max={100} step={0.1} value={cfg.probability} onChange={(e) => update({ probability: Math.max(0.01, Number(e.target.value) || 1) })} />
-            </label>
-          </div>
-          <div className="panel-hint">邻接位（{MODE_LABELS[set.mode]}）</div>
-          {showBar && painting && paint && (
-            <TerrainPaintBar set={set} brush={paint.brush} onChange={(brush) => onPaintChange({ ...paint, brush })} />
-          )}
-          {showBar && !painting && <div className="panel-hint">可通过 Tile 集菜单进入「绘制邻接位」</div>}
-          {set.mode === 'blob' && <div className="panel-hint">角位仅在两侧边位为本格地形时生效（3×3 minimal 归约，归约角在遮罩上灰显）</div>}
-        </>
-      )}
+      <label className="check-label">
+        <input type="checkbox" checked={enabled} onChange={e => onChange(tile.id, {
+          ...(cfg ?? defaultTileTerrain(set)), enabled: e.target.checked,
+        })} />参与自动拼接
+      </label>
+      {enabled && cfg ? <>
+        <div className="panel-hint">{AUTOTILE_MODE_LABELS[set.mode]} · {set.mode === 'dual-corner' ? '只涂四角' : '涂中心设置本格地形'}</div>
+        {!completeRule(set, cfg) && <div className="panel-hint">规则不完整或地形已删除，请编辑规则补齐。</div>}
+        <label className="mini-field" title="相同组合的多张 Tile 按权重随机出现">
+          随机权重<input type="number" min={0.01} max={100} step={0.1} value={cfg.probability}
+            onChange={e => onChange(tile.id, { ...cfg, probability: Math.min(100, Math.max(0.01, Number(e.target.value) || 1)) })} />
+        </label>
+      </> : <div className="panel-hint">仅用于手动层。绘制规则会开启自动拼接。</div>}
     </div>
   );
 }

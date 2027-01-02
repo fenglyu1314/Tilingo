@@ -23,6 +23,7 @@ export interface SerializedTilemapLayer {
   opacity: number;
   tilesetId: Id;
   mode: 'auto' | 'manual';
+  boundary?: number;
   cells: number[] | (ManualCell | null)[];
 }
 
@@ -45,7 +46,7 @@ export function serializeTilemaps(maps: Tilemap[]): SerializedTilemap[] {
     width: m.width, height: m.height,
     layers: m.layers.map((l) => ({
       id: l.id, name: l.name, visible: l.visible, opacity: l.opacity,
-      tilesetId: l.tilesetId, mode: l.mode,
+      tilesetId: l.tilesetId, mode: l.mode, boundary: l.mode === 'auto' ? l.boundary : undefined,
       cells: l.mode === 'auto' ? Array.from(l.cells) : l.cells,
     })),
   }));
@@ -67,7 +68,7 @@ export function deserializeTilemaps(maps: SerializedTilemap[]): Tilemap[] {
       const cells = new Int16Array(m.width * m.height).fill(-1);
       const src = (l.cells as number[]) ?? [];
       for (let i = 0; i < Math.min(cells.length, src.length); i++) cells[i] = Number(src[i]) || 0;
-      return { ...base, mode: 'auto', cells };
+      return { ...base, mode: 'auto', boundary: l.boundary, cells };
     }),
   }));
 }

@@ -186,15 +186,17 @@ for (const [mode, total] of [['dual-corner', 16], ['edge', 16], ['blob', 47]]) {
 test('双网格外圈、空格与非连续地形编号', () => {
   const set = createTerrainSet('dual-corner', 16, 16, ['草', '泥']);
   set.terrains[1].id = 7;
+  set.baseTerrain = 0;
   const map = maps.createSampleMap(set, 7, 0, '地形');
   const layer = map.layers[0];
+  layer.boundary = set.baseTerrain;
   assert(layer.cells.includes(7));
   const geo = mapGeometry(map);
   layer.cells[0] = 7;
   assert.equal(describeNeighborhood(map, layer, set, geo, 0, 0), '左上 草  右上 草  左下 草  右下 泥');
   layer.cells[0] = -1;
-  assert.equal(describeNeighborhood(map, layer, set, geo, 0, 0), '左上 草  右上 草  左下 草  右下 草');
-  assert.throws(() => maps.createSampleMap(set, 7, -1, '空'));
+  assert.equal(describeNeighborhood(map, layer, set, geo, 0, 0), '左上 草  右上 草  左下 草  右下 空');
+  assert(maps.createSampleMap(set, 7, -1, '空').layers[0].cells.includes(-1));
 });
 
 test('单地形 Blob 支持空背景，忽略无效角位', () => {
@@ -484,4 +486,130 @@ test('启动进度只统计已结束的任务，支持乱序、重复通知和�
   for (const task of ['settings', 'layout', 'templates', 'shortcuts']) pending = finishTask(pending, task);
   assert.deepEqual(startupProgress(pending), { remaining: 1, status: startupTasks.recovery });
   assert.equal(startupProgress(finishTask(pending, 'recovery')).remaining, 0);
+});
+
+const tileRules = require('./src/tiles/autotile/godot.ts');
+const resolver = require('./src/tiles/autotile/resolve.ts');
+const scene = require('./src/tiles/tilemap/scene.ts');
+const templateModel = require('./src/tiles/templates/model.ts');
+
+function compiledTiles(set, configs) {
+  const tiles = configs.map((terrain, i) => ({ id: String(i), terrain }));
+  const rules = tileRules.compileRulesFromTiles(set, tiles);
+  return compileRuleset(rules, new Map(tiles.map((t, i) => [t.id, i])));
+}
+
+test('四角精确匹配空白与三、四地形交界，未配置、被禁用和已删除地形不匹配', () => {
+  const set = createTerrainSet('dual-corner', 16, 8, ['草', '泥', '水', '沙']);
+  assert.equal(set.baseTerrain, -1);
+  set.baseTerrain = 0;
+  const map = maps.createSampleMap(set, 0, -1, '混合');
+  const geo = mapGeometry(map);
+  const grid = { width: 2, height: 2, cells: Int16Array.of(0, 1, 2, -1) };
+  const make = BR => ({ terrainSetId: set.id, probability: 1, peeringBits: { TL: 0, TR: 1, BL: 2, BR } });
+  const compiled = compiledTiles(set, [make(-1), make(3), make(1), make(undefined), { ...make(0), enabled: false }, make(9)]);
+  assert.equal(compiled.ruleset.rules.length, 3);
+  const resolve = () => resolver.resolveCell(compiled, grid, 1, 1, k => geo.sampleOffset(k));
+  assert.deepEqual(resolve(), [0, false]);
+  grid.cells[3] = 3;
+  assert.deepEqual(resolve(), [1, false]);
+  grid.cells[3] = 1;
+  assert.deepEqual(resolve(), [2, false]);
+  grid.cells[3] = 0;
+  assert.deepEqual(resolve(), [-1, true]);
+  grid.cells.fill(-1);
+  assert.deepEqual(resolve(), [-1, false]);
+});
+
+for (const mode of ['dual-corner', 'edge', 'blob']) {
+  test(mode + ' 透明背景模板与样本逐一匹配，增量解算等同全量', () => {
+    const set = createTerrainSet(mode, 16, 8, ['草']);
+    set.geometry = 'iso';
+    const template = mode === 'dual-corner' ? templateModel.createBuiltinTile16Template() : templateModel.connectionTemplate(mode);
+    const drafts = templateModel.instantiateTemplate(template, set, { A: 0, B: -1 }, 16, 8);
+    assert(drafts.every(t => !t.rgba[3]));
+    const compiled = compiledTiles(set, drafts.map(t => t.terrain));
+    const map = maps.createSampleMap(set, 0, -1, '透明');
+    assert.equal(map.geometry, 'iso');
+    const geo = mapGeometry(map);
+    const grid = maps.terrainGrid(map, map.layers[0]);
+    const offset = k => geo.sampleOffset(k);
+    const resolved = resolveAll(compiled, grid, offset);
+    const columns = Math.ceil(Math.sqrt(drafts.length));
+    const hits = new Set();
+    for (let i = 0; i < drafts.length; i++) {
+      const x = 4 * (i % columns) + 1, y = 4 * Math.floor(i / columns) + 1;
+      const pos = y * resolved.width + x;
+      assert.equal(resolved.missing[pos], 0);
+      hits.add(resolved.tiles[pos]);
+      const pt = geo.gridToWorld(x + 0.5, y + 0.5);
+      assert.deepEqual(geo.worldToCell(pt.x, pt.y), { cx: x, cy: y });
+    }
+    assert.equal(hits.size, drafts.length);
+    assert.equal(hits.has(-1), mode === 'dual-corner');
+    grid.cells[0] = 0;
+    resolver.resolveChanged(compiled, grid, resolved, [{ cx: 0, cy: 0 }], offset);
+    assert.deepEqual(resolved, resolveAll(compiled, grid, offset));
+  });
+}
+
+test('菱形工程保留透明边界、禁用状态和无中心配置，缺失组合可补画且不重复创建', () => {
+  const doc = d.createEmptyDocument('透明', 32, 32);
+  const set = doc.terrainSet;
+  set.geometry = 'iso';
+  set.baseTerrain = 1;
+  const map = maps.createSampleMap(set, 0, -1, '样本');
+  const layer = map.layers[0];
+  const cfg = scene.missingCombination(map, layer, compiledTiles(set, []).ruleset, 5, 1);
+  assert(cfg && cfg.terrain === undefined);
+  assert.equal(scene.missingCombination(map, layer, compiledTiles(set, [cfg]).ruleset, 5, 1), undefined);
+  doc.tilemaps.push(map);
+  const tiles = d.createTileLayer();
+  const tile = d.createTileInstance(32, 32, '过渡', 0, 0);
+  tile.terrain = { ...cfg, enabled: false };
+  tiles.tiles.push(tile);
+  doc.layers.push(tiles);
+  const round = deserializeDocument(serializeDocument(doc));
+  assert.equal(round.terrainSet.geometry, 'iso');
+  assert.equal(round.tilemaps[0].layers[0].boundary, -1);
+  assert.equal(d.allTiles(round)[0].terrain.enabled, false);
+  assert.equal(d.allTiles(round)[0].terrain.terrain, undefined);
+});
+
+test('空白槽位写入透明像素，透明自动层保留下方手动图章', () => {
+  const { createTile } = require('./src/tiles/tileset/model.ts');
+  const { renderTilemapImage } = require('./src/tiles/io/export.ts');
+  const set = createTerrainSet('edge', 8, 8, ['草']);
+  const drafts = templateModel.instantiateTemplate(templateModel.connectionTemplate('edge'), set, { A: 0, B: -1 }, 8, 8);
+  assert.equal(drafts[0].rgba[3], 0);
+  assert.equal(drafts[0].rgba[4 * 36 + 3], 255);
+  const bottom = createTile(set, '底', [22, 33, 44, 255]);
+  const top = createTile(set, '草');
+  top.surface.layers[0].rgba = drafts[0].rgba;
+  const ruleset = tileRules.compileRulesFromTiles(set, [{ id: top.id, terrain: drafts[0].terrain }]);
+  const ts = { ...set, anchor: { x: 0, y: 0 }, tiles: [bottom, top], ruleset };
+  const map = maps.createTilemap({ geometry: 'ortho', width: 1, height: 1, cellWidth: 8, cellHeight: 8, name: '叠加' });
+  const manual = maps.createManualLayer(map, set.id, '底层');
+  manual.cells[0] = { tileId: bottom.id, flipX: false, flipY: false, rot: 0 };
+  const auto = maps.createAutoLayer(map, set.id, '上层', -1);
+  auto.cells[0] = 0;
+  map.layers.push(manual, auto);
+  const image = renderTilemapImage({ tilesets: [ts] }, map);
+  assert.deepEqual([...image.rgba.slice(0, 4)], [22, 33, 44, 255]);
+  assert.deepEqual([...image.rgba.slice(144, 148)], set.terrains[0].color);
+});
+
+test('旧双网格中心不参与匹配，重复缺失组合按规则去重', () => {
+  const set = createTerrainSet('dual-corner', 16, 16, ['草', '泥']);
+  const map = maps.createTilemap({ geometry: 'ortho', width: 3, height: 2, cellWidth: 16, cellHeight: 16, name: '重复' });
+  const layer = maps.createAutoLayer(map, set.id, '草', 0);
+  const grid = maps.terrainGrid(map, layer);
+  const offset = k => mapGeometry(map).sampleOffset(k);
+  const empty = compiledTiles(set, []);
+  const out = resolveAll(empty, grid, offset);
+  assert.deepEqual(scene.missingSummary(map, layer, empty.ruleset, out), { combinations: 1, cells: 12 });
+  const legacy = { ...tileRules.defaultTileTerrain(set, 0), terrain: 1 };
+  const full = compiledTiles(set, [legacy]);
+  assert.equal(full.ruleset.rules[0].terrain, undefined);
+  assert(resolveAll(full, grid, offset).tiles.every(v => v === 0));
 });

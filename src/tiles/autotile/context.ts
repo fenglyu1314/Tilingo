@@ -50,7 +50,7 @@ export function buildTileBackdrop(tileset: Tileset, tileId: Id): Backdrop | null
       const cells = new Int16Array(9).fill(EMPTY_TERRAIN);
       cells[4] = t;
       const at: Record<string, number> = { N: 1, NE: 2, E: 5, SE: 8, S: 7, SW: 6, W: 3, NW: 0 };
-      for (const [k, i] of Object.entries(at)) if (rule.match[k as SampleKey] === 'same') cells[i] = t;
+      for (const [k, i] of Object.entries(at)) cells[i] = rule.match[k as SampleKey]?.terrain ?? EMPTY_TERRAIN;
       const grid = { width: 3, height: 3, cells };
       for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) {
         if (i === 1 && j === 1) continue;

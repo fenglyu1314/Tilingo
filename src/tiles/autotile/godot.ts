@@ -12,7 +12,8 @@ import { BLOB_CORNERS } from './presets';
 
 export interface GodotTileTerrain {
   terrainSetId: string;
-  terrain: number;
+  terrain?: number;
+  enabled?: boolean;
   peeringBits: Partial<Record<SampleKey, number>>;
   probability: number;
 }
@@ -39,17 +40,19 @@ export function createTerrainSetDef(mode: AutotileMode, terrainNames: string[], 
 export function defaultTileTerrain(set: GodotTerrainSetInput, terrain: number = set.baseTerrain): GodotTileTerrain {
   const peeringBits: Partial<Record<SampleKey, number>> = {};
   for (const k of modeKeys(set.mode)) peeringBits[k] = terrain;
-  return { terrainSetId: set.id, terrain, peeringBits, probability: 1 };
+  const center = set.mode === 'dual-corner' ? undefined :
+    terrain === EMPTY_TERRAIN ? set.terrains[0]?.id : terrain;
+  return { terrainSetId: set.id, terrain: center, peeringBits, probability: 1 };
 }
 
 /**
  * Godot 3×3 minimal 角位归约：角位仅在其两侧边位都等于本格地形（即边位 "on"）时生效，
- * 否则从规则中省略（视为 any）。与 `presets.ts` 的 `blobMatch` / `reduceBlobMask`（47 签名）一致；
+ * 否则从规则中省略。与 `presets.ts` 的 `blobMatch` / `reduceBlobMask`（47 签名）一致；
  * 依据 Godot 3×3 minimal 文档："it makes no sense for a corner bit to be 'on' when either edge bit adjacent to it is not 'on'"
  * （`https://binotaliu.github.io/godot-docs-zh_TW-nightly/tutorials/2d/using_tilemaps.html` §3x3 (minimal)）。
  */
 export function cornerReductionActive(
-  terrain: number,
+  terrain: number | undefined,
   peeringBits: Partial<Record<SampleKey, number>>,
   corner: SampleKey,
 ): boolean {
@@ -61,7 +64,7 @@ export function cornerReductionActive(
 /** 当前邻接位配置中被 3×3 minimal 归约掉的角位（供遮罩 UI 灰显） */
 export function reducedCornerKeys(
   mode: AutotileMode,
-  terrain: number,
+  terrain: number | undefined,
   peeringBits: Partial<Record<SampleKey, number>>,
 ): SampleKey[] {
   if (mode !== 'blob') return [];
@@ -71,24 +74,30 @@ export function reducedCornerKeys(
 /** 由画布中属于该地形集的 tile 编译规则表（blob 模式按 Godot 3×3 minimal 归约角位） */
 export function compileRulesFromTiles(set: GodotTerrainSetInput, tiles: GodotTileInput[]): Ruleset {
   const terrains = compileTerrains(set);
-  const keys = modeKeys(set.mode);
   const rules: Rule[] = [];
   for (const tile of tiles) {
     const cfg = tile.terrain;
-    if (!cfg || cfg.terrainSetId !== set.id) continue;
+    if (!cfg || cfg.enabled === false || cfg.terrainSetId !== set.id || !completeRule(set, cfg)) continue;
     const match: Rule['match'] = {};
-    for (const k of keys) {
-      const bit = cfg.peeringBits[k];
-      if (bit === undefined) continue;
-      if (set.mode === 'blob' && BLOB_CORNERS.some(([c]) => c === k) && !cornerReductionActive(cfg.terrain, cfg.peeringBits, k)) continue;
-      match[k] = bit === EMPTY_TERRAIN ? 'empty' : { terrain: bit };
+    for (const k of modeKeys(set.mode)) {
+      if (set.mode === 'blob' && !cornerReductionActive(cfg.terrain, cfg.peeringBits, k)) continue;
+      match[k] = { terrain: cfg.peeringBits[k]! };
     }
     rules.push({
-      id: `rule-${tile.id}`,
+      id: 'rule-' + tile.id,
       terrain: set.mode === 'dual-corner' ? undefined : cfg.terrain,
-      match,
-      tiles: [{ tileId: tile.id, weight: Math.max(0.01, cfg.probability || 1) }],
+      match, tiles: [{ tileId: tile.id, weight: Math.max(0.01, cfg.probability || 1) }],
     });
   }
   return { mode: set.mode, terrains, baseTerrain: set.baseTerrain, rules };
+}
+
+export function completeRule(set: GodotTerrainSetInput, cfg: GodotTileTerrain): boolean {
+  const valid = (id?: number) => set.terrains.some(t => t.id === id);
+  if (set.mode !== 'dual-corner' && (cfg.terrain === EMPTY_TERRAIN || !valid(cfg.terrain))) return false;
+  return modeKeys(set.mode).every(k => {
+    if (set.mode === 'blob' && !cornerReductionActive(cfg.terrain, cfg.peeringBits, k)) return true;
+    const value = cfg.peeringBits[k];
+    return value === EMPTY_TERRAIN || valid(value);
+  });
 }

@@ -14,14 +14,12 @@ import {
   type PanelId,
   type PanelSyncPayload,
 } from '../ipc/panels';
-import { ContextMenu } from '../ui/Dialogs';
 import { Icon } from '../ui/icons';
 import { ColorPanel, LayerFooter, PalettePanel, useLayerDrag, useSwatchDrag, useTileGrid } from '../ui/Panels';
 import {
   normalizeBrush, TerrainPaintBar, TilePeeringOverlay, TileTerrainEditor, usePeeringPaint,
-  paintValueToBit, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint,
+  paintRule, type TerrainPaintTarget, type TerrainPaintValue, type TileTerrainPaint,
 } from '../ui/tiles/TileTerrainEditor';
-import type { TileTerrainConfig } from '../types';
 
 function Thumb({ rgba, width, height, size = 24, smooth = false }: { rgba: string; width: number; height: number; size?: number; smooth?: boolean }) {
   return (
@@ -54,7 +52,6 @@ export function PanelWindow() {
 
   const send = (action: PanelAction) => void emitPanelAction(action);
   const [paint, setPaint] = useState<TileTerrainPaint>({ active: false, brush: 0 });
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const activeTileSnapshot = state?.tiles.find((t) => t.active) ?? null;
   const paintSet = state?.terrainSet ?? null;
   const [inspect, setInspect] = useState(false);
@@ -71,21 +68,13 @@ export function PanelWindow() {
     { itemSelector: '.tile-slot:not(.add-slot)', ghostClass: 'tile-drag-ghost', keyAttr: 'tileId', requireShift: painting },
   );
   const paintHandlers = usePeeringPaint({
-    brush: paint.brush,
+    brush: normalizeBrush(paint.brush, paintSet),
     onPaint: (tileId, target: TerrainPaintTarget, value: TerrainPaintValue) => {
       const snap = state?.tiles.find((t) => t.id === tileId);
       const set = paintSet;
       if (!set) return;
-      const base: TileTerrainConfig = snap?.terrain ?? { terrainSetId: set.id, terrain: set.baseTerrain, peeringBits: {}, probability: 1 };
-      const next: TileTerrainConfig = { ...base, peeringBits: { ...base.peeringBits } };
-      const bit = paintValueToBit(value);
-      if (target === 'center') {
-        if (typeof bit === 'number' && bit >= 0) next.terrain = bit;
-      } else if (bit === undefined) {
-        delete next.peeringBits[target];
-      } else {
-        next.peeringBits[target] = bit;
-      }
+      const next = paintRule(set, snap?.terrain, target, value);
+      if (!next) return;
       send({ panel: 'tiles', action: 'set-terrain', id: tileId, terrain: next });
     },
     onStrokeBegin: () => send({ panel: 'tiles', action: 'paint-begin' }),
@@ -192,33 +181,16 @@ export function PanelWindow() {
           <div className="tile-set-panel-body">
             <div className="tile-set-terrain-bar">
               <span className="hint">Tile {state?.tiles.length ?? 0} 个</span>
-              {painting ? <button type="button" className="small-btn active" onClick={() => setPaint({ ...paint, active: false })}>结束绘制</button> :
+              {painting ? <button type="button" className="small-btn active" onClick={() => setPaint({ ...paint, active: false })}>结束编辑</button> :
               <button type="button" className={inspect ? 'small-btn active' : 'small-btn'}
                 aria-expanded={inspect && !painting}
-                onClick={() => setInspect(v => !v)}>地形配置 {inspect ? '▾' : '▸'}</button>}
-              <button
-                type="button" className="icon-btn" title="Tile 集菜单" aria-label="Tile 集菜单"
-                onClick={(e) => {
-                  const r = e.currentTarget.getBoundingClientRect();
-                  setMenu({ x: r.right - 140, y: r.bottom + 2 });
-                }}
-              ><Icon name="chevron" size={12} /></button>
+                onClick={() => setInspect(v => !v)}>属性 {inspect ? '▾' : '▸'}</button>}
+              {!painting && <button className="small-btn" disabled={!paintSet} onClick={() => setPaint({ active: true, brush: normalizeBrush(paint.brush, paintSet) })}>编辑规则</button>}
             </div>
-            {menu && (
-              <ContextMenu
-                x={menu.x} y={menu.y}
-                onClose={() => setMenu(null)}
-                items={[
-                  { label: '从模板创建 Tile…', action: () => send({ panel: 'tiles', action: 'create-from-template' }) },
-                  { label: 'divider', divider: true },
-                  {
-                    label: painting ? '✓ 绘制邻接位（退出）' : '绘制邻接位',
-                    disabled: !paintSet,
-                    action: () => setPaint({ active: !painting, brush: normalizeBrush(paint.brush, paintSet) }),
-                  },
-                ]}
-              />
-            )}
+            {!painting && <div className="tile-set-terrain-bar">
+              <button className="small-btn" onClick={() => send({ panel: 'tiles', action: 'manage-terrain-set' })}>地形设置</button>
+              <button className="small-btn" onClick={() => send({ panel: 'tiles', action: 'create-from-template' })}>从模板创建</button>
+            </div>}
             {painting && paintSet && (
               <TerrainPaintBar
                 set={paintSet}
@@ -233,9 +205,9 @@ export function PanelWindow() {
                 const bits = t.terrain ? Object.values(t.terrain.peeringBits).filter((v) => v !== undefined) : [];
                 const empty = bits.filter((v) => v === -1).length;
                 const tips = painting
-                  ? '左键涂 · Shift+拖动换位 · 右键空白 · Alt+左键任意 · 双击编辑像素'
+                  ? '左键涂 · Shift+拖动换位 · 右键空白 · 双击编辑像素'
                   : '单击选中 · 拖动换位 · 双击编辑像素 · 右键菜单';
-                const detail = `${t.name}\n${t.width}×${t.height} px · ID ${t.id.slice(0, 8)}\n本格 ${terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
+                const detail = `${t.name}\n${t.width}×${t.height} px · ID ${t.id.slice(0, 8)}${set?.mode === 'dual-corner' ? '' : '\n本格 ' + terrainName}\n邻接位 ${bits.length} 项（空白 ${empty}）\n${tips}`;
                 return (
                   <button
                     key={t.id}
@@ -270,11 +242,6 @@ export function PanelWindow() {
               tile={activeTileSnapshot}
               terrainSet={paintSet}
               onChange={(id, terrain) => send({ panel: 'tiles', action: 'set-terrain', id, terrain })}
-              onManageTerrainSet={() => send({ panel: 'tiles', action: 'manage-terrain-set' })}
-              paint={paint}
-              onPaintChange={setPaint}
-              showPaintBar={false}
-              onChangeSet={(set) => send({ panel: 'tiles', action: 'update-terrain-set', set })}
             />}
           </div>
         )}

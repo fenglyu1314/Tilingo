@@ -657,9 +657,11 @@ export function EditorPanel(props: EditorPanelProps) {
       const cache = new Map<Id, HTMLCanvasElement>();
       for (let i = 0; i < 9; i++) {
         if (i === 4) continue;
-        const x = editBounds.x0 + (i % 3 - 1) * frame.width;
-        const y = editBounds.y0 + (Math.floor(i / 3) - 1) * frame.height;
-        fillChecker(x, y, x + frame.width, y + frame.height);
+        const dx = i % 3 - 1, dy = Math.floor(i / 3) - 1;
+        const diamond = context && doc.terrainSet.geometry === 'iso';
+        const x = editBounds.x0 + (diamond ? (dx - dy) / 2 : dx) * frame.width;
+        const y = editBounds.y0 + (diamond ? (dx + dy) / 2 : dy) * frame.height;
+        if (!diamond) fillChecker(x, y, x + frame.width, y + frame.height);
         let image = props.repeat ? composite : null;
         const id = context?.[i];
         if (id) {
@@ -731,7 +733,14 @@ export function EditorPanel(props: EditorPanelProps) {
       const ty = oy + isoTile.y * s;
       const tw = isoTile.width * s;
       const th = isoTile.height * s;
+      if (context && doc.terrainSet.geometry === 'iso') {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(tx + tw / 2, ty); ctx.lineTo(tx + tw, ty + th / 2);
+        ctx.lineTo(tx + tw / 2, ty + th); ctx.lineTo(tx, ty + th / 2); ctx.closePath(); ctx.clip();
+      }
       fillChecker(isoTile.x, isoTile.y, isoTile.x + isoTile.width, isoTile.y + isoTile.height);
+      if (context && doc.terrainSet.geometry === 'iso') ctx.restore();
       // 逐层绘制 Tile 内部图层；参考图按倍率缩放并平滑，只在单独编辑时可见（D-031）
       ctx.save();
       ctx.beginPath(); ctx.rect(tx, ty, tw, th); ctx.clip();
@@ -757,6 +766,12 @@ export function EditorPanel(props: EditorPanelProps) {
       ctx.strokeStyle = theme['accent'];
       ctx.lineWidth = 2;
       ctx.strokeRect(tx - 1, ty - 1, tw + 2, th + 2);
+      if (showGrid && doc.terrainSet.geometry === 'iso') {
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(tx + tw / 2, ty); ctx.lineTo(tx + tw, ty + th / 2);
+        ctx.lineTo(tx + tw / 2, ty + th); ctx.lineTo(tx, ty + th / 2); ctx.closePath(); ctx.stroke();
+      }
     }
 
     // 悬浮像素（D-032）：置顶绘制在偏移后的位置，裁切到可编辑范围

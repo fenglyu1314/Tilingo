@@ -86,8 +86,9 @@ export type { TerrainId };
 /** 一 tile 一归属的地形配置（D-055 / D-056）：Godot 单值邻接位 */
 export interface TileTerrainConfig {
   terrainSetId: Id;
-  terrain: TerrainId;
-  /** 各方向邻接位：地形 id 或 -1（空白），未列出视为任意 */
+  terrain?: TerrainId;
+  enabled?: boolean;
+  /** 各方向邻接位：地形 id 或 -1（空白），缺少有效位时规则不完整 */
   peeringBits: Partial<Record<SampleKey, TerrainId>>;
   probability: number;
 }
@@ -101,6 +102,8 @@ export interface TerrainDef {
 
 /** 地形集定义（Godot TerrainMode 口径，画布级单一实例；tile 由 terrainSetId 指向所属地形集） */
 export interface TerrainSetDef {
+  geometry?: 'ortho' | 'iso';
+  nextId?: number;
   id: Id;
   mode: AutotileMode;
   terrains: TerrainDef[];
