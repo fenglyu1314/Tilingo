@@ -473,3 +473,15 @@ test('工程拖放按 Windows 路径去重，只打开 .tilingo 并保留首次�
   assert.deepEqual(droppedProjects(paths), [paths[0], paths[3]]);
   assert.deepEqual(droppedProjects(['D:/x.json', 'D:/a.png']), []);
 });
+
+test('启动进度只统计已结束的任务，支持乱序、重复通知和资源回退', () => {
+  const { finishTask, startupProgress, startupTasks } = require('./src/model/startup.ts');
+  let pending = Object.keys(startupTasks);
+  assert.equal(startupProgress(pending).remaining, 6);
+  pending = finishTask(pending, 'palette');
+  assert.equal(startupProgress(pending).status, startupTasks.settings);
+  assert.equal(finishTask(pending, 'palette'), pending);
+  for (const task of ['settings', 'layout', 'templates', 'shortcuts']) pending = finishTask(pending, task);
+  assert.deepEqual(startupProgress(pending), { remaining: 1, status: startupTasks.recovery });
+  assert.equal(startupProgress(finishTask(pending, 'recovery')).remaining, 0);
+});

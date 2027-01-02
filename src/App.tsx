@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { finishTask, startupProgress, startupTasks, type StartupTask } from './model/startup';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { emitTo, listen } from '@tauri-apps/api/event';
@@ -248,6 +249,22 @@ function resolveToolState(args: {
 }
 
 export default function App() {
+  const [startupPending, finishStartupTask] = useReducer(finishTask, Object.keys(startupTasks) as StartupTask[]);
+  const restorePanels = useRef<PanelGeometry[]>([]);
+  // 隐藏的 WebView 可能暂停动画帧。等待 React 提交包含最后一项结果的界面即可交接。
+  useEffect(() => {
+    if (!isTauri()) return;
+    let live = true;
+    void invoke('startup_progress', startupProgress(startupPending)).then(() => {
+      if (!live || startupPending.length) return;
+      for (const { panel, x, y, width, height } of restorePanels.current) {
+        void openPanelWindow(panel, { x, y, width, height });
+        setTimeout(() => void emitPanelSync(panel, buildPanelSyncRef.current(panel)), 400);
+      }
+      restorePanels.current = [];
+    }).catch(error => console.error('无法更新启动窗口', error));
+    return () => { live = false; };
+  }, [startupPending]);
   const [documents, setDocuments] = useState<CanvasDocument[]>([]);
   const [activeDocId, setActiveDocId] = useState<Id | null>(null);
   const [tool, setTool] = useState<EditorTool>('brush');
@@ -1916,13 +1933,11 @@ export default function App() {
           setCollapsedPanels(layout.collapsed);
           setPanelHeights(layout.heights);
           setFloatingPanels(layout.floating.map((g) => g.panel));
-          for (const g of layout.floating) {
-            floatGeometryRef.current[g.panel] = g;
-            void openPanelWindow(g.panel, { x: g.x, y: g.y, width: g.width, height: g.height });
-            setTimeout(() => void emitPanelSync(g.panel, buildPanelSyncRef.current(g.panel)), 400);
-          }
+          for (const g of layout.floating) floatGeometryRef.current[g.panel] = g;
+          restorePanels.current = layout.floating;
         }
         layoutLoadedRef.current = true;
+        finishStartupTask('layout');
       });
     return () => { cancelled = true; };
   }, []);
@@ -2263,7 +2278,8 @@ export default function App() {
     let live = true;
     void invoke<RecoveryCandidate[]>('recovery_list').then(items => {
       if (live) setCandidates(items);
-    }).catch(error => { if (live) setStatus('无法检查恢复副本 · ' + String(error)); });
+    }).catch(error => { if (live) setStatus('无法检查恢复副本 · ' + String(error)); })
+      .finally(() => { if (live) finishStartupTask('recovery'); });
     return () => { live = false; };
   }, []);
   useEffect(() => {
@@ -2902,7 +2918,11 @@ export default function App() {
     let cancelled = false;
     void loadPaletteLibrary().catch(() => null).then((lib) => {
       if (!cancelled && lib) setPaletteLib(lib);
-    }).finally(() => { if (!cancelled) paletteLibLoadedRef.current = true; });
+    }).finally(() => {
+      if (cancelled) return;
+      paletteLibLoadedRef.current = true;
+      finishStartupTask('palette');
+    });
     return () => { cancelled = true; };
   }, []);
 
@@ -3000,7 +3020,11 @@ export default function App() {
         if (cancelled) return;
         applySettings(settings ?? DEFAULT_SETTINGS);
       })
-      .finally(() => { if (!cancelled) settingsLoadedRef.current = true; });
+      .finally(() => {
+        if (cancelled) return;
+        settingsLoadedRef.current = true;
+        finishStartupTask('settings');
+      });
     return () => { cancelled = true; };
   }, [applySettings]);
 
@@ -3052,7 +3076,11 @@ export default function App() {
         }
       }
     };
-    void refresh();
+    // 大型模板库可在工作区内继续加载，不让非关键资源阻止打开文件。
+    let active = true;
+    const ready = () => { if (active) finishStartupTask('templates'); };
+    const timeout = window.setTimeout(ready, 5000);
+    void refresh().finally(() => { window.clearTimeout(timeout); ready(); });
     const listeners = [
       listen('templates://ready', syncTemplateContext),
       listen('templates://changed', () => { void refresh(); }),
@@ -3061,6 +3089,8 @@ export default function App() {
     ];
     void Promise.all(listeners).catch((err) => setStatus(`模板窗口通信失败：${String(err)}`));
     return () => {
+      active = false;
+      window.clearTimeout(timeout);
       revision++;
       listeners.forEach((listener) => { void listener.then((unlisten) => unlisten(), () => {}); });
     };
@@ -3102,7 +3132,11 @@ export default function App() {
         if (cancelled || !overrides) return;
         setShortcuts(resolveShortcuts(overrides));
       })
-      .finally(() => { if (!cancelled) shortcutsLoadedRef.current = true; });
+      .finally(() => {
+        if (cancelled) return;
+        shortcutsLoadedRef.current = true;
+        finishStartupTask('shortcuts');
+      });
     return () => { cancelled = true; };
   }, []);
 

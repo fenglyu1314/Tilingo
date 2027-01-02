@@ -1,4 +1,7 @@
 mod file_dialog;
+mod startup;
+#[cfg(windows)]
+mod win32;
 mod recovery;
 mod project;
 use std::collections::HashSet;
@@ -56,89 +59,11 @@ fn document_saved(app: AppHandle, path: String) -> Result<(), String> {
 // UpdateLayeredWindow 提交置顶放大镜内容、GetCursorPos 返回屏幕物理坐标。
 #[cfg(target_os = "windows")]
 mod screen_picker {
+    use crate::win32::*;
     use std::cell::Cell;
     use std::ffi::c_void;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-
-    type HANDLE = *mut c_void;
-    type HDC = HANDLE;
-    type HWND = HANDLE;
-    type HGDIOBJ = HANDLE;
-    type HINSTANCE = HANDLE;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct POINT { x: i32, y: i32 }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct SIZE { cx: i32, cy: i32 }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct MSG {
-        hwnd: HWND,
-        message: u32,
-        w_param: usize,
-        l_param: isize,
-        time: u32,
-        pt: POINT,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct PAINTSTRUCT {
-        hdc: HDC,
-        f_erase: i32,
-        rc_paint: RECT,
-        f_restore: i32,
-        f_inc_update: i32,
-        reserved: [u8; 32],
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct WNDCLASSW {
-        style: u32,
-        lpfn_wnd_proc: usize,
-        cb_cls_extra: i32,
-        cb_wnd_extra: i32,
-        h_instance: HINSTANCE,
-        h_icon: HGDIOBJ,
-        h_cursor: HGDIOBJ,
-        hbr_background: HGDIOBJ,
-        lpsz_menu_name: *const u16,
-        lpsz_class_name: *const u16,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BITMAPINFOHEADER {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels_per_meter: i32,
-        bi_y_pels_per_meter: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BITMAPINFO {
-        bmi_header: BITMAPINFOHEADER,
-        bmi_colors: [u32; 1],
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct MONITORINFO {
-        cb_size: u32,
-        rc_monitor: RECT,
-        rc_work: RECT,
-        dw_flags: u32,
-    }
 
     /// 已按下、等待抬起才生效的操作
     #[derive(Clone, Copy, PartialEq)]
@@ -167,69 +92,6 @@ mod screen_picker {
         hex_font: i32,
         mono_font: i32,
         hint_font: i32,
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDC(hWnd: HWND) -> HDC;
-        fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
-        fn SetCapture(hWnd: HWND) -> HWND;
-        fn ReleaseCapture() -> i32;
-        fn GetCursorPos(lpPoint: *mut POINT) -> i32;
-        fn GetAsyncKeyState(vKey: i32) -> i16;
-        fn GetSystemMetrics(nIndex: i32) -> i32;
-        fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
-        fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HGDIOBJ;
-        fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> u16;
-        fn CreateWindowExW(dwExStyle: u32, lpClassName: *const u16, lpWindowName: *const u16,
-            dwStyle: u32, x: i32, y: i32, nWidth: i32, nHeight: i32,
-            hwndParent: HWND, hMenu: isize, hInstance: HINSTANCE, lpParam: *mut c_void) -> HWND;
-        fn DestroyWindow(hWnd: HWND) -> i32;
-        fn DefWindowProcW(hWnd: HWND, msg: u32, wParam: usize, lParam: isize) -> isize;
-        fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
-        fn DispatchMessageW(lpMsg: *const MSG) -> isize;
-        fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *mut c_void) -> usize;
-        fn KillTimer(hWnd: HWND, nIDEvent: usize) -> i32;
-        fn UpdateLayeredWindow(hWnd: HWND, hdcDst: HDC, pptDst: *const POINT, psize: *const SIZE,
-            hdcSrc: HDC, pptSrc: *const POINT, crKey: u32, pblend: *const c_void, dwFlags: u32) -> i32;
-        fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
-        fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, x: i32, y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
-        fn SetForegroundWindow(hWnd: HWND) -> i32;
-        fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HGDIOBJ) -> i32;
-        fn MonitorFromPoint(pt: POINT, dwFlags: u32) -> HANDLE;
-        fn GetMonitorInfoW(hMonitor: HANDLE, lpmi: *mut MONITORINFO) -> i32;
-        fn GetDpiForSystem() -> u32;
-        fn GetStockObject(i: i32) -> HGDIOBJ;
-        fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
-        fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
-        fn PostQuitMessage(nExitCode: i32);
-        fn CreateCompatibleDC(hdc: HDC) -> HDC;
-        fn DeleteDC(hdc: HDC) -> i32;
-        fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
-        fn DeleteObject(h: HGDIOBJ) -> i32;
-        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-        fn SetTextColor(hdc: HDC, color: u32) -> u32;
-        fn TextOutW(hdc: HDC, x: i32, y: i32, lpString: *const u16, cString: i32) -> i32;
-        fn CreatePen(style: i32, width: i32, color: u32) -> HGDIOBJ;
-        fn CreateSolidBrush(color: u32) -> HGDIOBJ;
-        fn Rectangle(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    }
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn GetPixel(hdc: HDC, x: i32, y: i32) -> u32;
-        fn CreateDIBSection(hdc: HDC, pbmi: *const BITMAPINFO, usage: u32, ppvBits: *mut *mut c_void,
-            hSection: HANDLE, offset: u32) -> HGDIOBJ;
-        fn BitBlt(hdcDest: HDC, xDest: i32, yDest: i32, wDest: i32, hDest: i32,
-            hdcSrc: HDC, xSrc: i32, ySrc: i32, rop: u32) -> i32;
-        fn StretchBlt(hdcDest: HDC, xDest: i32, yDest: i32, wDest: i32, hDest: i32,
-            hdcSrc: HDC, xSrc: i32, ySrc: i32, wSrc: i32, hSrc: i32, rop: u32) -> i32;
-        fn PatBlt(hdc: HDC, x: i32, y: i32, w: i32, h: i32, dwRop: u32) -> i32;
-        fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
-        fn SetTextAlign(hdc: HDC, align: u32) -> u32;
-        fn GdiFlush() -> i32;
-        fn CreateFontW(cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
-            bItalic: u32, bUnderline: u32, bStrikeOut: u32, iCharSet: u32, iOutPrecision: u32,
-            iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32, pszFaceName: *const u16) -> HGDIOBJ;
     }
 
     const VK_ESCAPE: usize = 0x1B;
@@ -370,13 +232,6 @@ mod screen_picker {
         }
     }
 
-    unsafe fn fill(dc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
-        let brush = CreateSolidBrush(color);
-        let rc = RECT { left, top, right, bottom };
-        FillRect(dc, &rc, brush);
-        DeleteObject(brush);
-    }
-
     /// 只描边不填充（选入 NULL_BRUSH，避免 Rectangle 用默认白刷填满）
     unsafe fn frame(dc: HDC, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
         let pen = CreatePen(0, 1, color);
@@ -386,14 +241,6 @@ mod screen_picker {
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
         DeleteObject(pen);
-    }
-
-    unsafe fn text(dc: HDC, x: i32, y: i32, font: HGDIOBJ, color: u32, s: &str) {
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        let old = SelectObject(dc, font);
-        SetTextColor(dc, color);
-        TextOutW(dc, x, y, wide.as_ptr(), wide.len() as i32);
-        SelectObject(dc, old);
     }
 
     /// 像素网格：直接改写 DIB，按底色明暗自适应加深/提亮，任意背景下都清晰且保留像素色相
@@ -1563,11 +1410,16 @@ fn alt_key_held() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let startup = startup::Startup::begin();
+    let result = tauri::Builder::default()
+        .manage(startup.clone())
         .manage(recovery::Recovery::default())
         .setup(|app| {
             #[cfg(target_os = "windows")]
             alt_key_hook::install(app.handle().clone());
+            #[cfg(not(windows))]
+            if let Some(main) = app.get_webview_window("main") { main.show()?; }
+            app.state::<startup::Startup>().page();
             Ok(())
         })
         // 所有窗口（含运行时创建的浮动面板 / 预览 / 独立编辑 / 设置窗口）加载完成后注入拦截脚本
@@ -1626,6 +1478,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            startup::startup_progress,
             recovery::recovery_list,
             recovery::recovery_read,
             recovery::recovery_write,
@@ -1667,8 +1520,11 @@ pub fn run() {
             read_clipboard_marker,
             alt_key_held
         ])
-        .run(tauri::generate_context!())
-        .expect("Tilingo 应用启动失败");
+        .run(tauri::generate_context!());
+    startup.finish();
+    if let Err(error) = result {
+        startup::fail(&format!("无法启动 Tilingo。\n{error}"));
+    }
     #[cfg(target_os = "windows")]
     alt_key_hook::uninstall();
 }

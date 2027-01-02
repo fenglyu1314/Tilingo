@@ -3,10 +3,29 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tilingo 原型</title>
+    <title>Tilingo 拼格 · Pixel Autotile &amp; Map Studio</title>
+    <style>
+      html { background: var(--bg, #16181e); color-scheme: dark; }
+      body { margin: 0; }
+      .startup {
+        display: grid;
+        place-items: center;
+        height: 100vh;
+        color: #b7c2d6;
+        font: 14px "Segoe UI", system-ui, sans-serif;
+        /* 快速启动时避免提示一闪而过，不延迟应用挂载。 */
+        animation: show-startup 120ms 250ms backwards;
+      }
+      @keyframes show-startup { from { opacity: 0; } }
+      @media (prefers-reduced-motion: reduce) {
+        .startup { animation: none; }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="startup" role="status">正在启动 Tilingo…</div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -19,3 +19,8 @@ serde_json = "1"
 zip = { version = "=4.6.1", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1.1.11"
 png = "0.18.1"
+
+# 缩小发布版 EXE，减少新构建首次启动时进入主程序前的等待。
+[profile.release]
+opt-level = "s"
+lto = "thin"
